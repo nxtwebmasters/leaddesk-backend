@@ -63,6 +63,14 @@ export const UpdateMemberRoleSchema = z.object({
   title: z.string().trim().optional(),
   department: z.string().trim().optional(),
   reportsToId: z.string().uuid().nullable().optional(),
+  grantedPermissions: z.array(z.string()).optional(),
+  revokedPermissions: z.array(z.string()).optional(),
+});
+
+export const UpdateRolePolicySchema = z.object({
+  displayName: z.string().trim().min(2).max(60).optional(),
+  description: z.string().trim().max(240).optional(),
+  permissions: z.array(z.string()),
 });
 
 export type CreateOrgInput = z.infer<typeof CreateOrgSchema>;
@@ -72,3 +80,4 @@ export type CreateTeamInput = z.infer<typeof CreateTeamSchema>;
 export type InviteMemberInput = z.infer<typeof InviteMemberSchema>;
 export type AcceptInviteInput = z.infer<typeof AcceptInviteSchema>;
 export type UpdateMemberRoleInput = z.infer<typeof UpdateMemberRoleSchema>;
+export type UpdateRolePolicyInput = z.infer<typeof UpdateRolePolicySchema>;

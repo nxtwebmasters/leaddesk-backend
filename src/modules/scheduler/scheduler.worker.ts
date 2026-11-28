@@ -1,6 +1,43 @@
 import { prisma } from '../../common/prisma';
 import { NotificationsService } from '../notifications/notifications.service';
 
+function getLocalTimeParts(now: Date, timezone: string): {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+} {
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: timezone || 'UTC',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).formatToParts(now);
+
+    const getNum = (type: string) => Number(parts.find((p) => p.type === type)?.value ?? 0);
+    return {
+      year: getNum('year'),
+      month: getNum('month'),
+      day: getNum('day'),
+      hour: getNum('hour') % 24,
+      minute: getNum('minute'),
+    };
+  } catch {
+    return {
+      year: now.getUTCFullYear(),
+      month: now.getUTCMonth() + 1,
+      day: now.getUTCDate(),
+      hour: now.getUTCHours(),
+      minute: now.getUTCMinutes(),
+    };
+  }
+}
+
 export class SchedulerWorker {
   private static timer: NodeJS.Timeout | null = null;
   private static isRunning = false;
@@ -12,7 +49,6 @@ export class SchedulerWorker {
     }
 
     console.log('⏰ Starting LeadDesk Background Scheduler Worker (every 60s)...');
-    // Run an initial tick shortly after startup
     setTimeout(() => this.tick(), 5000);
     this.timer = setInterval(() => this.tick(), intervalMs);
   }
@@ -44,7 +80,7 @@ export class SchedulerWorker {
   }
 
   /**
-   * 15-Minute Pre-Meeting Alert
+   * 15-Minute Pre-Meeting Alert (urgent)
    */
   private static async checkUpcomingMeetings() {
     const now = new Date();
@@ -59,10 +95,12 @@ export class SchedulerWorker {
           lte: to,
         },
       },
+      include: {
+        user: { select: { timezone: true } },
+      },
     });
 
     for (const meeting of upcomingMeetings) {
-      // Check if reminder already dispatched
       const existing = await prisma.reminder.findFirst({
         where: {
           meetingId: meeting.id,
@@ -71,11 +109,20 @@ export class SchedulerWorker {
       });
 
       if (!existing) {
+        const tz = meeting.user?.timezone || 'UTC';
+        const formattedTime = meeting.startedAt.toLocaleTimeString('en-US', {
+          timeZone: tz,
+          hour: 'numeric',
+          minute: '2-digit',
+          hour12: true,
+        });
+
         await NotificationsService.sendToUser(meeting.userId, {
           title: '📅 Meeting Starting in 15 Minutes',
-          body: `${meeting.title} begins at ${meeting.startedAt.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true })}.`,
+          body: `${meeting.title} begins at ${formattedTime}.`,
           type: 'MEETING_ALERT',
           actionUrl: meeting.meetingUrl || '/meetings',
+          urgent: true,
         });
 
         await prisma.reminder.create({
@@ -93,35 +140,36 @@ export class SchedulerWorker {
   }
 
   /**
-   * 9:00 AM Morning Kickoff Notification
+   * 9:00 AM Morning Kickoff Notification (evaluated in each user's local timezone)
    */
   private static async checkDailyKickoff() {
     const now = new Date();
-    // Only fire during the 09:00 hour (first 5 minutes)
-    if (now.getHours() !== 9 || now.getMinutes() > 5) return;
-
-    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0);
-    const endOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59);
-
-    const users = await prisma.user.findMany({ select: { id: true } });
+    const users = await prisma.user.findMany({
+      where: { isActive: true },
+      select: { id: true, timezone: true },
+    });
 
     for (const u of users) {
-      // Check if kickoff was already sent today
+      const local = getLocalTimeParts(now, u.timezone);
+      if (local.hour !== 9 || local.minute > 5) continue;
+
+      const since18Hours = new Date(now.getTime() - 18 * 60 * 60 * 1000);
       const alreadySent = await prisma.appNotification.findFirst({
         where: {
           userId: u.id,
           type: 'DAILY_KICKOFF',
-          createdAt: { gte: startOfToday },
+          createdAt: { gte: since18Hours },
         },
       });
 
       if (!alreadySent) {
+        const endOfDayWindow = new Date(now.getTime() + 15 * 60 * 60 * 1000);
         const [meetingCount, taskCount] = await Promise.all([
           prisma.meeting.count({
             where: {
               userId: u.id,
               status: 'SCHEDULED',
-              startedAt: { gte: startOfToday, lte: endOfToday },
+              startedAt: { gte: now, lte: endOfDayWindow },
             },
           }),
           prisma.task.count({
@@ -130,7 +178,7 @@ export class SchedulerWorker {
               status: { in: ['INBOX', 'PLANNED', 'IN_PROGRESS'] },
               OR: [
                 { priority: { in: ['URGENT', 'HIGH'] } },
-                { dueAt: { lte: endOfToday } },
+                { dueAt: { lte: endOfDayWindow } },
               ],
             },
           }),
@@ -147,33 +195,35 @@ export class SchedulerWorker {
   }
 
   /**
-   * 5:00 PM End-of-Day Follow-Up Sweep
+   * 5:00 PM End-of-Day Follow-Up Sweep (evaluated in each user's local timezone)
    */
   private static async checkFollowUpSweep() {
     const now = new Date();
-    // Only fire during the 17:00 hour (first 5 minutes)
-    if (now.getHours() !== 17 || now.getMinutes() > 5) return;
-
-    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0);
-    const endOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59);
-
-    const users = await prisma.user.findMany({ select: { id: true } });
+    const users = await prisma.user.findMany({
+      where: { isActive: true },
+      select: { id: true, timezone: true },
+    });
 
     for (const u of users) {
+      const local = getLocalTimeParts(now, u.timezone);
+      if (local.hour !== 17 || local.minute > 5) continue;
+
+      const since18Hours = new Date(now.getTime() - 18 * 60 * 60 * 1000);
       const alreadySent = await prisma.appNotification.findFirst({
         where: {
           userId: u.id,
           type: 'FOLLOWUP_SWEEP',
-          createdAt: { gte: startOfToday },
+          createdAt: { gte: since18Hours },
         },
       });
 
       if (!alreadySent) {
+        const endOfDayWindow = new Date(now.getTime() + 7 * 60 * 60 * 1000);
         const pendingCount = await prisma.followUp.count({
           where: {
             userId: u.id,
             status: 'OPEN',
-            nextFollowUpAt: { lte: endOfToday },
+            nextFollowUpAt: { lte: endOfDayWindow },
           },
         });
 
@@ -207,6 +257,7 @@ export class SchedulerWorker {
         body: r.title,
         type: 'REMINDER',
         actionUrl: r.taskId ? '/tasks' : (r.meetingId ? '/meetings' : '/dashboard'),
+        urgent: true,
       });
 
       await prisma.reminder.update({

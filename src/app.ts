@@ -25,6 +25,7 @@ import { engopsRouter } from './modules/engops/engops.router';
 import { complianceRouter } from './modules/compliance/compliance.router';
 import { aiDecisionRouter } from './modules/ai-decision/ai-decision.router';
 import { authenticateJwt } from './common/middleware/auth.middleware';
+import { requirePermission } from './common/middleware/tenant.middleware';
 import { MeetingsController } from './modules/meetings/meetings.controller';
 
 export function createApp(): Application {
@@ -53,7 +54,7 @@ export function createApp(): Application {
   app.use('/api/v1/tasks', tasksRouter);
   app.use('/api/v1/followups', followupsRouter);
   app.use('/api/v1/meetings', meetingsRouter);
-  app.use('/api/v1/decisions', authenticateJwt, MeetingsController.getDecisions);
+  app.use('/api/v1/decisions', authenticateJwt, requirePermission('meetings:access'), MeetingsController.getDecisions);
   app.use('/api/v1/notes', notesRouter);
   app.use('/api/v1/dashboard', dashboardRouter);
   app.use('/api/v1/contacts', contactsRouter);

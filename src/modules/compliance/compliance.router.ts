@@ -1,10 +1,11 @@
 import { Router } from 'express';
 import { ComplianceController } from './compliance.controller';
 import { authenticateJwt } from '../../common/middleware/auth.middleware';
+import { requirePermission } from '../../common/middleware/tenant.middleware';
 
 export const complianceRouter = Router();
 
-complianceRouter.use(authenticateJwt);
+complianceRouter.use(authenticateJwt, requirePermission('compliance:access'));
 
 // Tamper-Evident Merkle Audit Trail
 complianceRouter.get('/audit', ComplianceController.listAuditLogs);

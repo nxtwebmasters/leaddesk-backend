@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { IntegrationsController } from './integrations.controller';
 import { authenticateJwt } from '../../common/middleware/auth.middleware';
+import { requirePermission } from '../../common/middleware/tenant.middleware';
 
 export const integrationsRouter = Router();
 
@@ -13,7 +14,7 @@ integrationsRouter.post('/webhooks/:provider/:integrationId', IntegrationsContro
 // ==========================================
 // 2. AUTHENTICATED MANAGEMENT ENDPOINTS
 // ==========================================
-integrationsRouter.use(authenticateJwt);
+integrationsRouter.use(authenticateJwt, requirePermission('integrations:manage'));
 
 // PR Watchdog & Health
 integrationsRouter.get('/pr-watchdog', IntegrationsController.getPrWatchdogStats);

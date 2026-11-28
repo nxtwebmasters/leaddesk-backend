@@ -1,7 +1,9 @@
+import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
 import { prisma } from '../../common/prisma';
 import { TokenService } from './token.service';
 import { MfaService } from './mfa/mfa.service';
+import { EmailService } from '../email/email.service';
 
 export class AuthService {
   private static async issueSessionTokens(user: {
@@ -117,7 +119,13 @@ export class AuthService {
     return this.issueSessionTokens(user);
   }
 
-  public static async register(displayName: string, email: string, password: string, timezone?: string) {
+  public static async register(
+    displayName: string,
+    email: string,
+    password: string,
+    timezone?: string,
+    inviteToken?: string
+  ) {
     const normalizedEmail = email.toLowerCase().trim();
     const existing = await prisma.user.findUnique({
       where: { email: normalizedEmail },
@@ -139,47 +147,82 @@ export class AuthService {
       },
     });
 
-    // Auto-provision default organization, workspace, and team
-    try {
-      const orgSlug = `${displayName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${user.id.slice(0, 6)}`;
-      const org = await prisma.organization.create({
-        data: {
-          name: `${displayName.trim()}'s Organization`,
-          slug: orgSlug,
-          domain: normalizedEmail.split('@')[1] || null,
-        },
-      });
+    let primaryOrgId: string | null = null;
 
-      const workspace = await prisma.workspace.create({
-        data: {
-          name: 'Core Engineering',
-          slug: 'core-eng',
-          description: 'Primary engineering and operations workspace',
-          orgId: org.id,
-        },
+    if (inviteToken) {
+      const invitation = await prisma.orgInvitation.findUnique({
+        where: { token: inviteToken },
       });
-
-      await prisma.team.create({
-        data: {
-          name: 'Platform Pod',
-          description: 'Foundational platform and architecture squad',
-          workspaceId: workspace.id,
-          leadUserId: user.id,
-        },
-      });
-
-      await prisma.orgMembership.create({
-        data: {
-          orgId: org.id,
-          userId: user.id,
-          role: 'OWNER',
-          title: 'Engineering Lead',
-          department: 'Engineering',
-        },
-      });
-    } catch (e) {
-      console.error('Failed to auto-provision organization:', e);
+      if (
+        invitation &&
+        invitation.expiresAt > new Date() &&
+        invitation.email.toLowerCase() === normalizedEmail
+      ) {
+        await prisma.orgMembership.create({
+          data: {
+            orgId: invitation.orgId,
+            userId: user.id,
+            role: invitation.role,
+            title: invitation.title || 'Team Member',
+            department: invitation.department || null,
+          },
+        });
+        await prisma.orgInvitation.delete({ where: { id: invitation.id } });
+        primaryOrgId = invitation.orgId;
+      }
     }
+
+    // Auto-provision default organization, workspace, and team if user did not join via invite
+    if (!primaryOrgId) {
+      try {
+        const orgSlug = `${displayName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${user.id.slice(0, 6)}`;
+        const org = await prisma.organization.create({
+          data: {
+            name: `${displayName.trim()}'s Organization`,
+            slug: orgSlug,
+            domain: normalizedEmail.split('@')[1] || null,
+          },
+        });
+
+        const workspace = await prisma.workspace.create({
+          data: {
+            name: 'Core Engineering',
+            slug: 'core-eng',
+            description: 'Primary engineering and operations workspace',
+            orgId: org.id,
+          },
+        });
+
+        await prisma.team.create({
+          data: {
+            name: 'Platform Pod',
+            description: 'Foundational platform and architecture squad',
+            workspaceId: workspace.id,
+            leadUserId: user.id,
+          },
+        });
+
+        await prisma.orgMembership.create({
+          data: {
+            orgId: org.id,
+            userId: user.id,
+            role: 'OWNER',
+            title: 'Engineering Lead',
+            department: 'Engineering',
+          },
+        });
+        primaryOrgId = org.id;
+      } catch (e) {
+        console.error('Failed to auto-provision organization:', e);
+      }
+    }
+
+    EmailService.sendWelcomeEmail({
+      toEmail: user.email,
+      displayName: user.displayName,
+      userId: user.id,
+      orgId: primaryOrgId,
+    }).catch(() => {});
 
     return this.issueSessionTokens(user);
   }
@@ -290,6 +333,91 @@ export class AuthService {
         where: { userId },
       }),
     ]);
+
+    EmailService.sendSecurityAlertEmail({
+      toEmail: user.email,
+      displayName: user.displayName,
+      userId: user.id,
+      eventTitle: 'Your Password Was Changed',
+      eventDetails: 'Your LeadDesk account password was updated from Account Settings.',
+    }).catch(() => {});
+
+    return { success: true };
+  }
+
+  public static async requestPasswordReset(email: string): Promise<void> {
+    const user = await prisma.user.findUnique({
+      where: { email: email.toLowerCase().trim() },
+      select: { id: true, email: true, displayName: true, isActive: true },
+    });
+
+    if (!user || !user.isActive) {
+      return;
+    }
+
+    const rawToken = crypto.randomBytes(32).toString('hex');
+    const tokenHash = TokenService.hashToken(rawToken);
+    const expiresAt = new Date(Date.now() + 30 * 60 * 1000); // 30 minutes
+
+    await prisma.passwordResetToken.create({
+      data: {
+        userId: user.id,
+        tokenHash,
+        expiresAt,
+      },
+    });
+
+    await EmailService.sendPasswordResetEmail({
+      toEmail: user.email,
+      displayName: user.displayName,
+      token: rawToken,
+      userId: user.id,
+    });
+  }
+
+  public static async resetPassword(rawToken: string, newPassword: string) {
+    const tokenHash = TokenService.hashToken(rawToken);
+    const record = await prisma.passwordResetToken.findUnique({
+      where: { tokenHash },
+      include: { user: { select: { id: true, email: true, displayName: true } } },
+    });
+
+    if (!record || record.usedAt || record.expiresAt < new Date()) {
+      return {
+        success: false,
+        code: 'INVALID_RESET_TOKEN',
+        message: 'This password reset link is invalid or has expired.',
+      };
+    }
+
+    const salt = await bcrypt.genSalt(10);
+    const passwordHash = await bcrypt.hash(newPassword, salt);
+
+    await prisma.$transaction([
+      prisma.user.update({
+        where: { id: record.userId },
+        data: { passwordHash },
+      }),
+      prisma.passwordResetToken.update({
+        where: { id: record.id },
+        data: { usedAt: new Date() },
+      }),
+      prisma.refreshToken.updateMany({
+        where: { userId: record.userId, revokedAt: null },
+        data: { revokedAt: new Date() },
+      }),
+      prisma.mfaTrustedDevice.deleteMany({
+        where: { userId: record.userId },
+      }),
+    ]);
+
+    EmailService.sendSecurityAlertEmail({
+      toEmail: record.user.email,
+      displayName: record.user.displayName,
+      userId: record.user.id,
+      eventTitle: 'Your Password Was Reset',
+      eventDetails: 'Your LeadDesk password was reset via an email recovery link.',
+    }).catch(() => {});
 
     return { success: true };
   }

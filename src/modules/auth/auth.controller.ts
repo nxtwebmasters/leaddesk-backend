@@ -14,6 +14,16 @@ const registerSchema = z.object({
   email: z.string().trim().toLowerCase().email('Please enter a valid email address'),
   password: z.string().min(8, 'Password must be at least 8 characters long'),
   timezone: z.string().optional(),
+  inviteToken: z.string().trim().optional(),
+});
+
+const forgotPasswordSchema = z.object({
+  email: z.string().trim().toLowerCase().email('Please enter a valid email address'),
+});
+
+const resetPasswordSchema = z.object({
+  token: z.string().trim().min(10, 'Reset token is required'),
+  newPassword: z.string().min(8, 'Password must be at least 8 characters long'),
 });
 
 const changePasswordSchema = z.object({
@@ -95,9 +105,9 @@ export class AuthController {
       );
     }
 
-    const { displayName, email, password, timezone } = parseResult.data;
+    const { displayName, email, password, timezone, inviteToken } = parseResult.data;
     try {
-      const result = await AuthService.register(displayName, email, password, timezone);
+      const result = await AuthService.register(displayName, email, password, timezone, inviteToken);
       res.cookie('refreshToken', result.refreshToken, COOKIE_OPTIONS);
       return sendSuccess(
         res,
@@ -178,5 +188,44 @@ export class AuthController {
 
     res.clearCookie('refreshToken', { path: '/' });
     return sendSuccess(res, { message: 'Password updated successfully. Please log in with your new password.' });
+  }
+
+  public static async forgotPassword(req: Request, res: Response) {
+    const parseResult = forgotPasswordSchema.safeParse(req.body);
+    if (!parseResult.success) {
+      return sendError(
+        res,
+        'VALIDATION_ERROR',
+        parseResult.error.errors[0]?.message || 'Please enter a valid email address',
+        400
+      );
+    }
+
+    await AuthService.requestPasswordReset(parseResult.data.email);
+    return sendSuccess(res, {
+      message:
+        'If an account exists for that email address, password reset instructions have been sent.',
+    });
+  }
+
+  public static async resetPassword(req: Request, res: Response) {
+    const parseResult = resetPasswordSchema.safeParse(req.body);
+    if (!parseResult.success) {
+      return sendError(
+        res,
+        'VALIDATION_ERROR',
+        parseResult.error.errors[0]?.message || 'Invalid password reset payload',
+        400
+      );
+    }
+
+    const result = await AuthService.resetPassword(parseResult.data.token, parseResult.data.newPassword);
+    if (!result.success) {
+      return sendError(res, result.code || 'BAD_REQUEST', result.message || 'Invalid or expired reset token', 400);
+    }
+
+    return sendSuccess(res, {
+      message: 'Password reset successfully. You can now sign in with your new password.',
+    });
   }
 }

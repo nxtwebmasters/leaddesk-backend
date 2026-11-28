@@ -1,11 +1,12 @@
 import { Router } from 'express';
 import { FollowUpsController } from './followups.controller';
 import { authenticateJwt } from '../../common/middleware/auth.middleware';
+import { requirePermission } from '../../common/middleware/tenant.middleware';
 
 const router = Router();
 
-// All follow-up endpoints require authentication
-router.use(authenticateJwt);
+// All follow-up endpoints require authentication + RBAC
+router.use(authenticateJwt, requirePermission('followups:access'));
 
 router.post('/', FollowUpsController.create);
 router.get('/', FollowUpsController.list);

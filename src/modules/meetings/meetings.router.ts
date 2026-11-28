@@ -1,11 +1,12 @@
 import { Router } from 'express';
 import { authenticateJwt } from '../../common/middleware/auth.middleware';
+import { requirePermission } from '../../common/middleware/tenant.middleware';
 import { MeetingsController } from './meetings.controller';
 
 const router = Router();
 
-// Protect all meeting routes with JWT
-router.use(authenticateJwt);
+// Protect all meeting routes with JWT + RBAC
+router.use(authenticateJwt, requirePermission('meetings:access'));
 
 // Decisions global query route (placed before /:id)
 router.get('/decisions', MeetingsController.getDecisions);

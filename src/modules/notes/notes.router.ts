@@ -1,11 +1,12 @@
 import { Router } from 'express';
 import { authenticateJwt } from '../../common/middleware/auth.middleware';
+import { requirePermission } from '../../common/middleware/tenant.middleware';
 import { NotesController } from './notes.controller';
 
 const router = Router();
 
-// Protect all note routes with JWT
-router.use(authenticateJwt);
+// Protect all note routes with JWT + RBAC
+router.use(authenticateJwt, requirePermission('notes:access'));
 
 // Distinct tags route (placed before /:id)
 router.get('/tags', NotesController.getTags);

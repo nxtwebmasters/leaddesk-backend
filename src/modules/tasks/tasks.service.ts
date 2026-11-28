@@ -1,10 +1,61 @@
 import { prisma } from '../../common/prisma';
 import { CreateTaskInput, UpdateTaskInput, TaskQueryInput } from './tasks.types';
 import { TaskStatus, Prisma } from '@prisma/client';
+import { EmailService } from '../email/email.service';
+import { NotificationsService } from '../notifications/notifications.service';
+
+async function dispatchTaskAssignmentNotice(
+  assignerUserId: string,
+  task: {
+    title: string;
+    description?: string | null;
+    priority: string;
+    dueAt?: Date | null;
+    assigneeName?: string | null;
+    assigneeEmail?: string | null;
+  }
+) {
+  if (!task.assigneeEmail) return;
+  try {
+    const [assigner, assigneeUser] = await Promise.all([
+      prisma.user.findUnique({ where: { id: assignerUserId }, select: { displayName: true, email: true } }),
+      prisma.user.findUnique({
+        where: { email: task.assigneeEmail.toLowerCase().trim() },
+        select: { id: true },
+      }),
+    ]);
+
+    if (assigner?.email.toLowerCase() === task.assigneeEmail.toLowerCase().trim()) {
+      return;
+    }
+
+    await EmailService.sendTaskAssignedEmail({
+      toEmail: task.assigneeEmail,
+      assigneeName: task.assigneeName,
+      assignerName: assigner?.displayName || 'Team Lead',
+      taskTitle: task.title,
+      taskDescription: task.description,
+      priority: task.priority,
+      dueAt: task.dueAt,
+      userId: assignerUserId,
+    });
+
+    if (assigneeUser && assigneeUser.id !== assignerUserId) {
+      await NotificationsService.sendToUser(assigneeUser.id, {
+        title: `Task Assigned: ${task.title}`,
+        body: `${assigner?.displayName || 'Team Lead'} assigned "${task.title}" (${task.priority}) to you.`,
+        type: 'TASK_ASSIGNED',
+        actionUrl: '/tasks',
+      });
+    }
+  } catch (err) {
+    console.error('Task assignment notification failed:', err);
+  }
+}
 
 export class TasksService {
   public static async create(userId: string, data: CreateTaskInput) {
-    return prisma.task.create({
+    const created = await prisma.task.create({
       data: {
         userId,
         title: data.title,
@@ -22,6 +73,12 @@ export class TasksService {
         subtasks: true,
       },
     });
+
+    if (created.assigneeEmail) {
+      dispatchTaskAssignmentNotice(userId, created).catch(() => {});
+    }
+
+    return created;
   }
 
   public static async list(userId: string, query: TaskQueryInput) {
@@ -99,7 +156,7 @@ export class TasksService {
       return null;
     }
 
-    return prisma.task.update({
+    const updated = await prisma.task.update({
       where: { id },
       data: {
         title: data.title ?? existing.title,
@@ -123,6 +180,15 @@ export class TasksService {
         subtasks: true,
       },
     });
+
+    if (
+      data.assigneeEmail &&
+      data.assigneeEmail.toLowerCase().trim() !== (existing.assigneeEmail || '').toLowerCase().trim()
+    ) {
+      dispatchTaskAssignmentNotice(userId, updated).catch(() => {});
+    }
+
+    return updated;
   }
 
   public static async updateStatus(userId: string, id: string, status: TaskStatus) {

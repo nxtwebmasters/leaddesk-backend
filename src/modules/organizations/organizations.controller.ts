@@ -8,8 +8,12 @@ import {
   InviteMemberSchema,
   AcceptInviteSchema,
   UpdateMemberRoleSchema,
+  UpdateRolePolicySchema,
+  OrgRoleEnum,
 } from './organizations.types';
 import { updateSsoConfigSchema } from '../auth/sso/sso.types';
+import { EmailService } from '../email/email.service';
+import { TestOrgEmailSchema, UpdateOrgEmailConfigSchema } from '../email/email.types';
 import { sendSuccess, sendError } from '../../common/response';
 
 export class OrganizationsController {
@@ -141,12 +145,64 @@ export class OrganizationsController {
         return sendError(res, 'VALIDATION_ERROR', parsed.error.errors[0]?.message || 'Invalid input', 400);
       }
 
-      const memberId = req.params.memberId;
-      const updated = await OrganizationsService.updateMember(memberId, parsed.data);
+      const { id: orgId, memberId } = req.params;
+      const actorRole = req.orgRole!;
+      const updated = await OrganizationsService.updateMember(orgId, memberId, actorRole, parsed.data);
       return sendSuccess(res, { member: updated });
     } catch (error: any) {
       console.error('updateMember error:', error);
-      return sendError(res, 'INTERNAL_ERROR', error.message || 'Failed to update member', 500);
+      const status = error.message?.includes('Only an Organization Owner') ? 403 : 400;
+      return sendError(res, 'BAD_REQUEST', error.message || 'Failed to update member', status);
+    }
+  }
+
+  static async getRbacMatrix(req: Request, res: Response) {
+    try {
+      const orgId = req.params.id;
+      const matrix = await OrganizationsService.getRbacMatrix(orgId);
+      return sendSuccess(res, matrix);
+    } catch (error: any) {
+      console.error('getRbacMatrix error:', error);
+      return sendError(res, 'INTERNAL_ERROR', error.message || 'Failed to load RBAC matrix', 500);
+    }
+  }
+
+  static async updateRolePolicy(req: Request, res: Response) {
+    try {
+      const roleParsed = OrgRoleEnum.safeParse(req.params.role);
+      if (!roleParsed.success) {
+        return sendError(res, 'VALIDATION_ERROR', 'Invalid role specified', 400);
+      }
+
+      const parsed = UpdateRolePolicySchema.safeParse(req.body);
+      if (!parsed.success) {
+        return sendError(res, 'VALIDATION_ERROR', parsed.error.errors[0]?.message || 'Invalid policy input', 400);
+      }
+
+      const updated = await OrganizationsService.updateRolePolicy(
+        req.params.id,
+        roleParsed.data,
+        parsed.data
+      );
+      return sendSuccess(res, { rolePolicy: updated });
+    } catch (error: any) {
+      console.error('updateRolePolicy error:', error);
+      return sendError(res, 'BAD_REQUEST', error.message || 'Failed to update role policy', 400);
+    }
+  }
+
+  static async resetRolePolicy(req: Request, res: Response) {
+    try {
+      const roleParsed = OrgRoleEnum.safeParse(req.params.role);
+      if (!roleParsed.success) {
+        return sendError(res, 'VALIDATION_ERROR', 'Invalid role specified', 400);
+      }
+
+      const reset = await OrganizationsService.resetRolePolicy(req.params.id, roleParsed.data);
+      return sendSuccess(res, { rolePolicy: reset });
+    } catch (error: any) {
+      console.error('resetRolePolicy error:', error);
+      return sendError(res, 'BAD_REQUEST', error.message || 'Failed to reset role policy', 400);
     }
   }
 
@@ -218,6 +274,104 @@ export class OrganizationsController {
     } catch (error: any) {
       console.error('revokeScimToken error:', error);
       return sendError(res, 'INTERNAL_ERROR', error.message || 'Failed to revoke SCIM token', 500);
+    }
+  }
+
+  static async previewInvitation(req: Request, res: Response) {
+    try {
+      const preview = await OrganizationsService.previewInvitation(req.params.token);
+      return sendSuccess(res, { invitation: preview });
+    } catch (error: any) {
+      return sendError(res, 'NOT_FOUND', error.message || 'Invalid invitation link', 404);
+    }
+  }
+
+  static async resendInvitation(req: Request, res: Response) {
+    try {
+      const actorId = (req as any).user.userId;
+      const invitation = await OrganizationsService.resendInvitation(
+        req.params.id,
+        req.params.inviteId,
+        actorId
+      );
+      return sendSuccess(res, { invitation });
+    } catch (error: any) {
+      return sendError(res, 'BAD_REQUEST', error.message || 'Failed to resend invitation', 400);
+    }
+  }
+
+  static async revokeInvitation(req: Request, res: Response) {
+    try {
+      await OrganizationsService.revokeInvitation(req.params.id, req.params.inviteId);
+      return sendSuccess(res, { revoked: true });
+    } catch (error: any) {
+      return sendError(res, 'BAD_REQUEST', error.message || 'Failed to revoke invitation', 400);
+    }
+  }
+
+  static async getEmailConfig(req: Request, res: Response) {
+    try {
+      const config = await EmailService.getOrgEmailConfig(req.params.id);
+      return sendSuccess(res, config);
+    } catch (error: any) {
+      console.error('getEmailConfig error:', error);
+      return sendError(res, 'INTERNAL_ERROR', error.message || 'Failed to load email settings', 500);
+    }
+  }
+
+  static async updateEmailConfig(req: Request, res: Response) {
+    try {
+      const parsed = UpdateOrgEmailConfigSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return sendError(
+          res,
+          'VALIDATION_ERROR',
+          parsed.error.errors[0]?.message || 'Invalid email SMTP configuration',
+          400
+        );
+      }
+      if (parsed.data.isSystemDefault !== undefined && req.orgRole !== 'OWNER') {
+        return sendError(
+          res,
+          'FORBIDDEN',
+          'Only an Organization Owner can toggle the solution-wide default SMTP setting',
+          403
+        );
+      }
+      const updated = await EmailService.upsertOrgEmailConfig(req.params.id, parsed.data);
+      return sendSuccess(res, updated);
+    } catch (error: any) {
+      console.error('updateEmailConfig error:', error);
+      return sendError(res, 'BAD_REQUEST', error.message || 'Failed to update email settings', 400);
+    }
+  }
+
+  static async testEmailConfig(req: Request, res: Response) {
+    try {
+      const parsed = TestOrgEmailSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return sendError(
+          res,
+          'VALIDATION_ERROR',
+          parsed.error.errors[0]?.message || 'Valid recipient email required',
+          400
+        );
+      }
+      const userId = (req as any).user?.userId || null;
+      const result = await EmailService.testOrgEmailConfig(req.params.id, parsed.data.toEmail, userId);
+      return sendSuccess(res, result);
+    } catch (error: any) {
+      console.error('testEmailConfig error:', error);
+      return sendError(res, 'BAD_REQUEST', error.message || 'Failed to send test email', 400);
+    }
+  }
+
+  static async getEmailLogs(req: Request, res: Response) {
+    try {
+      const logs = await EmailService.getEmailLogs(req.params.id);
+      return sendSuccess(res, logs);
+    } catch (error: any) {
+      return sendError(res, 'INTERNAL_ERROR', error.message || 'Failed to load email delivery logs', 500);
     }
   }
 }

@@ -8,7 +8,15 @@ import {
   CreateTeamInput,
   InviteMemberInput,
   UpdateMemberRoleInput,
+  UpdateRolePolicyInput,
 } from './organizations.types';
+import {
+  DEFAULT_ROLE_DEFINITIONS,
+  PERMISSIONS_CATALOG,
+  resolveEffectivePermissions,
+  sanitizePermissionList,
+} from './rbac.catalog';
+import { EmailService } from '../email/email.service';
 
 function slugify(text: string): string {
   return text
@@ -74,10 +82,11 @@ export class OrganizationsService {
 
   static async getMyOrganizations(userId: string) {
     const memberships = await prisma.orgMembership.findMany({
-      where: { userId },
+      where: { userId, isActive: true },
       include: {
         organization: {
           include: {
+            rolePolicies: true,
             workspaces: {
               include: {
                 teams: true,
@@ -95,13 +104,30 @@ export class OrganizationsService {
       orderBy: { joinedAt: 'asc' },
     });
 
-    return memberships.map((m: any) => ({
-      membershipId: m.id,
-      role: m.role,
-      title: m.title,
-      department: m.department,
-      organization: m.organization,
-    }));
+    return memberships.map((m: any) => {
+      const rolePolicy = (m.organization.rolePolicies || []).find(
+        (p: any) => p.role === m.role
+      );
+      const roleTemplate = DEFAULT_ROLE_DEFINITIONS[m.role as keyof typeof DEFAULT_ROLE_DEFINITIONS];
+      const effectivePermissions = resolveEffectivePermissions(
+        m.role,
+        rolePolicy ? rolePolicy.permissions : null,
+        m.grantedPermissions,
+        m.revokedPermissions
+      );
+      return {
+        membershipId: m.id,
+        role: m.role,
+        roleDisplayName: rolePolicy?.displayName || roleTemplate?.displayName || m.role,
+        roleDescription: rolePolicy?.description || roleTemplate?.description || '',
+        effectivePermissions,
+        grantedPermissions: m.grantedPermissions || [],
+        revokedPermissions: m.revokedPermissions || [],
+        title: m.title,
+        department: m.department,
+        organization: m.organization,
+      };
+    });
   }
 
   static async getOrganizationDetails(orgId: string) {
@@ -220,18 +246,125 @@ export class OrganizationsService {
     const expiresAt = new Date();
     expiresAt.setDate(expiresAt.getDate() + 7); // 7 day expiration
 
+    const [org, inviter] = await Promise.all([
+      prisma.organization.findUnique({ where: { id: orgId }, select: { name: true } }),
+      prisma.user.findUnique({ where: { id: invitedById }, select: { displayName: true } }),
+    ]);
+
     const invitation = await prisma.orgInvitation.create({
       data: {
         orgId,
         email: input.email,
         role: input.role,
+        title: input.title || null,
+        department: input.department || null,
         token,
         expiresAt,
         invitedById,
       },
     });
 
-    return invitation;
+    const emailResult = await EmailService.sendInvitationEmail({
+      toEmail: invitation.email,
+      organizationName: org?.name || 'LeadDesk Organization',
+      inviterName: inviter?.displayName || 'Organization Admin',
+      role: invitation.role,
+      title: invitation.title,
+      department: invitation.department,
+      token: invitation.token,
+      expiresAt: invitation.expiresAt,
+      orgId,
+      invitedById,
+    });
+
+    return {
+      ...invitation,
+      emailSent: emailResult.sent,
+      emailError: emailResult.error || null,
+    };
+  }
+
+  static async previewInvitation(token: string) {
+    const invitation = await prisma.orgInvitation.findUnique({
+      where: { token },
+      include: { organization: { select: { id: true, name: true, slug: true } } },
+    });
+
+    if (!invitation) {
+      throw new Error('Invitation link is invalid or has already been accepted.');
+    }
+
+    if (invitation.expiresAt < new Date()) {
+      throw new Error('This invitation link has expired. Please ask your administrator to resend it.');
+    }
+
+    const [inviter, existingUser] = await Promise.all([
+      prisma.user.findUnique({ where: { id: invitation.invitedById }, select: { displayName: true } }),
+      prisma.user.findUnique({ where: { email: invitation.email }, select: { id: true } }),
+    ]);
+
+    return {
+      email: invitation.email,
+      role: invitation.role,
+      title: invitation.title,
+      department: invitation.department,
+      expiresAt: invitation.expiresAt,
+      organizationId: invitation.organization.id,
+      organizationName: invitation.organization.name,
+      organizationSlug: invitation.organization.slug,
+      inviterName: inviter?.displayName || 'Organization Admin',
+      userExists: !!existingUser,
+    };
+  }
+
+  static async resendInvitation(orgId: string, inviteId: string, actorId: string) {
+    const existing = await prisma.orgInvitation.findFirst({
+      where: { id: inviteId, orgId },
+      include: { organization: { select: { name: true } } },
+    });
+    if (!existing) {
+      throw new Error('Invitation not found');
+    }
+
+    const expiresAt = new Date();
+    expiresAt.setDate(expiresAt.getDate() + 7);
+
+    const [updated, actor] = await Promise.all([
+      prisma.orgInvitation.update({
+        where: { id: existing.id },
+        data: { expiresAt },
+      }),
+      prisma.user.findUnique({ where: { id: actorId }, select: { displayName: true } }),
+    ]);
+
+    const emailResult = await EmailService.sendInvitationEmail({
+      toEmail: updated.email,
+      organizationName: existing.organization.name,
+      inviterName: actor?.displayName || 'Organization Admin',
+      role: updated.role,
+      title: updated.title,
+      department: updated.department,
+      token: updated.token,
+      expiresAt: updated.expiresAt,
+      orgId,
+      invitedById: actorId,
+    });
+
+    return {
+      ...updated,
+      emailSent: emailResult.sent,
+      emailError: emailResult.error || null,
+    };
+  }
+
+  static async revokeInvitation(orgId: string, inviteId: string) {
+    const existing = await prisma.orgInvitation.findFirst({
+      where: { id: inviteId, orgId },
+    });
+    if (!existing) {
+      throw new Error('Invitation not found');
+    }
+    await prisma.orgInvitation.delete({ where: { id: existing.id } });
   }
 
   static async acceptInvitation(userId: string, token: string) {
@@ -248,17 +381,43 @@ export class OrganizationsService {
       throw new Error('Invitation has expired');
     }
 
-    const membership = await prisma.orgMembership.create({
-      data: {
-        orgId: invitation.orgId,
-        userId,
-        role: invitation.role,
-        title: 'Team Member',
-      },
-      include: {
-        organization: true,
-      },
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { id: true, email: true },
     });
+
+    if (!user) {
+      throw new Error('User account not found');
+    }
+
+    if (user.email.toLowerCase() !== invitation.email.toLowerCase()) {
+      throw new Error(`This invitation was sent to ${invitation.email}. Please sign in with that email address.`);
+    }
+
+    const existingMembership = await prisma.orgMembership.findUnique({
+      where: {
+        orgId_userId: {
+          orgId: invitation.orgId,
+          userId,
+        },
+      },
+      include: { organization: true },
+    });
+
+    const membership =
+      existingMembership ||
+      (await prisma.orgMembership.create({
+        data: {
+          orgId: invitation.orgId,
+          userId,
+          role: invitation.role,
+          title: invitation.title || 'Team Member',
+          department: invitation.department || null,
+        },
+        include: {
+          organization: true,
+        },
+      }));
 
     // Delete used invitation
     await prisma.orgInvitation.delete({
@@ -268,7 +427,48 @@ export class OrganizationsService {
     return membership;
   }
 
-  static async updateMember(membershipId: string, input: UpdateMemberRoleInput) {
+  static async updateMember(
+    orgId: string,
+    membershipId: string,
+    actorRole: OrgRole,
+    input: UpdateMemberRoleInput
+  ) {
+    const existing = await prisma.orgMembership.findUnique({
+      where: { id: membershipId },
+    });
+
+    if (!existing || existing.orgId !== orgId) {
+      throw new Error('Organization membership not found');
+    }
+
+    if (existing.role === OrgRole.OWNER && actorRole !== OrgRole.OWNER) {
+      throw new Error('Only an Organization Owner can modify an Owner membership');
+    }
+
+    if (input.role === OrgRole.OWNER && actorRole !== OrgRole.OWNER) {
+      throw new Error('Only an Organization Owner can assign the OWNER role');
+    }
+
+    if (existing.role === OrgRole.OWNER && input.role && input.role !== OrgRole.OWNER) {
+      const ownerCount = await prisma.orgMembership.count({
+        where: { orgId, role: OrgRole.OWNER },
+      });
+      if (ownerCount <= 1) {
+        throw new Error('Cannot demote the sole owner of an organization');
+      }
+    }
+
+    const granted =
+      input.grantedPermissions !== undefined
+        ? sanitizePermissionList(input.grantedPermissions)
+        : undefined;
+    const revoked =
+      input.revokedPermissions !== undefined
+        ? sanitizePermissionList(input.revokedPermissions).filter(
+            (p) => !(granted || []).includes(p)
+          )
+        : undefined;
+
     return prisma.orgMembership.update({
       where: { id: membershipId },
       data: {
@@ -276,6 +476,8 @@ export class OrganizationsService {
         ...(input.title !== undefined ? { title: input.title } : {}),
         ...(input.department !== undefined ? { department: input.department } : {}),
         ...(input.reportsToId !== undefined ? { reportsToId: input.reportsToId } : {}),
+        ...(granted !== undefined ? { grantedPermissions: granted } : {}),
+        ...(revoked !== undefined ? { revokedPermissions: revoked } : {}),
       },
       include: {
         user: {
@@ -287,6 +489,103 @@ export class OrganizationsService {
         },
       },
     });
+  }
+
+  static async getRbacMatrix(orgId: string) {
+    const customPolicies = await prisma.orgRolePolicy.findMany({
+      where: { orgId },
+    });
+    const policyMap = new Map(customPolicies.map((p) => [p.role, p]));
+
+    const roles = (Object.keys(DEFAULT_ROLE_DEFINITIONS) as Array<keyof typeof DEFAULT_ROLE_DEFINITIONS>).map(
+      (roleKey) => {
+        const def = DEFAULT_ROLE_DEFINITIONS[roleKey];
+        const custom = policyMap.get(roleKey as OrgRole);
+        const permissions =
+          roleKey === 'OWNER'
+            ? [...def.defaultPermissions]
+            : custom
+              ? sanitizePermissionList(custom.permissions)
+              : [...def.defaultPermissions];
+
+        return {
+          role: def.role,
+          displayName: custom?.displayName || def.displayName,
+          description: custom?.description ?? def.description,
+          isImmutable: def.isImmutable,
+          isCustomized: !!custom && !def.isImmutable,
+          permissions,
+          defaultPermissions: def.defaultPermissions,
+        };
+      }
+    );
+
+    return {
+      permissionsCatalog: PERMISSIONS_CATALOG,
+      roles,
+    };
+  }
+
+  static async updateRolePolicy(
+    orgId: string,
+    role: OrgRole,
+    input: UpdateRolePolicyInput
+  ) {
+    const def = DEFAULT_ROLE_DEFINITIONS[role as keyof typeof DEFAULT_ROLE_DEFINITIONS];
+    if (!def) {
+      throw new Error('Invalid role specified');
+    }
+    if (def.isImmutable) {
+      throw new Error('The OWNER role has immutable full system access and cannot be restricted');
+    }
+
+    const sanitized = sanitizePermissionList(input.permissions);
+    const saved = await prisma.orgRolePolicy.upsert({
+      where: {
+        orgId_role: { orgId, role },
+      },
+      create: {
+        orgId,
+        role,
+        displayName: input.displayName || def.displayName,
+        description: input.description ?? def.description,
+        permissions: sanitized,
+      },
+      update: {
+        ...(input.displayName ? { displayName: input.displayName } : {}),
+        ...(input.description !== undefined ? { description: input.description } : {}),
+        permissions: sanitized,
+      },
+    });
+
+    return {
+      role: saved.role,
+      displayName: saved.displayName,
+      description: saved.description || def.description,
+      isImmutable: false,
+      isCustomized: true,
+      permissions: saved.permissions,
+      defaultPermissions: def.defaultPermissions,
+    };
+  }
+
+  static async resetRolePolicy(orgId: string, role: OrgRole) {
+    const def = DEFAULT_ROLE_DEFINITIONS[role as keyof typeof DEFAULT_ROLE_DEFINITIONS];
+    if (!def) {
+      throw new Error('Invalid role specified');
+    }
+    await prisma.orgRolePolicy.deleteMany({
+      where: { orgId, role },
+    });
+    return {
+      role: def.role,
+      displayName: def.displayName,
+      description: def.description,
+      isImmutable: def.isImmutable,
+      isCustomized: false,
+      permissions: [...def.defaultPermissions],
+      defaultPermissions: def.defaultPermissions,
+    };
   }
 
   static async removeMember(orgId: string, membershipId: string) {

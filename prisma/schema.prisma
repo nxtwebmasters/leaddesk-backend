@@ -111,6 +111,7 @@ model User {
   updatedAt                 DateTime        @updatedAt
 
   refreshTokens     RefreshToken[]
+  passwordResetTokens PasswordResetToken[]
   mfaTrustedDevices MfaTrustedDevice[]
   inboxItems     InboxItem[]
   tasks          Task[]
@@ -121,8 +122,10 @@ model User {
   calendarEvents    CalendarEvent[]
   reminders         Reminder[]
   attachments       Attachment[]
-  pushSubscriptions PushSubscription[]
-  notifications     AppNotification[]
+  pushSubscriptions      PushSubscription[]
+  notifications          AppNotification[]
+  notificationPreference NotificationPreference?
+  notificationLogs       NotificationDeliveryLog[]
   decisions         Decision[]
   orgMemberships    OrgMembership[]
   ledTeams          Team[]              @relation("TeamLead")
@@ -166,6 +169,21 @@ model MfaTrustedDevice {
   @@index([userId])
   @@index([expiresAt])
   @@map("mfa_trusted_devices")
+}
+
+model PasswordResetToken {
+  id        String    @id @default(uuid()) @db.Uuid
+  tokenHash String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  userId    String    @db.Uuid
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+  @@map("password_reset_tokens")
 }
 
 model InboxItem {
@@ -486,16 +504,21 @@ model Contact {
 }
 
 model PushSubscription {
-  id         String   @id @default(uuid()) @db.Uuid
-  endpoint   String   @unique
-  p256dh     String
-  auth       String
-  userAgent  String?
-  createdAt  DateTime @default(now())
-  updatedAt  DateTime @updatedAt
+  id            String    @id @default(uuid()) @db.Uuid
+  endpoint      String    @unique
+  p256dh        String
+  auth          String
+  userAgent     String?
+  deviceName    String?
+  browser       String?
+  os            String?
+  lastSuccessAt DateTime?
+  lastError     String?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
 
-  userId     String   @db.Uuid
-  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId        String    @db.Uuid
+  user          User      @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId])
   @@map("push_subscriptions")
@@ -505,7 +528,7 @@ model AppNotification {
   id        String   @id @default(uuid()) @db.Uuid
   title     String
   body      String   @db.Text
-  type      String   @default("GENERAL") // DAILY_KICKOFF, MEETING_ALERT, FOLLOWUP_SWEEP, REMINDER, GENERAL
+  type      String   @default("GENERAL") // DAILY_KICKOFF, MEETING_ALERT, FOLLOWUP_SWEEP, REMINDER, TASK_ASSIGNED, GENERAL
   isRead    Boolean  @default(false)
   actionUrl String?
   createdAt DateTime @default(now())
@@ -515,6 +538,67 @@ model AppNotification {
 
   @@index([userId, isRead, createdAt])
   @@map("app_notifications")
+}
+
+model NotificationPreference {
+  id                         String   @id @default(uuid()) @db.Uuid
+  inAppEnabled               Boolean  @default(true)
+  webPushEnabled             Boolean  @default(true)
+  emailEnabled               Boolean  @default(false)
+  ntfyEnabled                Boolean  @default(false)
+  slackEnabled               Boolean  @default(false)
+  discordEnabled             Boolean  @default(false)
+  teamsEnabled               Boolean  @default(false)
+  telegramEnabled            Boolean  @default(false)
+  webhookEnabled             Boolean  @default(false)
+
+  emailAddress               String?
+  smtpHost                   String?
+  smtpPort                   Int      @default(587)
+  smtpSecure                 Boolean  @default(false)
+  smtpUser                   String?
+  smtpPassEncrypted          String?  @db.Text
+  smtpFrom                   String?
+
+  ntfyTopicUrl               String?
+  ntfyTokenEncrypted         String?  @db.Text
+  slackWebhookUrl            String?
+  discordWebhookUrl          String?
+  teamsWebhookUrl            String?
+  telegramBotTokenEncrypted  String?  @db.Text
+  telegramChatId             String?
+  webhookUrl                 String?
+  webhookSecretEncrypted     String?  @db.Text
+
+  enabledTypes               String[] @default(["DAILY_KICKOFF", "MEETING_ALERT", "FOLLOWUP_SWEEP", "REMINDER", "TASK_ASSIGNED", "GENERAL"])
+  quietHoursEnabled          Boolean  @default(false)
+  quietHoursStart            String   @default("22:00")
+  quietHoursEnd              String   @default("08:00")
+  bypassQuietForUrgent       Boolean  @default(true)
+
+  createdAt                  DateTime @default(now())
+  updatedAt                  DateTime @updatedAt
+
+  userId                     String   @unique @db.Uuid
+  user                       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("notification_preferences")
+}
+
+model NotificationDeliveryLog {
+  id             String   @id @default(uuid()) @db.Uuid
+  notificationId String?  @db.Uuid
+  channel        String   // IN_APP, WEB_PUSH, EMAIL, NTFY, SLACK, DISCORD, TEAMS, TELEGRAM, WEBHOOK
+  target         String?
+  status         String   // DELIVERED, FAILED, SKIPPED_QUIET_HOURS, SKIPPED_DISABLED
+  errorMessage   String?
+  createdAt      DateTime @default(now())
+
+  userId         String   @db.Uuid
+  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@map("notification_delivery_logs")
 }
 
 // ==========================================
@@ -546,6 +630,10 @@ model Organization {
   // Enterprise SCIM 2.0 User Provisioning
   scimEnabled    Boolean         @default(false)
   scimApiKey     String?         @unique
+
+  emailConfig    EmailConfiguration?
+  emailLogs      EmailDeliveryLog[]
+  rolePolicies   OrgRolePolicy[]
 
   workspaces     Workspace[]
   memberships    OrgMembership[]
@@ -616,13 +704,15 @@ model Team {
 }
 
 model OrgMembership {
-  id             String          @id @default(uuid()) @db.Uuid
-  role           OrgRole         @default(MEMBER)
-  title          String?
-  department     String?
-  isActive       Boolean         @default(true)
-  joinedAt       DateTime        @default(now())
-  updatedAt      DateTime        @updatedAt
+  id                 String          @id @default(uuid()) @db.Uuid
+  role               OrgRole         @default(MEMBER)
+  title              String?
+  department         String?
+  isActive           Boolean         @default(true)
+  grantedPermissions String[]        @default([])
+  revokedPermissions String[]        @default([])
+  joinedAt           DateTime        @default(now())
+  updatedAt          DateTime        @updatedAt
 
   orgId          String          @db.Uuid
   organization   Organization    @relation(fields: [orgId], references: [id], onDelete: Cascade)
@@ -640,6 +730,22 @@ model OrgMembership {
   @@index([orgId, role])
   @@index([reportsToId])
   @@map("org_memberships")
+}
+
+model OrgRolePolicy {
+  id          String       @id @default(uuid()) @db.Uuid
+  role        OrgRole
+  displayName String
+  description String?
+  permissions String[]     @default([])
+  createdAt   DateTime     @default(now())
+  updatedAt   DateTime     @updatedAt
+
+  orgId        String       @db.Uuid
+  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@unique([orgId, role])
+  @@map("org_role_policies")
 }
 
 model TeamMembership {
@@ -661,6 +767,8 @@ model OrgInvitation {
   id             String          @id @default(uuid()) @db.Uuid
   email          String
   role           OrgRole         @default(MEMBER)
+  title          String?
+  department     String?
   token          String          @unique
   expiresAt      DateTime
   invitedById    String          @db.Uuid
@@ -671,6 +779,51 @@ model OrgInvitation {
 
   @@index([orgId, email])
   @@map("org_invitations")
+}
+
+model EmailConfiguration {
+  id                String        @id @default(uuid()) @db.Uuid
+  isEnabled         Boolean       @default(false)
+  isSystemDefault   Boolean       @default(false)
+  providerPreset    String        @default("CUSTOM")
+  smtpHost          String?
+  smtpPort          Int           @default(587)
+  smtpSecure        Boolean       @default(false)
+  smtpUser          String?
+  smtpPassEncrypted String?       @db.Text
+  smtpFromName      String        @default("LeadDesk")
+  smtpFromEmail     String?
+  replyTo           String?
+  lastTestedAt      DateTime?
+  lastTestStatus    String?
+  lastTestError     String?
+  createdAt         DateTime      @default(now())
+  updatedAt         DateTime      @updatedAt
+
+  orgId             String?       @unique @db.Uuid
+  organization      Organization? @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@map("email_configurations")
+}
+
+model EmailDeliveryLog {
+  id           String        @id @default(uuid()) @db.Uuid
+  templateType String        // INVITATION, WELCOME, PASSWORD_RESET, SECURITY_ALERT, NOTIFICATION, TASK_ASSIGNED, WEEKLY_DIGEST, TEST
+  toEmail      String
+  subject      String
+  status       String        // SENT | FAILED
+  messageId    String?
+  smtpSource   String?
+  errorMessage String?
+  userId       String?       @db.Uuid
+  createdAt    DateTime      @default(now())
+
+  orgId        String?       @db.Uuid
+  organization Organization? @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@index([orgId, createdAt])
+  @@index([toEmail, createdAt])
+  @@map("email_delivery_logs")
 }
 
 // ==========================================

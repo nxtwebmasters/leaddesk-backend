@@ -1,11 +1,12 @@
 import { Router } from 'express';
 import { TasksController } from './tasks.controller';
 import { authenticateJwt } from '../../common/middleware/auth.middleware';
+import { requirePermission } from '../../common/middleware/tenant.middleware';
 
 const router = Router();
 
-// All task endpoints require authentication
-router.use(authenticateJwt);
+// All task endpoints require authentication + RBAC
+router.use(authenticateJwt, requirePermission('tasks:access'));
 
 router.post('/', TasksController.create);
 router.get('/', TasksController.list);

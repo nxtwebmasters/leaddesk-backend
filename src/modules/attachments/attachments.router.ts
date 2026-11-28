@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import multer from 'multer';
 import { authenticateJwt } from '../../common/middleware/auth.middleware';
+import { requirePermission } from '../../common/middleware/tenant.middleware';
 import { AttachmentsController } from './attachments.controller';
 
 const router = Router();
@@ -26,9 +27,9 @@ router.get('/:id/download', AttachmentsController.download);
 router.get('/:id/view', AttachmentsController.view);
 
 // Authenticated CRUD endpoints
-router.post('/upload', authenticateJwt, upload.single('file'), AttachmentsController.upload);
-router.get('/', authenticateJwt, AttachmentsController.list);
-router.get('/:id', authenticateJwt, AttachmentsController.getById);
-router.delete('/:id', authenticateJwt, AttachmentsController.delete);
+router.post('/upload', authenticateJwt, requirePermission('notes:access'), upload.single('file'), AttachmentsController.upload);
+router.get('/', authenticateJwt, requirePermission('notes:access'), AttachmentsController.list);
+router.get('/:id', authenticateJwt, requirePermission('notes:access'), AttachmentsController.getById);
+router.delete('/:id', authenticateJwt, requirePermission('notes:access'), AttachmentsController.delete);
 
 export { router as attachmentsRouter };

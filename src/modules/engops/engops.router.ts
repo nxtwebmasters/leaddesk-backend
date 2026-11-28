@@ -1,10 +1,11 @@
 import { Router } from 'express';
 import { EngOpsController } from './engops.controller';
 import { authenticateJwt } from '../../common/middleware/auth.middleware';
+import { requirePermission } from '../../common/middleware/tenant.middleware';
 
 export const engopsRouter = Router();
 
-engopsRouter.use(authenticateJwt);
+engopsRouter.use(authenticateJwt, requirePermission('engops:access'));
 
 // DORA 4 Metrics Scorecard
 engopsRouter.get('/dora', EngOpsController.getDoraScorecard);

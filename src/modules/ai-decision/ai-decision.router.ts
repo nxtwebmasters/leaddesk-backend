@@ -1,10 +1,11 @@
 import { Router } from 'express';
 import { AiDecisionController } from './ai-decision.controller';
 import { authenticateJwt } from '../../common/middleware/auth.middleware';
+import { requirePermission } from '../../common/middleware/tenant.middleware';
 
 export const aiDecisionRouter = Router();
 
-aiDecisionRouter.use(authenticateJwt);
+aiDecisionRouter.use(authenticateJwt, requirePermission('ai:access'));
 
 // 1. Vector Memory & Semantic Search
 aiDecisionRouter.post('/vector/index', AiDecisionController.indexDocument);

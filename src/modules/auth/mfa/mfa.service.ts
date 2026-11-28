@@ -3,6 +3,7 @@ import bcrypt from 'bcryptjs';
 import QRCode from 'qrcode';
 import { prisma } from '../../../common/prisma';
 import { env } from '../../../config/env';
+import { EmailService } from '../../email/email.service';
 
 const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 const BACKUP_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -421,6 +422,8 @@ export class MfaService {
       where: { id: userId },
       select: {
         id: true,
+        email: true,
+        displayName: true,
         mfaPendingSecretEncrypted: true,
       },
     });
@@ -446,6 +449,14 @@ export class MfaService {
         mfaVerifiedAt: new Date(),
       },
     });
+
+    EmailService.sendSecurityAlertEmail({
+      toEmail: user.email,
+      displayName: user.displayName,
+      userId: user.id,
+      eventTitle: 'Multi-Factor Authentication (MFA) Enabled',
+      eventDetails: 'Two-factor authenticator protection was enabled on your LeadDesk account.',
+    }).catch(() => {});
 
     return {
       mfaEnabled: true,
@@ -538,6 +549,8 @@ export class MfaService {
       where: { id: userId },
       select: {
         id: true,
+        email: true,
+        displayName: true,
         passwordHash: true,
         mfaEnabled: true,
       },
@@ -565,6 +578,14 @@ export class MfaService {
         mfaVerifiedAt: null,
       },
     });
+
+    EmailService.sendSecurityAlertEmail({
+      toEmail: user.email,
+      displayName: user.displayName,
+      userId: user.id,
+      eventTitle: 'Multi-Factor Authentication (MFA) Disabled',
+      eventDetails: 'Two-factor authenticator protection was turned off for your LeadDesk account.',
+    }).catch(() => {});
 
     return { mfaEnabled: false };
   }

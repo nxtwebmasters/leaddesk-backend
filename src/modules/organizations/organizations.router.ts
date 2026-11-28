@@ -1,10 +1,12 @@
 import { Router } from 'express';
 import { OrganizationsController } from './organizations.controller';
 import { authenticateJwt } from '../../common/middleware/auth.middleware';
-import { tenantContext, requireOrgRole } from '../../common/middleware/tenant.middleware';
-import { OrgRole } from './organizations.types';
+import { tenantContext, requirePermission } from '../../common/middleware/tenant.middleware';
 
 export const organizationsRouter = Router();
+
+// Public invitation preview (before auth so new/unauthenticated invitees can inspect invite link)
+organizationsRouter.get('/invitations/preview/:token', OrganizationsController.previewInvitation);
 
 organizationsRouter.use(authenticateJwt);
 
@@ -18,7 +20,7 @@ organizationsRouter.get('/:id', tenantContext, OrganizationsController.getOrgani
 organizationsRouter.patch(
   '/:id',
   tenantContext,
-  requireOrgRole(OrgRole.OWNER, OrgRole.ORG_ADMIN),
+  requirePermission('org:settings'),
   OrganizationsController.updateOrganization
 );
 
@@ -26,64 +28,129 @@ organizationsRouter.patch(
 organizationsRouter.post(
   '/:id/workspaces',
   tenantContext,
-  requireOrgRole(OrgRole.OWNER, OrgRole.ORG_ADMIN, OrgRole.DIRECTOR),
+  requirePermission('org:settings'),
   OrganizationsController.createWorkspace
 );
 
 organizationsRouter.post(
   '/:id/teams',
   tenantContext,
-  requireOrgRole(OrgRole.OWNER, OrgRole.ORG_ADMIN, OrgRole.DIRECTOR, OrgRole.MANAGER),
+  requirePermission('org:settings'),
   OrganizationsController.createTeam
 );
 
-// Member Invites & Management
+// Member Invites & RBAC Management
 organizationsRouter.post(
   '/:id/invitations',
   tenantContext,
-  requireOrgRole(OrgRole.OWNER, OrgRole.ORG_ADMIN),
+  requirePermission('rbac:manage', 'org:settings'),
   OrganizationsController.inviteMember
+);
+
+organizationsRouter.post(
+  '/:id/invitations/:inviteId/resend',
+  tenantContext,
+  requirePermission('rbac:manage', 'org:settings'),
+  OrganizationsController.resendInvitation
+);
+
+organizationsRouter.delete(
+  '/:id/invitations/:inviteId',
+  tenantContext,
+  requirePermission('rbac:manage', 'org:settings'),
+  OrganizationsController.revokeInvitation
+);
+
+// Centralized Enterprise Email / SMTP Configuration
+organizationsRouter.get(
+  '/:id/email',
+  tenantContext,
+  requirePermission('org:settings'),
+  OrganizationsController.getEmailConfig
+);
+organizationsRouter.put(
+  '/:id/email',
+  tenantContext,
+  requirePermission('org:settings'),
+  OrganizationsController.updateEmailConfig
+);
+organizationsRouter.post(
+  '/:id/email/test',
+  tenantContext,
+  requirePermission('org:settings'),
+  OrganizationsController.testEmailConfig
+);
+organizationsRouter.get(
+  '/:id/email/logs',
+  tenantContext,
+  requirePermission('org:settings'),
+  OrganizationsController.getEmailLogs
 );
 
 organizationsRouter.patch(
   '/:id/members/:memberId',
   tenantContext,
-  requireOrgRole(OrgRole.OWNER, OrgRole.ORG_ADMIN),
+  requirePermission('rbac:manage'),
   OrganizationsController.updateMember
 );
 
 organizationsRouter.delete(
   '/:id/members/:memberId',
   tenantContext,
-  requireOrgRole(OrgRole.OWNER, OrgRole.ORG_ADMIN),
+  requirePermission('rbac:manage'),
   OrganizationsController.removeMember
 );
 
+// Role Definitions & Component Permission Matrix
+organizationsRouter.get(
+  '/:id/rbac',
+  tenantContext,
+  requirePermission('rbac:manage', 'org:settings'),
+  OrganizationsController.getRbacMatrix
+);
+organizationsRouter.put(
+  '/:id/rbac/roles/:role',
+  tenantContext,
+  requirePermission('rbac:manage'),
+  OrganizationsController.updateRolePolicy
+);
+organizationsRouter.post(
+  '/:id/rbac/roles/:role/reset',
+  tenantContext,
+  requirePermission('rbac:manage'),
+  OrganizationsController.resetRolePolicy
+);
+
 // Visual Hierarchy Tree
-organizationsRouter.get('/:id/hierarchy', tenantContext, OrganizationsController.getHierarchyTree);
+organizationsRouter.get(
+  '/:id/hierarchy',
+  tenantContext,
+  requirePermission('hierarchy:view'),
+  OrganizationsController.getHierarchyTree
+);
 
 // Enterprise SSO & SCIM Configuration
 organizationsRouter.get(
   '/:id/sso',
   tenantContext,
-  requireOrgRole(OrgRole.OWNER, OrgRole.ORG_ADMIN),
+  requirePermission('sso:manage'),
   OrganizationsController.getSsoConfig
 );
 organizationsRouter.patch(
   '/:id/sso',
   tenantContext,
-  requireOrgRole(OrgRole.OWNER, OrgRole.ORG_ADMIN),
+  requirePermission('sso:manage'),
   OrganizationsController.updateSsoConfig
 );
 organizationsRouter.post(
   '/:id/scim/token',
   tenantContext,
-  requireOrgRole(OrgRole.OWNER, OrgRole.ORG_ADMIN),
+  requirePermission('sso:manage'),
   OrganizationsController.generateScimToken
 );
 organizationsRouter.delete(
   '/:id/scim/token',
   tenantContext,
-  requireOrgRole(OrgRole.OWNER, OrgRole.ORG_ADMIN),
+  requirePermission('sso:manage'),
   OrganizationsController.revokeScimToken
 );
