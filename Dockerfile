@@ -15,6 +15,7 @@ COPY . .
 
 RUN npx prisma generate
 RUN npm run build
+RUN npx tsc prisma/seed.ts prisma/backfill-tenants.ts --outDir dist-prisma --module CommonJS --target ES2022 --moduleResolution node --esModuleInterop --skipLibCheck --strict
 
 # Production stage
 FROM node:20-alpine AS runner
@@ -27,13 +28,18 @@ WORKDIR /app
 ENV NODE_ENV=production
 
 COPY package*.json ./
-RUN npm ci --only=production
+RUN npm ci --only=production && npm install --no-save prisma@5.22.0
 
 COPY --from=builder /app/node_modules/.prisma ./node_modules/.prisma
 COPY --from=builder /app/node_modules/@prisma ./node_modules/@prisma
 COPY --from=builder /app/dist ./dist
+COPY --from=builder /app/dist-prisma ./dist-prisma
 COPY --from=builder /app/prisma ./prisma
+COPY docker-entrypoint.sh ./docker-entrypoint.sh
+
+RUN sed -i 's/\r$//' ./docker-entrypoint.sh && chmod +x ./docker-entrypoint.sh
 
 EXPOSE 4000
 
+ENTRYPOINT ["./docker-entrypoint.sh"]
 CMD ["node", "dist/server.js"]

@@ -1,8 +1,18 @@
+import crypto from 'crypto';
 import { Request, Response } from 'express';
 import { prisma } from '../../../common/prisma';
 import { env } from '../../../config/env';
 import { sendSuccess, sendError } from '../../../common/response';
 import { SamlService } from './saml.service';
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 
 const COOKIE_OPTIONS = {
   httpOnly: true,
@@ -97,7 +107,9 @@ export class SsoController {
     }
 
     const hostUrl = `${req.protocol}://${req.get('host')}`;
-    const relayState = JSON.stringify({ orgId: org.id, email: email || '' });
+    const relayState = org.ssoLoginUrl
+      ? org.id
+      : JSON.stringify({ orgId: org.id, email: email || '' });
 
     const result = SamlService.generateAuthnRequest(org, hostUrl, relayState);
 
@@ -132,16 +144,35 @@ export class SsoController {
     }
 
     if (!orgId) {
-      // Try to find default org
-      const defaultOrg = await prisma.organization.findFirst({
-        where: { ssoEnabled: true },
-      });
-      orgId = defaultOrg?.id || null;
+      // IdP-initiated SSO: resolve organization by assertion Issuer URI
+      const assertionIssuer = SamlService.extractIssuerFromResponse(samlResponse);
+      if (assertionIssuer) {
+        const matchedOrg = await prisma.organization.findFirst({
+          where: { ssoEnabled: true, ssoEntityId: assertionIssuer },
+        });
+        orgId = matchedOrg?.id || null;
+      }
+      if (!orgId) {
+        // Fallback only when a single SSO-enabled org exists
+        const enabledOrgs = await prisma.organization.findMany({
+          where: { ssoEnabled: true },
+          take: 2,
+          select: { id: true },
+        });
+        if (enabledOrgs.length === 1) {
+          orgId = enabledOrgs[0].id;
+        }
+      }
     }
 
     if (!orgId) {
       return sendError(res, 'BAD_REQUEST', 'Unable to determine target organization for SAML assertion', 400);
     }
+
+    const frontendUrl = (env.CORS_ORIGIN || 'http://localhost:4200')
+      .split(',')[0]
+      .trim()
+      .replace(/\/$/, '');
 
     try {
       const org = await prisma.organization.findUnique({ where: { id: orgId } });
@@ -149,13 +180,16 @@ export class SsoController {
         return sendError(res, 'SSO_DISABLED', 'SSO is not enabled for this organization', 403);
       }
 
-      const identity = SamlService.parseSamlResponse(samlResponse, org.ssoEntityId);
+      const identity = SamlService.parseSamlResponse(
+        samlResponse,
+        org.ssoLoginUrl ? org.ssoEntityId : null,
+        org.ssoCert
+      );
       const authResult = await SamlService.processSsoIdentity(identity, org.id);
 
       res.cookie('refreshToken', authResult.refreshToken, COOKIE_OPTIONS);
 
       // Redirect to frontend callback route with token
-      const frontendUrl = env.CORS_ORIGIN || 'http://localhost:4200';
       const redirectTarget = `${frontendUrl}/login/sso-callback?token=${encodeURIComponent(
         authResult.accessToken
       )}&orgId=${encodeURIComponent(org.id)}`;
@@ -163,7 +197,6 @@ export class SsoController {
       return res.redirect(redirectTarget);
     } catch (err: any) {
       console.error('[SSO Callback Error]', err);
-      const frontendUrl = env.CORS_ORIGIN || 'http://localhost:4200';
       return res.redirect(
         `${frontendUrl}/login?error=${encodeURIComponent(err.message || 'SSO Authentication failed')}`
       );
@@ -190,10 +223,28 @@ export class SsoController {
     const orgId = req.query.orgId as string;
     const relayState = req.query.relayState as string;
 
+    if (!orgId) {
+      return sendError(res, 'BAD_REQUEST', 'Missing orgId query parameter', 400);
+    }
+
     const org = await prisma.organization.findUnique({ where: { id: orgId } });
     if (!org) {
       return sendError(res, 'NOT_FOUND', 'Organization not found', 404);
     }
+
+    const safeRelayState = relayState || JSON.stringify({ orgId: org.id });
+    let defaultEmail = `sso.engineer@${org.domain || org.allowedDomains[0] || 'company.com'}`;
+    try {
+      const parsedRelay = JSON.parse(safeRelayState);
+      if (typeof parsedRelay?.email === 'string' && parsedRelay.email.trim()) {
+        const input = parsedRelay.email.trim().toLowerCase();
+        defaultEmail = input.includes('@') ? input : `sso.engineer@${input}`;
+      }
+    } catch {
+      // Ignore non-JSON relayState
+    }
+
+    const nonce = crypto.randomBytes(16).toString('base64');
 
     // HTML test simulator allowing admin/developer to test SAML assertion exchange
     const html = `<!DOCTYPE html>
@@ -216,29 +267,39 @@ export class SsoController {
     <div class="badge">SAML 2.0 Mock IdP Sandbox</div>
     <h2>Simulate Single Sign-On</h2>
     <p style="font-size: 0.875rem; color: #cbd5e1; margin-bottom: 1rem;">
-      Simulate an identity assertion response from <strong>${org.name}</strong> identity provider.
+      Simulate an identity assertion response from <strong>${escapeHtml(org.name)}</strong> identity provider.
     </p>
     <form method="POST" action="/api/v1/auth/sso/callback" id="simForm">
       <label>Email Address</label>
-      <input type="email" id="emailInput" value="sso.engineer@${org.domain || 'company.com'}" required />
+      <input type="email" id="emailInput" value="${escapeHtml(defaultEmail)}" required />
       
       <label>Full Name</label>
       <input type="text" id="nameInput" value="Enterprise Pilot User" required />
 
       <input type="hidden" name="SAMLResponse" id="samlResponseField" />
-      <input type="hidden" name="RelayState" value="${relayState || JSON.stringify({ orgId: org.id })}" />
+      <input type="hidden" name="RelayState" value="${escapeHtml(safeRelayState)}" />
 
       <button type="submit">Sign In via Simulated SAML &rarr;</button>
     </form>
   </div>
 
-  <script>
-    document.getElementById('simForm').addEventListener('submit', function(e) {
-      const email = document.getElementById('emailInput').value;
-      const name = document.getElementById('nameInput').value;
-      const parts = name.split(' ');
-      const first = parts[0] || 'Enterprise';
-      const last = parts.slice(1).join(' ') || 'User';
+  <script nonce="${nonce}">
+    function escapeXml(str) {
+      return str
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&apos;');
+    }
+
+    document.getElementById('simForm').addEventListener('submit', function() {
+      const email = escapeXml(document.getElementById('emailInput').value.trim());
+      const name = document.getElementById('nameInput').value.trim();
+      const parts = name.split(/\\s+/);
+      const first = escapeXml(parts[0] || 'Enterprise');
+      const last = escapeXml(parts.slice(1).join(' ') || 'User');
+      const safeName = escapeXml(name);
 
       const xml = '<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" Version="2.0">' +
         '<samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></samlp:Status>' +
@@ -251,17 +312,26 @@ export class SsoController {
             '<saml:Attribute Name="email"><saml:AttributeValue>' + email + '</saml:AttributeValue></saml:Attribute>' +
             '<saml:Attribute Name="firstName"><saml:AttributeValue>' + first + '</saml:AttributeValue></saml:Attribute>' +
             '<saml:Attribute Name="lastName"><saml:AttributeValue>' + last + '</saml:AttributeValue></saml:Attribute>' +
-            '<saml:Attribute Name="displayName"><saml:AttributeValue>' + name + '</saml:AttributeValue></saml:Attribute>' +
+            '<saml:Attribute Name="displayName"><saml:AttributeValue>' + safeName + '</saml:AttributeValue></saml:Attribute>' +
           '</saml:AttributeStatement>' +
         '</saml:Assertion>' +
       '</samlp:Response>';
 
-      document.getElementById('samlResponseField').value = btoa(xml);
+      const bytes = new TextEncoder().encode(xml);
+      let binary = '';
+      for (let i = 0; i < bytes.length; i++) {
+        binary += String.fromCharCode(bytes[i]);
+      }
+      document.getElementById('samlResponseField').value = btoa(binary);
     });
   </script>
 </body>
 </html>`;
 
+    res.setHeader(
+      'Content-Security-Policy',
+      `default-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'; script-src 'self' 'nonce-${nonce}'; style-src 'self' 'unsafe-inline'`
+    );
     res.setHeader('Content-Type', 'text/html');
     return res.status(200).send(html);
   }

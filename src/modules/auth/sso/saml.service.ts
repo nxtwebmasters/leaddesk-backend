@@ -1,8 +1,51 @@
 import crypto from 'crypto';
+import zlib from 'zlib';
 import bcrypt from 'bcryptjs';
+import {
+  DOMParser,
+  Document as XmlDocument,
+  Element as XmlElement,
+  Node as XmlNode,
+} from '@xmldom/xmldom';
+import { SignedXml } from 'xml-crypto';
 import { prisma } from '../../../common/prisma';
 import { TokenService } from '../token.service';
 import { SamlIdentity, SsoInitiateResult } from './sso.types';
+
+const CLOCK_SKEW_MS = 5 * 60 * 1000;
+
+function normalizePemCert(rawCert: string): string {
+  const trimmed = rawCert.trim();
+  if (trimmed.includes('-----BEGIN CERTIFICATE-----')) {
+    return trimmed;
+  }
+  const cleanBase64 = trimmed.replace(/\s+/g, '');
+  const lines = cleanBase64.match(/.{1,64}/g) || [cleanBase64];
+  return `-----BEGIN CERTIFICATE-----\n${lines.join('\n')}\n-----END CERTIFICATE-----`;
+}
+
+function getElementsByLocalName(root: XmlDocument | XmlElement, localName: string): XmlElement[] {
+  const target = localName.toLowerCase();
+  const result: XmlElement[] = [];
+  const visit = (node: XmlNode) => {
+    if (node.nodeType === 1) {
+      const el = node as XmlElement;
+      const elLocal = (el.localName || el.nodeName.split(':').pop() || '').toLowerCase();
+      if (elLocal === target) {
+        result.push(el);
+      }
+    }
+    const children = node.childNodes;
+    if (children) {
+      for (let i = 0; i < children.length; i++) {
+        const child = children.item(i);
+        if (child) visit(child);
+      }
+    }
+  };
+  visit(root);
+  return result;
+}
 
 export class SamlService {
   /**
@@ -32,11 +75,11 @@ export class SamlService {
   <samlp:NameIDPolicy Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress" AllowCreate="true"/>
 </samlp:AuthnRequest>`.trim();
 
-    const base64Request = Buffer.from(authnXml).toString('base64');
-    const safeRelayState = relayState || JSON.stringify({ orgId: org.id });
+    const safeRelayState = relayState || org.id;
 
     if (!org.ssoLoginUrl) {
       // Sandbox / Mock simulation mode
+      const base64Request = Buffer.from(authnXml).toString('base64');
       return {
         redirectUrl: `${hostUrl}/api/v1/auth/sso/test-simulator?orgId=${org.id}&relayState=${encodeURIComponent(safeRelayState)}`,
         samlRequest: base64Request,
@@ -45,12 +88,14 @@ export class SamlService {
       };
     }
 
+    // SAML 2.0 HTTP-Redirect Binding requires raw DEFLATE compression before Base64
+    const deflatedRequest = zlib.deflateRawSync(Buffer.from(authnXml, 'utf8')).toString('base64');
     const separator = org.ssoLoginUrl.includes('?') ? '&' : '?';
-    const redirectUrl = `${org.ssoLoginUrl}${separator}SAMLRequest=${encodeURIComponent(base64Request)}&RelayState=${encodeURIComponent(safeRelayState)}`;
+    const redirectUrl = `${org.ssoLoginUrl}${separator}SAMLRequest=${encodeURIComponent(deflatedRequest)}&RelayState=${encodeURIComponent(safeRelayState)}`;
 
     return {
       redirectUrl,
-      samlRequest: base64Request,
+      samlRequest: deflatedRequest,
       relayState: safeRelayState,
       isMock: false,
     };
@@ -77,9 +122,27 @@ export class SamlService {
   }
 
   /**
-   * Parses standard SAML 2.0 Response XML (Base64 encoded)
+   * Extract Issuer URI from a Base64-encoded SAMLResponse (used for IdP-initiated SSO org lookup)
    */
-  public static parseSamlResponse(rawSamlResponse: string, expectedIssuer?: string | null): SamlIdentity {
+  public static extractIssuerFromResponse(rawSamlResponse: string): string | null {
+    try {
+      const xml = Buffer.from(rawSamlResponse, 'base64').toString('utf8');
+      const doc = new DOMParser().parseFromString(xml, 'text/xml');
+      const issuers = getElementsByLocalName(doc, 'Issuer');
+      return issuers[0]?.textContent?.trim() || null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Parses and validates standard SAML 2.0 Response XML (Base64 encoded)
+   */
+  public static parseSamlResponse(
+    rawSamlResponse: string,
+    expectedIssuer?: string | null,
+    expectedCert?: string | null
+  ): SamlIdentity {
     let xml: string;
     try {
       xml = Buffer.from(rawSamlResponse, 'base64').toString('utf8');
@@ -87,36 +150,99 @@ export class SamlService {
       throw new Error('Invalid base64 encoding on SAML response');
     }
 
-    // Check StatusCode
-    if (!xml.includes('urn:oasis:names:tc:SAML:2.0:status:Success')) {
-      const statusMatch = xml.match(/<samlp:StatusMessage>(.*?)<\/samlp:StatusMessage>/i);
-      const msg = statusMatch ? statusMatch[1] : 'SAML authentication failed at Identity Provider';
+    const parser = new DOMParser();
+    const fullDoc = parser.parseFromString(xml, 'text/xml');
+
+    // Check SAML StatusCode (supports samlp:, saml2p:, or default namespace)
+    const statusCodes = getElementsByLocalName(fullDoc, 'StatusCode');
+    const isSuccess = statusCodes.some(
+      (el) => el.getAttribute('Value') === 'urn:oasis:names:tc:SAML:2.0:status:Success'
+    );
+    if (!isSuccess) {
+      const statusMsgEl = getElementsByLocalName(fullDoc, 'StatusMessage')[0];
+      const msg = statusMsgEl?.textContent?.trim() || 'SAML authentication failed at Identity Provider';
       throw new Error(`SAML IdP Error: ${msg}`);
     }
 
-    // Extract NameID
-    const nameIdMatch = xml.match(/<(?:saml2?:)?NameID[^>]*>([^<]+)<\/(?:saml2?:)?NameID>/i);
-    const nameId = nameIdMatch ? nameIdMatch[1].trim() : '';
+    // Determine which XML document/subtree is trusted (signature-verified if ssoCert is configured)
+    let claimDoc: XmlDocument = fullDoc;
+    if (expectedCert && expectedCert.trim()) {
+      const normalizedCert = normalizePemCert(expectedCert);
+      const sig = new SignedXml({ publicCert: normalizedCert });
+      const signatures = sig.findSignatures(fullDoc as any);
+      if (!signatures || signatures.length === 0) {
+        throw new Error('SAML signature missing: organization requires signed SAML assertions');
+      }
 
-    // Extract Issuer
-    const issuerMatch = xml.match(/<(?:saml2?:)?Issuer[^>]*>([^<]+)<\/(?:saml2?:)?Issuer>/i);
-    const issuer = issuerMatch ? issuerMatch[1].trim() : undefined;
+      let verified = false;
+      let lastError: string | null = null;
+      for (const sigNode of signatures) {
+        try {
+          const verifier = new SignedXml({ publicCert: normalizedCert });
+          verifier.loadSignature(sigNode as any);
+          if (verifier.checkSignature(xml)) {
+            const signedRefs = verifier.getSignedReferences();
+            if (signedRefs.length > 0) {
+              claimDoc = parser.parseFromString(signedRefs[0], 'text/xml');
+              verified = true;
+              break;
+            }
+          }
+        } catch (e: any) {
+          lastError = e?.message || 'Signature verification failed';
+        }
+      }
 
-    if (expectedIssuer && issuer && expectedIssuer.toLowerCase() !== issuer.toLowerCase()) {
-      console.warn(`[SAML] Warning: Issuer mismatch. Expected: ${expectedIssuer}, received: ${issuer}`);
+      if (!verified) {
+        throw new Error(`Invalid SAML XML signature${lastError ? `: ${lastError}` : ''}`);
+      }
     }
 
-    // Helper to find attribute values
+    // Validate Assertion Conditions (NotBefore / NotOnOrAfter) when present
+    const conditions = getElementsByLocalName(claimDoc, 'Conditions')[0];
+    if (conditions) {
+      const now = Date.now();
+      const notBefore = conditions.getAttribute('NotBefore');
+      const notOnOrAfter = conditions.getAttribute('NotOnOrAfter');
+      if (notBefore && now + CLOCK_SKEW_MS < Date.parse(notBefore)) {
+        throw new Error('SAML assertion is not yet valid (NotBefore check failed)');
+      }
+      if (notOnOrAfter && now - CLOCK_SKEW_MS >= Date.parse(notOnOrAfter)) {
+        throw new Error('SAML assertion has expired (NotOnOrAfter check failed)');
+      }
+    }
+
+    // Extract Issuer (preferring verified subtree, falling back to response Issuer)
+    const issuerEl =
+      getElementsByLocalName(claimDoc, 'Issuer')[0] ||
+      getElementsByLocalName(fullDoc, 'Issuer')[0];
+    const issuer = issuerEl?.textContent?.trim() || undefined;
+
+    if (expectedIssuer && issuer && expectedIssuer.toLowerCase().trim() !== issuer.toLowerCase()) {
+      throw new Error(`SAML Issuer mismatch. Expected ${expectedIssuer}, received ${issuer}`);
+    }
+
+    // Extract NameID
+    const nameIdEl = getElementsByLocalName(claimDoc, 'NameID')[0];
+    const nameId = nameIdEl?.textContent?.trim() || '';
+
+    // Build case-insensitive attribute map from verified DOM
+    const attrMap = new Map<string, string>();
+    const attributes = getElementsByLocalName(claimDoc, 'Attribute');
+    for (const attr of attributes) {
+      const name = attr.getAttribute('Name')?.trim();
+      if (!name) continue;
+      const valueEl = getElementsByLocalName(attr, 'AttributeValue')[0];
+      const val = valueEl?.textContent?.trim();
+      if (val) {
+        attrMap.set(name.toLowerCase(), val);
+      }
+    }
+
     const getAttr = (names: string[]): string | undefined => {
       for (const name of names) {
-        // Escaped regex for attribute name matching
-        const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        const pattern = new RegExp(
-          `<(?:saml2?:)?Attribute[^>]*Name=["']${escaped}["'][^>]*>\\s*<(?:saml2?:)?AttributeValue[^>]*>([^<]+)<\\/(?:saml2?:)?AttributeValue>`,
-          'i'
-        );
-        const match = xml.match(pattern);
-        if (match && match[1]) return match[1].trim();
+        const val = attrMap.get(name.toLowerCase());
+        if (val) return val;
       }
       return undefined;
     };
@@ -124,10 +250,11 @@ export class SamlService {
     const email =
       getAttr([
         'email',
-        'Email',
         'User.Email',
         'mail',
+        'Primary Email',
         'http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress',
+        'http://schemas.xmlsoap.org/ws/2005/05/identity/claims/upn',
         'urn:oid:0.9.2342.19200300.100.1.3',
       ]) ||
       (nameId.includes('@') ? nameId : undefined);
@@ -138,14 +265,15 @@ export class SamlService {
 
     const firstName = getAttr([
       'firstName',
-      'FirstName',
+      'first_name',
       'givenName',
       'http://schemas.xmlsoap.org/ws/2005/05/identity/claims/givenname',
     ]);
     const lastName = getAttr([
       'lastName',
-      'LastName',
+      'last_name',
       'surname',
+      'sn',
       'http://schemas.xmlsoap.org/ws/2005/05/identity/claims/surname',
     ]);
     const displayName =
@@ -153,6 +281,7 @@ export class SamlService {
         'displayName',
         'name',
         'http://schemas.microsoft.com/identity/claims/displayname',
+        'http://schemas.xmlsoap.org/ws/2005/05/identity/claims/name',
       ]) ||
       (firstName && lastName ? `${firstName} ${lastName}` : firstName || email.split('@')[0]);
 
@@ -163,7 +292,7 @@ export class SamlService {
       displayName,
       firstName,
       lastName,
-      externalId: nameId,
+      externalId: nameId || email.toLowerCase(),
     };
   }
 

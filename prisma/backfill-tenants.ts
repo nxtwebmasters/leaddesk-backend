@@ -11,9 +11,9 @@ function slugify(text: string): string {
     .replace(/^-+|-+$/g, '');
 }
 
-export async function backfillTenants() {
+export async function backfillTenants(client: PrismaClient = prisma) {
   console.log('🔄 Checking existing users for organization backfill...');
-  const users = await prisma.user.findMany({
+  const users = await client.user.findMany({
     include: {
       orgMemberships: true,
     },
@@ -24,7 +24,7 @@ export async function backfillTenants() {
       console.log(`🏢 Creating default organization for user: ${user.email} (${user.displayName})...`);
       
       const orgSlug = `${slugify(user.displayName || 'workspace')}-${user.id.slice(0, 6)}`;
-      const org = await prisma.organization.create({
+      const org = await client.organization.create({
         data: {
           name: `${user.displayName}'s Organization`,
           slug: orgSlug,
@@ -33,7 +33,7 @@ export async function backfillTenants() {
       });
 
       // Create default Workspace
-      const workspace = await prisma.workspace.create({
+      const workspace = await client.workspace.create({
         data: {
           name: 'Core Engineering',
           slug: 'core-eng',
@@ -43,7 +43,7 @@ export async function backfillTenants() {
       });
 
       // Create default Squad / Team
-      await prisma.team.create({
+      await client.team.create({
         data: {
           name: 'Platform Pod',
           description: 'Foundational platform and architecture team',
@@ -53,7 +53,7 @@ export async function backfillTenants() {
       });
 
       // Assign user as OWNER
-      await prisma.orgMembership.create({
+      await client.orgMembership.create({
         data: {
           orgId: org.id,
           userId: user.id,
@@ -64,17 +64,17 @@ export async function backfillTenants() {
       });
 
       // Backfill user's existing tasks, meetings, and notes to this workspace
-      await prisma.task.updateMany({
+      await client.task.updateMany({
         where: { userId: user.id, workspaceId: null },
         data: { workspaceId: workspace.id },
       });
 
-      await prisma.meeting.updateMany({
+      await client.meeting.updateMany({
         where: { userId: user.id, workspaceId: null },
         data: { workspaceId: workspace.id },
       });
 
-      await prisma.note.updateMany({
+      await client.note.updateMany({
         where: { userId: user.id, workspaceId: null },
         data: { workspaceId: workspace.id },
       });

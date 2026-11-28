@@ -29,6 +29,7 @@ import { MeetingsController } from './modules/meetings/meetings.controller';
 
 export function createApp(): Application {
   const app = express();
+  app.set('trust proxy', 1);
 
   // Security & Core Middleware
   app.use(helmet());
