@@ -393,6 +393,8 @@ export class OrganizationsService {
         ssoCert: true,
         ssoMetadataUrl: true,
         enforceSso: true,
+        requireMfa: true,
+        mfaRememberDays: true,
         allowedDomains: true,
         scimEnabled: true,
         scimApiKey: true,
@@ -423,6 +425,8 @@ export class OrganizationsService {
         ssoCert: input.ssoCert || null,
         ssoMetadataUrl: input.ssoMetadataUrl || null,
         enforceSso: input.enforceSso ?? false,
+        ...(typeof input.requireMfa === 'boolean' ? { requireMfa: input.requireMfa } : {}),
+        ...(typeof input.mfaRememberDays === 'number' ? { mfaRememberDays: input.mfaRememberDays } : {}),
         allowedDomains: Array.isArray(input.allowedDomains) ? input.allowedDomains : [],
       },
       select: {
@@ -435,6 +439,8 @@ export class OrganizationsService {
         ssoCert: true,
         ssoMetadataUrl: true,
         enforceSso: true,
+        requireMfa: true,
+        mfaRememberDays: true,
         allowedDomains: true,
       },
     });

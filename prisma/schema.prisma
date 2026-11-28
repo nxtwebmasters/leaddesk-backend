@@ -95,17 +95,23 @@ enum CalendarEventType {
 // ==========================================
 
 model User {
-  id             String          @id @default(uuid()) @db.Uuid
-  email          String          @unique
-  passwordHash   String
-  displayName    String
-  timezone       String          @default("Asia/Karachi")
-  isActive       Boolean         @default(true)
-  externalId     String?
-  createdAt      DateTime        @default(now())
-  updatedAt      DateTime        @updatedAt
+  id                        String          @id @default(uuid()) @db.Uuid
+  email                     String          @unique
+  passwordHash              String
+  displayName               String
+  timezone                  String          @default("Asia/Karachi")
+  isActive                  Boolean         @default(true)
+  externalId                String?
+  mfaEnabled                Boolean         @default(false)
+  mfaSecretEncrypted        String?         @db.Text
+  mfaPendingSecretEncrypted String?         @db.Text
+  mfaBackupCodes            String[]        @default([])
+  mfaVerifiedAt             DateTime?
+  createdAt                 DateTime        @default(now())
+  updatedAt                 DateTime        @updatedAt
 
-  refreshTokens  RefreshToken[]
+  refreshTokens     RefreshToken[]
+  mfaTrustedDevices MfaTrustedDevice[]
   inboxItems     InboxItem[]
   tasks          Task[]
   followUps      FollowUp[]
@@ -143,6 +149,23 @@ model RefreshToken {
   @@index([userId])
   @@index([expiresAt])
   @@map("refresh_tokens")
+}
+
+model MfaTrustedDevice {
+  id          String   @id @default(uuid()) @db.Uuid
+  tokenHash   String   @unique
+  deviceLabel String?
+  ipAddress   String?
+  expiresAt   DateTime
+  lastUsedAt  DateTime @default(now())
+  createdAt   DateTime @default(now())
+
+  userId      String   @db.Uuid
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+  @@map("mfa_trusted_devices")
 }
 
 model InboxItem {
@@ -516,6 +539,8 @@ model Organization {
   ssoCert        String?         @db.Text // IdP X.509 Public Certificate
   ssoMetadataUrl String?         // IdP Metadata XML URL
   enforceSso     Boolean         @default(false)
+  requireMfa     Boolean         @default(false)
+  mfaRememberDays Int            @default(30)
   allowedDomains String[]        @default([])
 
   // Enterprise SCIM 2.0 User Provisioning

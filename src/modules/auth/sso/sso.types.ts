@@ -12,6 +12,8 @@ export const updateSsoConfigSchema = z.object({
   ssoCert: z.string().trim().optional().nullable().or(z.literal('')),
   ssoMetadataUrl: z.string().trim().url().optional().nullable().or(z.literal('')),
   enforceSso: z.boolean().default(false),
+  requireMfa: z.boolean().optional(),
+  mfaRememberDays: z.number().int().min(0).max(90).optional(),
   allowedDomains: z.array(z.string().trim().toLowerCase()).default([]),
 });
 

@@ -1,7 +1,10 @@
 export interface JwtUserPayload {
   userId: string;
   email: string;
+  purpose?: 'mfa_verify' | 'mfa_enroll';
 }
+
+export type MfaChallengePurpose = 'mfa_verify' | 'mfa_enroll';
 
 declare global {
   namespace Express {

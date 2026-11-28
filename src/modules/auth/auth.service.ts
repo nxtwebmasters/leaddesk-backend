@@ -1,9 +1,45 @@
 import bcrypt from 'bcryptjs';
 import { prisma } from '../../common/prisma';
 import { TokenService } from './token.service';
+import { MfaService } from './mfa/mfa.service';
 
 export class AuthService {
-  public static async login(email: string, password: string) {
+  private static async issueSessionTokens(user: {
+    id: string;
+    email: string;
+    displayName: string;
+    timezone: string;
+    mfaEnabled: boolean;
+    createdAt: Date;
+  }) {
+    const payload = { userId: user.id, email: user.email };
+    const accessToken = TokenService.signAccessToken(payload);
+    const { rawToken, tokenHash, expiresAt } = TokenService.generateRefreshToken();
+
+    await prisma.refreshToken.create({
+      data: {
+        userId: user.id,
+        tokenHash,
+        expiresAt,
+      },
+    });
+
+    return {
+      mfaRequired: false as const,
+      user: {
+        id: user.id,
+        email: user.email,
+        displayName: user.displayName,
+        timezone: user.timezone,
+        mfaEnabled: user.mfaEnabled,
+        createdAt: user.createdAt,
+      },
+      accessToken,
+      refreshToken: rawToken,
+    };
+  }
+
+  public static async login(email: string, password: string, mfaTrustToken?: string) {
     const user = await prisma.user.findUnique({
       where: { email: email.toLowerCase().trim() },
     });
@@ -35,31 +71,50 @@ export class AuthService {
       return null;
     }
 
-    const payload = { userId: user.id, email: user.email };
-    const accessToken = TokenService.signAccessToken(payload);
-    const { rawToken, tokenHash, expiresAt } = TokenService.generateRefreshToken();
+    if (user.mfaEnabled) {
+      const isTrusted = await MfaService.verifyTrustedDevice(user.id, mfaTrustToken);
+      if (isTrusted) {
+        return this.issueSessionTokens(user);
+      }
 
-    await prisma.refreshToken.create({
-      data: {
-        userId: user.id,
-        tokenHash,
-        expiresAt,
-      },
+      const rememberDeviceDays = await MfaService.getAllowedRememberDays(user.id);
+      return {
+        mfaRequired: true as const,
+        mfaEnrollmentRequired: false,
+        mfaChallengeToken: TokenService.signMfaChallengeToken(user.id, user.email, 'mfa_verify'),
+        rememberDeviceAllowed: rememberDeviceDays > 0,
+        rememberDeviceDays,
+      };
+    }
+
+    if (await MfaService.userOrgRequiresMfa(user.id)) {
+      const rememberDeviceDays = await MfaService.getAllowedRememberDays(user.id);
+      return {
+        mfaRequired: true as const,
+        mfaEnrollmentRequired: true,
+        mfaChallengeToken: TokenService.signMfaChallengeToken(user.id, user.email, 'mfa_enroll'),
+        rememberDeviceAllowed: rememberDeviceDays > 0,
+        rememberDeviceDays,
+      };
+    }
+
+    return this.issueSessionTokens(user);
+  }
+
+  public static async completeMfaLogin(userId: string) {
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
     });
 
-    const safeUser = {
-      id: user.id,
-      email: user.email,
-      displayName: user.displayName,
-      timezone: user.timezone,
-      createdAt: user.createdAt,
-    };
+    if (!user) {
+      return null;
+    }
 
-    return {
-      user: safeUser,
-      accessToken,
-      refreshToken: rawToken,
-    };
+    if (!user.isActive) {
+      throw new Error('ACCOUNT_DEACTIVATED');
+    }
+
+    return this.issueSessionTokens(user);
   }
 
   public static async register(displayName: string, email: string, password: string, timezone?: string) {
@@ -126,31 +181,7 @@ export class AuthService {
       console.error('Failed to auto-provision organization:', e);
     }
 
-    const payload = { userId: user.id, email: user.email };
-    const accessToken = TokenService.signAccessToken(payload);
-    const { rawToken, tokenHash, expiresAt } = TokenService.generateRefreshToken();
-
-    await prisma.refreshToken.create({
-      data: {
-        userId: user.id,
-        tokenHash,
-        expiresAt,
-      },
-    });
-
-    const safeUser = {
-      id: user.id,
-      email: user.email,
-      displayName: user.displayName,
-      timezone: user.timezone,
-      createdAt: user.createdAt,
-    };
-
-    return {
-      user: safeUser,
-      accessToken,
-      refreshToken: rawToken,
-    };
+    return this.issueSessionTokens(user);
   }
 
   public static async refresh(rawRefreshToken: string) {
@@ -219,6 +250,7 @@ export class AuthService {
         email: true,
         displayName: true,
         timezone: true,
+        mfaEnabled: true,
         createdAt: true,
         updatedAt: true,
       },
@@ -244,7 +276,7 @@ export class AuthService {
     const salt = await bcrypt.genSalt(10);
     const passwordHash = await bcrypt.hash(newPass, salt);
 
-    // Update password and revoke all existing refresh tokens
+    // Update password, revoke all refresh tokens, and clear trusted MFA devices
     await prisma.$transaction([
       prisma.user.update({
         where: { id: userId },
@@ -253,6 +285,9 @@ export class AuthService {
       prisma.refreshToken.updateMany({
         where: { userId, revokedAt: null },
         data: { revokedAt: new Date() },
+      }),
+      prisma.mfaTrustedDevice.deleteMany({
+        where: { userId },
       }),
     ]);
 

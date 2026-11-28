@@ -38,10 +38,21 @@ export class AuthController {
 
     const { email, password } = parseResult.data;
     try {
-      const result = await AuthService.login(email, password);
+      const result = await AuthService.login(email, password, req.cookies?.mfaTrustToken);
 
       if (!result) {
         return sendError(res, 'INVALID_CREDENTIALS', 'Invalid email or password.', 401);
+      }
+
+      if (result.mfaRequired) {
+        return sendSuccess(res, {
+          mfaRequired: true,
+          mfaEnrollmentRequired: result.mfaEnrollmentRequired,
+          mfaChallengeToken: result.mfaChallengeToken,
+          methods: result.mfaEnrollmentRequired ? ['totp_setup'] : ['totp', 'backup_code'],
+          rememberDeviceAllowed: result.rememberDeviceAllowed,
+          rememberDeviceDays: result.rememberDeviceDays,
+        });
       }
 
       res.cookie('refreshToken', result.refreshToken, COOKIE_OPTIONS);
