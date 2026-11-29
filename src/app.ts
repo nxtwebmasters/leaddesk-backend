@@ -36,7 +36,18 @@ export function createApp(): Application {
   app.use(helmet());
   app.use(
     cors({
-      origin: env.CORS_ORIGIN,
+      origin: (origin, callback) => {
+        if (!origin) return callback(null, true);
+        if (
+          origin === env.CORS_ORIGIN ||
+          origin.startsWith('chrome-extension://') ||
+          origin.startsWith('extension://') ||
+          origin.startsWith('moz-extension://')
+        ) {
+          return callback(null, true);
+        }
+        return callback(new Error('Not allowed by CORS'));
+      },
       credentials: true,
     })
   );

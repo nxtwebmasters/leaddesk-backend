@@ -1,5 +1,6 @@
 import { prisma } from '../../common/prisma';
 import { InboxService } from '../inbox/inbox.service';
+import { MeetingsService } from '../meetings/meetings.service';
 
 export class SlackTeamsService {
   /**
@@ -103,6 +104,27 @@ export class SlackTeamsService {
       return {
         handled: false,
         response: { type: 'message', text: 'No active LeadDesk user found for this channel.' },
+      };
+    }
+
+    // Support "@LeadDesk meeting: <Title> | <Transcript/Notes>" directly from Teams chat
+    const meetingMatch = text.match(/^meeting:\s*(.+?)\s*\|\s*([\s\S]+)$/i);
+    if (meetingMatch) {
+      const title = meetingMatch[1].trim();
+      const transcript = meetingMatch[2].trim();
+      const ingested = await MeetingsService.ingestTranscript(admin.userId, orgId, {
+        title,
+        transcript,
+        sourceSystem: 'TEAMS_BOT',
+        autoDecompose: true,
+        isLive: false,
+      });
+      return {
+        handled: true,
+        response: {
+          type: 'message',
+          text: `📅 **LeadDesk Meeting Captured**: "${title}" — Extracted ${ingested.extracted.actionsCount} action(s), ${ingested.extracted.decisionsCount} decision(s), ${ingested.extracted.followUpsCount} follow-up(s).`,
+        },
       };
     }
 

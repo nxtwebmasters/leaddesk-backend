@@ -78,3 +78,18 @@ export const EmailMeetingRecapInputSchema = z.object({
 });
 
 export type EmailMeetingRecapInput = z.infer<typeof EmailMeetingRecapInputSchema>;
+
+export const IngestMeetingInputSchema = z.object({
+  title: z.string().trim().min(1, 'Meeting title is required').max(200),
+  transcript: z.string().trim().min(1, 'Transcript or notes content is required'),
+  meetingUrl: z.string().trim().optional().nullable(),
+  externalMeetingId: z.string().trim().max(200).optional().nullable(),
+  sourceSystem: z.string().trim().max(50).optional().default('BROWSER_EXT'),
+  startedAt: z.coerce.date().optional(),
+  endedAt: z.coerce.date().optional().nullable(),
+  participants: z.array(z.string().trim()).optional().nullable(),
+  isLive: z.boolean().optional().default(false),
+  autoDecompose: z.boolean().optional().default(true),
+});
+
+export type IngestMeetingInput = z.infer<typeof IngestMeetingInputSchema>;

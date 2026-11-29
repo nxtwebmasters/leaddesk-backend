@@ -16,5 +16,8 @@ router.post('/refresh', AuthController.refresh);
 router.post('/logout', AuthController.logout);
 router.get('/me', authenticateJwt, AuthController.getProfile);
 router.post('/change-password', authenticateJwt, AuthController.changePassword);
+router.get('/extension-token', authenticateJwt, AuthController.getExtensionTokenStatus);
+router.post('/extension-token/generate', authenticateJwt, AuthController.generateExtensionToken);
+router.delete('/extension-token', authenticateJwt, AuthController.revokeExtensionToken);
 
 export const authRouter = router;

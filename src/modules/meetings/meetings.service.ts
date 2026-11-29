@@ -1,6 +1,8 @@
 import { Prisma, TaskStatus, TaskType } from '@prisma/client';
 import { prisma } from '../../common/prisma';
 import { EmailService } from '../email/email.service';
+import { AiDecompositionService } from '../inbox/ai-decomposition.service';
+import { VectorMemoryService } from '../ai-decision/vector-memory.service';
 import {
   CreateMeetingInput,
   UpdateMeetingInput,
@@ -10,6 +12,7 @@ import {
   UpdateDecisionInput,
   MeetingFilters,
   DecisionFilters,
+  IngestMeetingInput,
 } from './meetings.types';
 
 export class MeetingsService {
@@ -592,6 +595,173 @@ export class MeetingsService {
       limit: filters.limit,
       offset: filters.offset,
       items,
+    };
+  }
+
+  /**
+   * Unified Extension Ingestion: Upsert Meeting from Browser/Teams extension,
+   * optionally decompose transcript with AI into actions/decisions/follow-ups,
+   * and index into Vector Memory.
+   */
+  public static async ingestTranscript(
+    userId: string,
+    orgId: string | undefined,
+    input: IngestMeetingInput
+  ) {
+    const startedAt = input.startedAt || new Date();
+    const status = input.isLive ? 'SCHEDULED' : 'COMPLETED';
+
+    let existing = null;
+    if (input.externalMeetingId) {
+      existing = await prisma.meeting.findFirst({
+        where: { userId, externalMeetingId: input.externalMeetingId },
+        include: { actions: true, decisions: true },
+      });
+    } else if (input.meetingUrl) {
+      const dayStart = new Date(startedAt);
+      dayStart.setHours(0, 0, 0, 0);
+      const dayEnd = new Date(startedAt);
+      dayEnd.setHours(23, 59, 59, 999);
+      existing = await prisma.meeting.findFirst({
+        where: {
+          userId,
+          meetingUrl: input.meetingUrl,
+          startedAt: { gte: dayStart, lte: dayEnd },
+        },
+        include: { actions: true, decisions: true },
+      });
+    }
+
+    let meeting;
+    if (existing) {
+      meeting = await prisma.meeting.update({
+        where: { id: existing.id },
+        data: {
+          title: input.title || existing.title,
+          status,
+          endedAt: input.endedAt ?? (input.isLive ? null : new Date()),
+          notesMarkdown: input.transcript,
+          participants: input.participants ?? (existing.participants as any) ?? undefined,
+          sourceSystem: input.sourceSystem || existing.sourceSystem,
+          externalMeetingId: input.externalMeetingId || existing.externalMeetingId,
+        },
+      });
+    } else {
+      meeting = await prisma.meeting.create({
+        data: {
+          userId,
+          title: input.title,
+          description: `Captured automatically via ${input.sourceSystem || 'BROWSER_EXT'}`,
+          status,
+          startedAt,
+          endedAt: input.endedAt ?? (input.isLive ? null : new Date()),
+          meetingUrl: input.meetingUrl || null,
+          participants: input.participants ?? undefined,
+          notesMarkdown: input.transcript,
+          sourceSystem: input.sourceSystem || 'BROWSER_EXT',
+          externalMeetingId: input.externalMeetingId || null,
+        },
+      });
+    }
+
+    let actionsCount = 0;
+    let decisionsCount = 0;
+    let followUpsCount = 0;
+    let aiProvider = 'NONE';
+
+    if (input.autoDecompose && input.transcript.trim().length > 15) {
+      const user = await prisma.user.findUnique({
+        where: { id: userId },
+        select: { timezone: true },
+      });
+      const decomp = await AiDecompositionService.decompose(
+        input.transcript,
+        user?.timezone || 'Asia/Karachi',
+        orgId
+      );
+      aiProvider = decomp.provider || 'LOCAL_HEURISTIC';
+
+      if (decomp.summary && !meeting.description?.includes(decomp.summary)) {
+        await prisma.meeting.update({
+          where: { id: meeting.id },
+          data: { description: decomp.summary.slice(0, 1900) },
+        });
+      }
+
+      const existingActionTitles = new Set(
+        (existing?.actions || []).map((a) => a.title.toLowerCase().trim())
+      );
+      for (const t of decomp.tasks || []) {
+        const cleanTitle = (t.title || '').trim();
+        if (!cleanTitle || existingActionTitles.has(cleanTitle.toLowerCase())) continue;
+        await prisma.meetingAction.create({
+          data: {
+            meetingId: meeting.id,
+            title: cleanTitle.slice(0, 250),
+            ownerName: t.assigneeName || null,
+            dueAt: t.dueAt ? new Date(t.dueAt) : null,
+          },
+        });
+        existingActionTitles.add(cleanTitle.toLowerCase());
+        actionsCount++;
+      }
+
+      const existingDecisionTitles = new Set(
+        (existing?.decisions || []).map((d) => d.title.toLowerCase().trim())
+      );
+      for (const d of decomp.decisions || []) {
+        const cleanTitle = (d.title || '').trim();
+        if (!cleanTitle || existingDecisionTitles.has(cleanTitle.toLowerCase())) continue;
+        await prisma.decision.create({
+          data: {
+            userId,
+            meetingId: meeting.id,
+            title: cleanTitle.slice(0, 250),
+            description: d.description || null,
+            decidedAt: d.decidedAt ? new Date(d.decidedAt) : new Date(),
+          },
+        });
+        existingDecisionTitles.add(cleanTitle.toLowerCase());
+        decisionsCount++;
+      }
+
+      for (const f of decomp.followUps || []) {
+        const contactName = (f.contactName || '').trim();
+        const subject = (f.subject || '').trim();
+        if (!contactName || !subject) continue;
+        await prisma.followUp.create({
+          data: {
+            userId,
+            contactName: contactName.slice(0, 120),
+            subject: subject.slice(0, 240),
+            context: f.context || `Captured from meeting: ${meeting.title}`,
+            expectedOutcome: f.expectedOutcome || null,
+            nextFollowUpAt: f.nextFollowUpAt ? new Date(f.nextFollowUpAt) : new Date(Date.now() + 86400000),
+          },
+        });
+        followUpsCount++;
+      }
+    }
+
+    if (orgId) {
+      await VectorMemoryService.indexDocument(orgId, {
+        entityType: 'MEETING',
+        entityId: meeting.id,
+        title: meeting.title,
+        content: input.transcript,
+        metadata: { sourceSystem: input.sourceSystem, startedAt },
+      }).catch(() => {});
+    }
+
+    const fullMeeting = await this.getMeetingById(userId, meeting.id);
+    return {
+      meeting: fullMeeting,
+      extracted: {
+        actionsCount,
+        decisionsCount,
+        followUpsCount,
+        provider: aiProvider,
+      },
     };
   }
 }

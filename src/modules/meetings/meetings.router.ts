@@ -10,6 +10,7 @@ router.use(authenticateJwt, requirePermission('meetings:access'));
 
 // Decisions global query route (placed before /:id)
 router.get('/decisions', MeetingsController.getDecisions);
+router.post('/ingest', MeetingsController.ingestMeeting);
 
 // Meetings CRUD
 router.get('/', MeetingsController.getMeetings);

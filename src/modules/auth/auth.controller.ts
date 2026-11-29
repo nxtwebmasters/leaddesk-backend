@@ -228,4 +228,52 @@ export class AuthController {
       message: 'Password reset successfully. You can now sign in with your new password.',
     });
   }
+
+  public static async getExtensionTokenStatus(req: Request, res: Response) {
+    const userId = req.user!.userId;
+    const { prisma } = await import('../../common/prisma');
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { extensionTokenPrefix: true, extensionTokenHash: true },
+    });
+    return sendSuccess(res, {
+      configured: Boolean(user?.extensionTokenHash),
+      prefix: user?.extensionTokenPrefix || null,
+    });
+  }
+
+  public static async generateExtensionToken(req: Request, res: Response) {
+    const userId = req.user!.userId;
+    const crypto = await import('crypto');
+    const { prisma } = await import('../../common/prisma');
+    const rawToken = `ldext_${crypto.randomBytes(24).toString('hex')}`;
+    const hash = crypto.createHash('sha256').update(rawToken).digest('hex');
+    const prefix = `${rawToken.slice(0, 12)}...${rawToken.slice(-4)}`;
+
+    await prisma.user.update({
+      where: { id: userId },
+      data: { extensionTokenHash: hash, extensionTokenPrefix: prefix },
+    });
+
+    const memberships = await prisma.orgMembership.findMany({
+      where: { userId, isActive: true },
+      include: { organization: { select: { id: true, name: true, slug: true } } },
+    });
+
+    return sendSuccess(res, {
+      token: rawToken,
+      prefix,
+      organizations: memberships.map((m) => m.organization),
+    });
+  }
+
+  public static async revokeExtensionToken(req: Request, res: Response) {
+    const userId = req.user!.userId;
+    const { prisma } = await import('../../common/prisma');
+    await prisma.user.update({
+      where: { id: userId },
+      data: { extensionTokenHash: null, extensionTokenPrefix: null },
+    });
+    return sendSuccess(res, { revoked: true });
+  }
 }

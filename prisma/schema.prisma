@@ -103,6 +103,8 @@ model User {
   isActive                  Boolean         @default(true)
   calendarFeedToken         String?         @unique
   externalIcsUrl            String?
+  extensionTokenHash        String?         @unique
+  extensionTokenPrefix      String?
   externalId                String?
   mfaEnabled                Boolean         @default(false)
   mfaSecretEncrypted        String?         @db.Text
@@ -307,6 +309,8 @@ model Meeting {
   meetingUrl     String?
   participants   Json?
   notesMarkdown  String?         @db.Text
+  sourceSystem   String?
+  externalMeetingId String?
   createdAt      DateTime        @default(now())
   updatedAt      DateTime        @updatedAt
 

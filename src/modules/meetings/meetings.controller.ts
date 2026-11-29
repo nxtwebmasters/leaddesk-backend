@@ -11,6 +11,7 @@ import {
   MeetingFiltersSchema,
   DecisionFiltersSchema,
   EmailMeetingRecapInputSchema,
+  IngestMeetingInputSchema,
 } from './meetings.types';
 
 export class MeetingsController {
@@ -310,6 +311,24 @@ export class MeetingsController {
     } catch (error) {
       console.error('Error fetching decisions log:', error);
       return sendError(res, 'INTERNAL_SERVER_ERROR', 'Failed to retrieve decisions', 500);
+    }
+  }
+
+  public static async ingestMeeting(req: Request, res: Response) {
+    try {
+      const userId = req.user!.userId;
+      const orgId = req.headers['x-org-id'] as string | undefined;
+
+      const parsed = IngestMeetingInputSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return sendError(res, 'VALIDATION_ERROR', 'Invalid meeting ingest payload', 400, parsed.error.format());
+      }
+
+      const result = await MeetingsService.ingestTranscript(userId, orgId, parsed.data);
+      return sendSuccess(res, result, undefined, 201);
+    } catch (error) {
+      console.error('Error ingesting meeting transcript:', error);
+      return sendError(res, 'INTERNAL_SERVER_ERROR', 'Failed to ingest meeting transcript', 500);
     }
   }
 }
