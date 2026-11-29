@@ -1,4 +1,5 @@
 import { prisma } from '../../common/prisma';
+import { GeminiService } from '../../common/ai/gemini.service';
 import { DoraService } from '../engops/dora.service';
 import { OkrService } from '../engops/okr.service';
 import { DevExService } from '../engops/devex.service';
@@ -98,6 +99,19 @@ export class QbrGeneratorService {
     strategicPriorities.forEach((p, idx) => {
       executiveSummary += `${idx + 1}. ${p}\n`;
     });
+
+    // Optional Gemini Executive Commentary enrichment (appends AI-synthesized insights when configured)
+    try {
+      const aiRes = await GeminiService.generateText(
+        `Based on the following ${quarter} engineering telemetry, write a concise 3-bullet "Gemini Executive Insights & Risk Watch" section in Markdown:\n- DORA Tier: ${dora.overallTier} (Deploy Freq: ${dora.deploymentFrequency.formattedValue}, Lead Time: ${dora.leadTimeForChanges.formattedValue}, CFR: ${dora.changeFailureRate.formattedValue}, MTTR: ${dora.timeToRestoreService.formattedValue})\n- OKRs: ${completedOkrs.length}/${okrs.length} completed (${avgOkrProgress}% avg)\n- Incidents: ${incidents.length} total (${criticalIncidents.length} SEV1/2)\n- DevEx: ${devex.averageScore}/5.0, Burnout Risk: ${devex.burnoutRisk}, Friction: ${devex.topFrictionArea}`,
+        { orgId, temperature: 0.3 }
+      );
+      if (aiRes?.text) {
+        executiveSummary += `\n### 6. Gemini Executive Insights & Risk Watch\n${aiRes.text}\n`;
+      }
+    } catch (err: any) {
+      console.warn('Gemini QBR enrichment failed, using deterministic QBR:', err?.message || err);
+    }
 
     const review = await prisma.quarterlyReview.upsert({
       where: {

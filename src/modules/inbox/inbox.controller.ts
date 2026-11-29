@@ -126,7 +126,8 @@ export class InboxController {
         }
       }
 
-      const result = await AiDecompositionService.decompose(textToDecompose);
+      const orgId = req.headers['x-org-id'] as string | undefined;
+      const result = await AiDecompositionService.decompose(textToDecompose, 'Asia/Karachi', orgId);
       return sendSuccess(res, result);
     } catch (error: any) {
       console.error('Error in AI decomposition:', error);

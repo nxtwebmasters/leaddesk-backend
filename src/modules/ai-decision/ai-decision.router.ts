@@ -24,3 +24,9 @@ aiDecisionRouter.patch('/agendas/:id', AiDecisionController.update1on1Agenda);
 aiDecisionRouter.post('/qbr/generate', AiDecisionController.generateQbr);
 aiDecisionRouter.get('/qbr', AiDecisionController.listQbrs);
 aiDecisionRouter.get('/qbr/:quarter', AiDecisionController.getQbrByQuarter);
+
+// 5. Multi-Provider Tenant AI Configuration & Connection Test
+aiDecisionRouter.get('/config', AiDecisionController.getConfig);
+aiDecisionRouter.put('/config', AiDecisionController.updateConfig);
+aiDecisionRouter.post('/config/activate', AiDecisionController.activateProvider);
+aiDecisionRouter.post('/config/test', AiDecisionController.testConfig);

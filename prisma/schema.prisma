@@ -640,6 +640,9 @@ model Organization {
   emailLogs      EmailDeliveryLog[]
   rolePolicies   OrgRolePolicy[]
 
+  // Enterprise Multi-Provider AI Configuration (per-tenant)
+  aiConfigs             OrganizationAiConfig[]
+
   workspaces     Workspace[]
   memberships    OrgMembership[]
   invitations    OrgInvitation[]
@@ -658,6 +661,25 @@ model Organization {
   quarterlyReviews  QuarterlyReview[]
 
   @@map("organizations")
+}
+
+model OrganizationAiConfig {
+  id              String       @id @default(uuid()) @db.Uuid
+  orgId           String       @db.Uuid
+  organization    Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  provider        String       // 'GEMINI' | 'OPENAI' | 'ANTHROPIC' | 'GROQ' | 'OPENAI_COMPATIBLE'
+  isActive        Boolean      @default(false)
+  apiKeyEncrypted String?      @db.Text
+  model           String
+  baseUrl         String?
+  lastTestedAt    DateTime?
+  lastTestStatus  String?      // 'OK' | 'FAILED'
+  createdAt       DateTime     @default(now())
+  updatedAt       DateTime     @updatedAt
+
+  @@unique([orgId, provider])
+  @@index([orgId])
+  @@map("organization_ai_configs")
 }
 
 model Workspace {

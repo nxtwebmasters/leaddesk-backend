@@ -1,4 +1,4 @@
-import { env } from '../../config/env';
+import { GeminiService } from '../../common/ai/gemini.service';
 import {
   DecompositionResult,
   ExtractedTaskCandidate,
@@ -10,13 +10,14 @@ import {
 export class AiDecompositionService {
   /**
    * Main entrypoint: decomposes raw unstructured text into structured candidate entities.
-   * Uses Gemini API if GEMINI_API_KEY is present; otherwise falls back gracefully to
+   * Uses Gemini API via GeminiService if configured; otherwise falls back gracefully to
    * the local intelligent heuristic NLP rules engine.
    */
   public static async decompose(
     rawText: string,
-    userTimezone: string = 'Asia/Karachi'
-  ): Promise<DecompositionResult> {
+    userTimezone: string = 'Asia/Karachi',
+    orgId?: string
+  ): Promise<DecompositionResult & { provider?: string; model?: string }> {
     const cleanedText = rawText.trim();
     if (!cleanedText) {
       return {
@@ -25,31 +26,34 @@ export class AiDecompositionService {
         followUps: [],
         decisions: [],
         notes: [],
+        provider: 'NONE',
       };
     }
 
-    if (env.GEMINI_API_KEY && env.GEMINI_API_KEY.length > 10) {
-      try {
-        const aiResult = await this.decomposeWithGemini(cleanedText, userTimezone);
-        if (aiResult) {
-          return aiResult;
-        }
-      } catch (err: any) {
-        console.warn('Gemini API decomposition failed, falling back to local heuristic engine:', err.message || err);
+    try {
+      const aiResult = await this.decomposeWithGemini(cleanedText, userTimezone, orgId);
+      if (aiResult) {
+        return aiResult;
       }
+    } catch (err: any) {
+      console.warn('Gemini API decomposition failed, falling back to local heuristic engine:', err.message || err);
     }
 
     // Local heuristic NLP extraction
-    return this.decomposeWithLocalHeuristics(cleanedText);
+    return {
+      ...this.decomposeWithLocalHeuristics(cleanedText),
+      provider: 'LOCAL_HEURISTIC',
+    };
   }
 
   /**
-   * Calls Google Gemini REST API using native fetch.
+   * Calls Google Gemini REST API via centralized GeminiService.
    */
   private static async decomposeWithGemini(
     text: string,
-    timezone: string
-  ): Promise<DecompositionResult | null> {
+    timezone: string,
+    orgId?: string
+  ): Promise<(DecompositionResult & { provider: string; model: string }) | null> {
     const now = new Date();
     const currentDateStr = now.toISOString().split('T')[0];
     const currentDayOfWeek = now.toLocaleDateString('en-US', { weekday: 'long' });
@@ -103,51 +107,27 @@ Respond with strict valid JSON containing this exact shape:
   ]
 }`;
 
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${env.GEMINI_API_KEY}`;
-
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 12000);
-
-    try {
-      const response = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: controller.signal,
-        body: JSON.stringify({
-          contents: [
-            {
-              role: 'user',
-              parts: [
-                { text: `${systemPrompt}\n\nUser Input to Decompose:\n"""\n${text}\n"""` },
-              ],
-            },
-          ],
-          generationConfig: {
-            responseMimeType: 'application/json',
-            temperature: 0.2,
-          },
-        }),
-      });
-
-      if (!response.ok) {
-        throw new Error(`Gemini API returned status ${response.status}: ${await response.text()}`);
+    const aiRes = await GeminiService.generateJson<DecompositionResult>(
+      `${systemPrompt}\n\nUser Input to Decompose:\n"""\n${text}\n"""`,
+      {
+        orgId,
+        temperature: 0.2,
+        timeoutMs: 15000,
       }
+    );
 
-      const data: any = await response.json();
-      const rawJson = data.candidates?.[0]?.content?.parts?.[0]?.text;
-      if (!rawJson) return null;
+    if (!aiRes?.data) return null;
 
-      const parsed: DecompositionResult = JSON.parse(rawJson);
-      return {
-        summary: parsed.summary || 'Decomposition completed via Gemini AI.',
-        tasks: parsed.tasks || [],
-        followUps: parsed.followUps || [],
-        decisions: parsed.decisions || [],
-        notes: parsed.notes || [],
-      };
-    } finally {
-      clearTimeout(timeout);
-    }
+    const parsed = aiRes.data;
+    return {
+      summary: parsed.summary || `Decomposition completed via ${aiRes.provider} AI.`,
+      tasks: parsed.tasks || [],
+      followUps: parsed.followUps || [],
+      decisions: parsed.decisions || [],
+      notes: parsed.notes || [],
+      provider: aiRes.provider,
+      model: aiRes.model,
+    };
   }
 
   /**

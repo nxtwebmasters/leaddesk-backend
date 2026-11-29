@@ -1,4 +1,5 @@
 import { prisma } from '../../common/prisma';
+import { GeminiService } from '../../common/ai/gemini.service';
 import {
   Generate1on1AgendaInput,
   Update1on1AgendaInput,
@@ -147,6 +148,23 @@ export class AgendaCopilotService {
       suggestedAction: 'Discuss roadmap ownership or mentoring junior engineers.',
     });
 
+    // Optional Gemini Coaching Refinement (falls back cleanly if unconfigured or on error)
+    let finalTalkingPoints = talkingPoints;
+    try {
+      const prompt = `Refine and personalize these 1-on-1 meeting talking points for engineer "${member.displayName}" (${member.tasks.length} open tasks, ${overdueTasks.length} overdue, ${stalledPrs.length} stalled PRs, latest DevEx score: ${latestPulse?.score ?? 'N/A'}/5).
+Keep the exact JSON schema: {"talkingPoints": [{"title": string, "category": "PROJECT_STATUS"|"BLOCKERS_AND_SLA"|"WELLBEING_AND_DEVEX"|"CAREER_AND_GROWTH", "reason": string, "sourceCitation": string, "suggestedAction": string}]}.
+Baseline points:\n${JSON.stringify(talkingPoints, null, 2)}`;
+      const aiRes = await GeminiService.generateJson<{ talkingPoints: AgendaTalkingPoint[] }>(prompt, {
+        orgId,
+        temperature: 0.3,
+      });
+      if (aiRes?.data?.talkingPoints && Array.isArray(aiRes.data.talkingPoints) && aiRes.data.talkingPoints.length > 0) {
+        finalTalkingPoints = aiRes.data.talkingPoints;
+      }
+    } catch (err: any) {
+      console.warn('Gemini 1-on-1 agenda enrichment failed, using rule-based points:', err?.message || err);
+    }
+
     // Create & save agenda record
     const agenda = await prisma.oneOnOneAgenda.create({
       data: {
@@ -155,7 +173,7 @@ export class AgendaCopilotService {
         memberId: input.memberId,
         scheduledFor: input.scheduledFor ? new Date(input.scheduledFor) : null,
         status: 'DRAFT',
-        talkingPoints: talkingPoints as any,
+        talkingPoints: finalTalkingPoints as any,
         actionItems: [],
         notes: null,
       },

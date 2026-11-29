@@ -1,4 +1,5 @@
 import { Request, Response } from 'express';
+import { AiProviderService } from '../../common/ai/ai-provider.service';
 import { VectorMemoryService } from './vector-memory.service';
 import { DecisionRagService } from './decision-rag.service';
 import { AgendaCopilotService } from './agenda-copilot.service';
@@ -10,6 +11,9 @@ import {
   generate1on1AgendaSchema,
   update1on1AgendaSchema,
   generateQbrSchema,
+  updateAiConfigSchema,
+  activateAiProviderSchema,
+  testAiConfigSchema,
 } from './ai-decision.types';
 import { sendSuccess, sendError } from '../../common/response';
 
@@ -201,6 +205,81 @@ export class AiDecisionController {
       return sendSuccess(res, review);
     } catch (err: any) {
       return sendError(res, 'INTERNAL_ERROR', err.message || 'Failed to get review', 500);
+    }
+  }
+
+  /**
+   * Get Multi-Provider AI configuration status for the tenant
+   */
+  public static async getConfig(req: Request, res: Response) {
+    try {
+      const orgId = req.headers['x-org-id'] as string;
+      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing x-org-id header', 400);
+
+      const status = await AiProviderService.getOrgConfigStatus(orgId);
+      return sendSuccess(res, status);
+    } catch (err: any) {
+      return sendError(res, 'INTERNAL_ERROR', err.message || 'Failed to load AI configuration', 500);
+    }
+  }
+
+  /**
+   * Save encrypted AI provider API key & model for the tenant
+   */
+  public static async updateConfig(req: Request, res: Response) {
+    try {
+      const orgId = req.headers['x-org-id'] as string;
+      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing x-org-id header', 400);
+
+      const parsed = updateAiConfigSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return sendError(res, 'VALIDATION_ERROR', parsed.error.errors[0]?.message || 'Invalid AI configuration', 400);
+      }
+
+      const status = await AiProviderService.saveOrgConfig(orgId, parsed.data);
+      return sendSuccess(res, status);
+    } catch (err: any) {
+      return sendError(res, 'INTERNAL_ERROR', err.message || 'Failed to save AI configuration', 500);
+    }
+  }
+
+  /**
+   * Activate a configured AI provider for the tenant
+   */
+  public static async activateProvider(req: Request, res: Response) {
+    try {
+      const orgId = req.headers['x-org-id'] as string;
+      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing x-org-id header', 400);
+
+      const parsed = activateAiProviderSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return sendError(res, 'VALIDATION_ERROR', parsed.error.errors[0]?.message || 'Invalid provider', 400);
+      }
+
+      const status = await AiProviderService.activateProvider(orgId, parsed.data.provider);
+      return sendSuccess(res, status);
+    } catch (err: any) {
+      return sendError(res, 'BAD_REQUEST', err.message || 'Failed to activate provider', 400);
+    }
+  }
+
+  /**
+   * Test live AI provider connection
+   */
+  public static async testConfig(req: Request, res: Response) {
+    try {
+      const orgId = req.headers['x-org-id'] as string;
+      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing x-org-id header', 400);
+
+      const parsed = testAiConfigSchema.safeParse(req.body || {});
+      if (!parsed.success) {
+        return sendError(res, 'VALIDATION_ERROR', parsed.error.errors[0]?.message || 'Invalid test payload', 400);
+      }
+
+      const result = await AiProviderService.testConnection(orgId, parsed.data);
+      return sendSuccess(res, result);
+    } catch (err: any) {
+      return sendError(res, 'INTERNAL_ERROR', err.message || 'Failed to test AI connection', 500);
     }
   }
 }

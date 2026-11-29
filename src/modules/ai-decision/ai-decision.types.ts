@@ -81,3 +81,30 @@ export const generateQbrSchema = z.object({
 });
 
 export type GenerateQbrInput = z.infer<typeof generateQbrSchema>;
+
+export const aiProviderEnum = z.enum([
+  'GEMINI',
+  'OPENAI',
+  'ANTHROPIC',
+  'GROQ',
+  'OPENAI_COMPATIBLE',
+]);
+
+export const updateAiConfigSchema = z.object({
+  provider: aiProviderEnum.default('GEMINI'),
+  apiKey: z.string().optional().nullable(),
+  model: z.string().trim().min(2).max(100).optional(),
+  baseUrl: z.string().trim().url().optional().nullable().or(z.literal('')),
+  setActive: z.boolean().optional(),
+});
+
+export const activateAiProviderSchema = z.object({
+  provider: aiProviderEnum,
+});
+
+export const testAiConfigSchema = z.object({
+  provider: aiProviderEnum.optional(),
+  apiKey: z.string().optional(),
+  model: z.string().trim().optional(),
+  baseUrl: z.string().trim().optional(),
+});

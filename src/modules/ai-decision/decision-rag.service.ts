@@ -1,4 +1,5 @@
 import { VectorMemoryService } from './vector-memory.service';
+import { GeminiService } from '../../common/ai/gemini.service';
 import { AskRagInput, RagAnswer, Citation } from './ai-decision.types';
 
 export class DecisionRagService {
@@ -37,9 +38,40 @@ export class DecisionRagService {
       excerpt: item.content.length > 180 ? item.content.substring(0, 180) + '...' : item.content,
     }));
 
-    // 3. Synthesize Grounded Architecture Decision Answer
+    // 3. Synthesize Grounded Architecture Decision Answer (via Gemini if configured, else deterministic)
     const topMatch = retrieved[0];
     const topScore = topMatch.similarity;
+
+    try {
+      const contextBlocks = retrieved
+        .map(
+          (item, i) =>
+            `[${i + 1}] [${item.entityType}: ${item.title}] (Relevance: ${(item.similarity * 100).toFixed(0)}%)\n${item.content}`
+        )
+        .join('\n\n');
+
+      const aiRes = await GeminiService.generateText(
+        `User Question: ${question}\n\nRetrieved Organizational Records:\n${contextBlocks}\n\nInstructions: Answer the question strictly using the retrieved records above. Cite sources inline as [ENTITY_TYPE: Title]. Be concise, accurate, and executive-ready.`,
+        {
+          orgId,
+          systemInstruction:
+            'You are an Architecture Decision RAG Assistant for a software engineering organization. Only cite facts present in the retrieved records.',
+          temperature: 0.2,
+        }
+      );
+
+      if (aiRes?.text) {
+        return {
+          question,
+          answer: aiRes.text,
+          confidenceScore: topScore,
+          citations,
+          retrievedCount: retrieved.length,
+        };
+      }
+    } catch (err: any) {
+      console.warn('Gemini RAG synthesis failed, falling back to deterministic synthesis:', err?.message || err);
+    }
 
     let synthesis = '';
     synthesis += `Based on historical engineering decisions and architecture records in this organization:\n\n`;
