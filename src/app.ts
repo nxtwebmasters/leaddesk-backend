@@ -40,8 +40,23 @@ export function createApp(): Application {
       credentials: true,
     })
   );
-  app.use(express.json({ limit: '10mb', type: ['application/json', 'application/scim+json'] }));
-  app.use(express.urlencoded({ extended: true }));
+  app.use(
+    express.json({
+      limit: '10mb',
+      type: ['application/json', 'application/scim+json'],
+      verify: (req, _res, buf) => {
+        (req as any).rawBody = buf;
+      },
+    })
+  );
+  app.use(
+    express.urlencoded({
+      extended: true,
+      verify: (req, _res, buf) => {
+        (req as any).rawBody = buf;
+      },
+    })
+  );
   app.use(cookieParser());
 
   // RFC 7644 SCIM 2.0 Identity Management Routes

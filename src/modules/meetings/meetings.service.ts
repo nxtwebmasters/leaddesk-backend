@@ -1,5 +1,6 @@
 import { Prisma, TaskStatus, TaskType } from '@prisma/client';
 import { prisma } from '../../common/prisma';
+import { EmailService } from '../email/email.service';
 import {
   CreateMeetingInput,
   UpdateMeetingInput,
@@ -314,6 +315,138 @@ export class MeetingsService {
     });
 
     return result;
+  }
+
+  public static async convertAllActions(userId: string, meetingId: string) {
+    const meeting = await prisma.meeting.findFirst({
+      where: { id: meetingId, userId },
+      include: { actions: true },
+    });
+
+    if (!meeting) {
+      return null;
+    }
+
+    const pendingActions = meeting.actions.filter((a) => !a.taskId && !a.isCompleted);
+    const createdTasks: any[] = [];
+
+    for (const action of pendingActions) {
+      const converted = await this.convertActionToTask(userId, meetingId, action.id);
+      if (converted && !converted.alreadyConverted) {
+        createdTasks.push(converted.task);
+      }
+    }
+
+    const updatedMeeting = await this.getMeetingById(userId, meetingId);
+    return {
+      convertedCount: createdTasks.length,
+      tasks: createdTasks,
+      meeting: updatedMeeting,
+    };
+  }
+
+  public static async emailRecap(
+    userId: string,
+    meetingId: string,
+    recipients: string[],
+    customNote?: string
+  ) {
+    const meeting = await prisma.meeting.findFirst({
+      where: { id: meetingId, userId },
+      include: {
+        actions: { orderBy: { createdAt: 'asc' } },
+        decisions: { orderBy: { decidedAt: 'asc' } },
+      },
+    });
+
+    if (!meeting) {
+      return { found: false, sentCount: 0, errors: ['Meeting not found'] };
+    }
+
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      select: {
+        displayName: true,
+        orgMemberships: {
+          where: { isActive: true },
+          take: 1,
+          select: { orgId: true },
+        },
+      },
+    });
+    const orgId = user?.orgMemberships[0]?.orgId;
+    const organizer = user?.displayName || 'Meeting Organizer';
+
+    const actionsHtml =
+      meeting.actions.length > 0
+        ? `<ul>${meeting.actions
+            .map(
+              (a) =>
+                `<li>${a.isCompleted ? '<s>' : ''}${a.title}${a.isCompleted ? '</s>' : ''}${
+                  a.ownerName ? ` <em>(${a.ownerName})</em>` : ''
+                }</li>`
+            )
+            .join('')}</ul>`
+        : '<p style="color:#64748b;">No action items recorded.</p>';
+
+    const decisionsHtml =
+      meeting.decisions.length > 0
+        ? `<ul>${meeting.decisions
+            .map((d) => `<li><strong>${d.title}</strong>${d.description ? `: ${d.description}` : ''}</li>`)
+            .join('')}</ul>`
+        : '<p style="color:#64748b;">No formal decisions logged.</p>';
+
+    const htmlBody = `
+      <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 640px; margin: 0 auto; color: #0f172a;">
+        <h2 style="margin-bottom: 4px;">Meeting Recap: ${meeting.title}</h2>
+        <p style="font-size: 13px; color: #64748b; margin-top: 0;">Organized by ${organizer} • ${new Date(
+          meeting.startedAt
+        ).toLocaleString()}</p>
+        ${customNote ? `<p style="background:#eef2ff;padding:10px 14px;border-radius:6px;font-size:14px;">${customNote}</p>` : ''}
+        ${meeting.description ? `<p style="font-size:14px;color:#334155;">${meeting.description}</p>` : ''}
+        <h3 style="font-size:15px;margin-top:18px;">Decisions</h3>
+        ${decisionsHtml}
+        <h3 style="font-size:15px;margin-top:18px;">Action Items</h3>
+        ${actionsHtml}
+        ${
+          meeting.notesMarkdown
+            ? `<h3 style="font-size:15px;margin-top:18px;">Notes</h3><pre style="white-space:pre-wrap;font-family:inherit;background:#f8fafc;padding:12px;border-radius:6px;font-size:13px;">${meeting.notesMarkdown}</pre>`
+            : ''
+        }
+      </div>
+    `;
+
+    const textBody = [
+      `Meeting Recap: ${meeting.title}`,
+      `Organizer: ${organizer}`,
+      customNote ? `\nNote: ${customNote}` : '',
+      `\nDecisions:\n${meeting.decisions.map((d) => `- ${d.title}`).join('\n') || 'None'}`,
+      `\nAction Items:\n${meeting.actions.map((a) => `- [${a.isCompleted ? 'x' : ' '}] ${a.title}${a.ownerName ? ` (${a.ownerName})` : ''}`).join('\n') || 'None'}`,
+      meeting.notesMarkdown ? `\nNotes:\n${meeting.notesMarkdown}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    let sentCount = 0;
+    const errors: string[] = [];
+    for (const email of recipients) {
+      const res = await EmailService.sendEmail({
+        orgId,
+        userId,
+        to: email,
+        subject: `Meeting Recap: ${meeting.title}`,
+        htmlBody,
+        textBody,
+        templateType: 'NOTIFICATION',
+      });
+      if (res.sent) {
+        sentCount++;
+      } else if (res.error) {
+        errors.push(`${email}: ${res.error}`);
+      }
+    }
+
+    return { found: true, sentCount, errors };
   }
 
   // ----------------------------------------------------

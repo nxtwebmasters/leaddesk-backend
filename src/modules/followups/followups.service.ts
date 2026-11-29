@@ -1,6 +1,8 @@
 import { prisma } from '../../common/prisma';
+import { getTimezoneDayBounds } from '../../common/timezone';
+import { EmailService } from '../email/email.service';
 import { CreateFollowUpInput, UpdateFollowUpInput, FollowUpQueryInput } from './followups.types';
-import { Prisma } from '@prisma/client';
+import { Prisma, Priority, TaskStatus, TaskType } from '@prisma/client';
 
 export class FollowUpsService {
   public static async create(userId: string, data: CreateFollowUpInput) {
@@ -30,9 +32,11 @@ export class FollowUpsService {
       userId,
     };
 
-    const now = new Date();
-    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    const endOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { timezone: true },
+    });
+    const { startOfDay: startOfToday, endOfDay: endOfToday } = getTimezoneDayBounds(user?.timezone || 'UTC');
 
     if (query.overdue) {
       where.status = 'OPEN';
@@ -168,5 +172,177 @@ export class FollowUpsService {
     });
 
     return true;
+  }
+
+  public static async convertToTask(userId: string, id: string) {
+    const followUp = await prisma.followUp.findFirst({
+      where: { id, userId },
+      include: { contact: true, task: true },
+    });
+
+    if (!followUp) {
+      return null;
+    }
+
+    if (followUp.task) {
+      return { followUp, task: followUp.task, alreadyConverted: true };
+    }
+
+    const result = await prisma.$transaction(async (tx) => {
+      const task = await tx.task.create({
+        data: {
+          userId,
+          title: `Follow up: ${followUp.subject}`,
+          description: [
+            followUp.context ? `Context: ${followUp.context}` : null,
+            followUp.expectedOutcome ? `Expected outcome: ${followUp.expectedOutcome}` : null,
+            `Converted from follow-up with ${followUp.contactName}.`,
+          ]
+            .filter(Boolean)
+            .join('\n'),
+          type: TaskType.DELEGATED,
+          status: TaskStatus.WAITING,
+          priority: Priority.MEDIUM,
+          dueAt: followUp.nextFollowUpAt,
+          assigneeName: followUp.contactName,
+          assigneeEmail: followUp.contact?.email || null,
+          contactId: followUp.contactId || null,
+          sourceSystem: 'FOLLOW_UP',
+        },
+      });
+
+      const updatedFollowUp = await tx.followUp.update({
+        where: { id: followUp.id },
+        data: { taskId: task.id },
+        include: {
+          task: { select: { id: true, title: true } },
+        },
+      });
+
+      return { followUp: updatedFollowUp, task, alreadyConverted: false };
+    });
+
+    return result;
+  }
+
+  public static async sendNudgeEmail(
+    userId: string,
+    id: string,
+    options: { toEmail?: string; customMessage?: string }
+  ) {
+    const followUp = await prisma.followUp.findFirst({
+      where: { id, userId },
+      include: { contact: true },
+    });
+
+    if (!followUp) {
+      return { found: false, sent: false, message: 'Follow-up not found.' };
+    }
+
+    const sender = await prisma.user.findUnique({
+      where: { id: userId },
+      select: {
+        id: true,
+        displayName: true,
+        email: true,
+        orgMemberships: {
+          where: { isActive: true },
+          take: 1,
+          select: { orgId: true },
+        },
+      },
+    });
+    const orgId = sender?.orgMemberships[0]?.orgId;
+
+    let recipientEmail = options.toEmail?.trim() || followUp.contact?.email || null;
+    if (!recipientEmail) {
+      const contactMatch = await prisma.contact.findFirst({
+        where: {
+          userId,
+          name: { equals: followUp.contactName, mode: 'insensitive' },
+          email: { not: null },
+        },
+        select: { email: true },
+      });
+      recipientEmail = contactMatch?.email || null;
+    }
+
+    if (!recipientEmail && orgId) {
+      const orgMember = await prisma.user.findFirst({
+        where: {
+          displayName: { equals: followUp.contactName, mode: 'insensitive' },
+          orgMemberships: { some: { orgId, isActive: true } },
+        },
+        select: { email: true },
+      });
+      recipientEmail = orgMember?.email || null;
+    }
+
+    if (!recipientEmail) {
+      return {
+        found: true,
+        sent: false,
+        message: 'No email address found for this contact. Please provide a recipient email.',
+      };
+    }
+
+    const senderName = sender?.displayName || 'Your Team Lead';
+    const noteBody =
+      options.customMessage?.trim() ||
+      `Checking in regarding "${followUp.subject}".${
+        followUp.expectedOutcome ? ` Looking for: ${followUp.expectedOutcome}` : ''
+      }`;
+
+    const htmlBody = `
+      <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 560px; margin: 0 auto; color: #0f172a;">
+        <h2 style="font-size: 18px; margin-bottom: 12px;">Follow-Up: ${followUp.subject}</h2>
+        <p style="font-size: 14px; line-height: 1.6; color: #334155;">Hi ${followUp.contactName},</p>
+        <p style="font-size: 14px; line-height: 1.6; color: #334155;">${noteBody.replace(/\n/g, '<br/>')}</p>
+        ${
+          followUp.context
+            ? `<div style="margin-top: 14px; padding: 10px 14px; background: #f8fafc; border-left: 3px solid #6366f1; font-size: 13px; color: #475569;">${followUp.context}</div>`
+            : ''
+        }
+        <p style="margin-top: 18px; font-size: 13px; color: #64748b;">Sent by ${senderName} via LeadDesk</p>
+      </div>
+    `;
+
+    const mailResult = await EmailService.sendEmail({
+      orgId,
+      userId,
+      to: recipientEmail,
+      subject: `Follow-up: ${followUp.subject}`,
+      htmlBody,
+      textBody: `Hi ${followUp.contactName},\n\n${noteBody}\n\n— ${senderName}`,
+      templateType: 'NOTIFICATION',
+    });
+
+    if (!mailResult.sent) {
+      return {
+        found: true,
+        sent: false,
+        message: mailResult.error || 'Email delivery failed. Verify SMTP settings.',
+      };
+    }
+
+    const stamp = new Date().toISOString().split('T')[0];
+    const updated = await prisma.followUp.update({
+      where: { id: followUp.id },
+      data: {
+        lastContactedAt: new Date(),
+        context: `${followUp.context ? followUp.context + '\n\n' : ''}[Email Nudge ${stamp} -> ${recipientEmail}]: ${noteBody}`,
+      },
+      include: {
+        task: { select: { id: true, title: true } },
+      },
+    });
+
+    return {
+      found: true,
+      sent: true,
+      recipientEmail,
+      followUp: updated,
+      message: `Nudge email sent to ${recipientEmail}`,
+    };
   }
 }

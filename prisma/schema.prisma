@@ -101,6 +101,8 @@ model User {
   displayName               String
   timezone                  String          @default("Asia/Karachi")
   isActive                  Boolean         @default(true)
+  calendarFeedToken         String?         @unique
+  externalIcsUrl            String?
   externalId                String?
   mfaEnabled                Boolean         @default(false)
   mfaSecretEncrypted        String?         @db.Text
@@ -424,13 +426,16 @@ model CalendarEvent {
   startAt     DateTime
   endAt       DateTime?
   allDay      Boolean           @default(false)
-  sourceUrl   String?
-  createdAt   DateTime          @default(now())
-  updatedAt   DateTime          @updatedAt
+  sourceUrl    String?
+  sourceSystem String?
+  externalUid  String?
+  createdAt    DateTime          @default(now())
+  updatedAt    DateTime          @updatedAt
 
-  userId      String            @db.Uuid
-  user        User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId       String            @db.Uuid
+  user         User              @relation(fields: [userId], references: [id], onDelete: Cascade)
 
+  @@unique([userId, externalUid])
   @@index([userId, startAt])
   @@map("calendar_events")
 }

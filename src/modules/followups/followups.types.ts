@@ -26,6 +26,11 @@ export const completeFollowUpSchema = z.object({
   resolutionNotes: z.string().optional(),
 });
 
+export const nudgeEmailSchema = z.object({
+  toEmail: z.string().email('Valid recipient email required').optional(),
+  customMessage: z.string().max(2000).optional(),
+});
+
 export const followUpQuerySchema = z.object({
   status: FollowUpStatusEnum.optional(),
   overdue: z.coerce.boolean().optional(),

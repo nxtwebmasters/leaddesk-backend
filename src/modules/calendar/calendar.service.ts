@@ -1,5 +1,48 @@
+import crypto from 'crypto';
 import { prisma } from '../../common/prisma';
-import { CalendarEventsQuery, RescheduleEventInput, UnifiedCalendarEvent } from './calendar.types';
+import {
+  CalendarEventsQuery,
+  CreateCalendarEventInput,
+  RescheduleEventInput,
+  UnifiedCalendarEvent,
+} from './calendar.types';
+
+function parseIcsTimestamp(rawVal: string): { date: Date; allDay: boolean } | null {
+  const val = rawVal.trim();
+  // Format YYYYMMDD
+  if (/^\d{8}$/.test(val)) {
+    const y = Number(val.slice(0, 4));
+    const m = Number(val.slice(4, 6)) - 1;
+    const d = Number(val.slice(6, 8));
+    return { date: new Date(Date.UTC(y, m, d, 0, 0, 0)), allDay: true };
+  }
+  // Format YYYYMMDDTHHMMSSZ?
+  const match = val.match(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(Z?)$/);
+  if (match) {
+    const [, yy, mm, dd, hh, min, ss, zFlag] = match;
+    if (zFlag === 'Z') {
+      return {
+        date: new Date(Date.UTC(Number(yy), Number(mm) - 1, Number(dd), Number(hh), Number(min), Number(ss))),
+        allDay: false,
+      };
+    }
+    return {
+      date: new Date(Number(yy), Number(mm) - 1, Number(dd), Number(hh), Number(min), Number(ss)),
+      allDay: false,
+    };
+  }
+  const parsed = new Date(val);
+  return isNaN(parsed.getTime()) ? null : { date: parsed, allDay: false };
+}
+
+function unescapeIcsText(val: string): string {
+  return val
+    .replace(/\\n/gi, '\n')
+    .replace(/\\,/g, ',')
+    .replace(/\\;/g, ';')
+    .replace(/\\\\/g, '\\')
+    .trim();
+}
 
 export class CalendarService {
   public static async getEvents(userId: string, query: CalendarEventsQuery): Promise<UnifiedCalendarEvent[]> {
@@ -101,9 +144,10 @@ export class CalendarService {
         title: p.title,
         startAt: p.startAt,
         endAt: p.endAt,
-        status: 'CONFIRMED',
+        status: p.sourceSystem === 'EXTERNAL_ICS' ? 'SYNCED' : 'CONFIRMED',
         allDay: p.allDay,
         description: p.description,
+        sourceSystem: p.sourceSystem,
       });
     }
 
@@ -151,7 +195,172 @@ export class CalendarService {
       });
     }
 
+    if (entityType === 'PERSONAL') {
+      const ev = await prisma.calendarEvent.findFirst({ where: { id: entityId, userId } });
+      if (!ev) return null;
+      let newEndAt = ev.endAt;
+      if (ev.endAt && ev.startAt) {
+        const dur = new Date(ev.endAt).getTime() - new Date(ev.startAt).getTime();
+        newEndAt = new Date(new Date(newDate).getTime() + dur);
+      }
+      return prisma.calendarEvent.update({
+        where: { id: entityId },
+        data: { startAt: newDate, endAt: newEndAt },
+      });
+    }
+
     return null;
+  }
+
+  public static async createPersonalEvent(userId: string, input: CreateCalendarEventInput) {
+    return prisma.calendarEvent.create({
+      data: {
+        userId,
+        title: input.title,
+        description: input.description || null,
+        eventType: input.eventType,
+        startAt: input.startAt,
+        endAt: input.endAt || null,
+        allDay: input.allDay,
+        sourceUrl: input.sourceUrl || null,
+        sourceSystem: 'LEADDESK',
+      },
+    });
+  }
+
+  public static async deletePersonalEvent(userId: string, eventId: string): Promise<boolean> {
+    const existing = await prisma.calendarEvent.findFirst({ where: { id: eventId, userId } });
+    if (!existing) return false;
+    await prisma.calendarEvent.delete({ where: { id: eventId } });
+    return true;
+  }
+
+  public static async getOrCreateFeedToken(userId: string): Promise<{ token: string; externalIcsUrl: string | null }> {
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { calendarFeedToken: true, externalIcsUrl: true },
+    });
+    if (user?.calendarFeedToken) {
+      return { token: user.calendarFeedToken, externalIcsUrl: user.externalIcsUrl || null };
+    }
+    const token = `ldcal_${crypto.randomBytes(24).toString('hex')}`;
+    const updated = await prisma.user.update({
+      where: { id: userId },
+      data: { calendarFeedToken: token },
+      select: { calendarFeedToken: true, externalIcsUrl: true },
+    });
+    return { token: updated.calendarFeedToken!, externalIcsUrl: updated.externalIcsUrl || null };
+  }
+
+  public static async rotateFeedToken(userId: string): Promise<string> {
+    const token = `ldcal_${crypto.randomBytes(24).toString('hex')}`;
+    await prisma.user.update({
+      where: { id: userId },
+      data: { calendarFeedToken: token },
+    });
+    return token;
+  }
+
+  public static async findUserIdByFeedToken(token: string): Promise<string | null> {
+    if (!token) return null;
+    const user = await prisma.user.findUnique({
+      where: { calendarFeedToken: token },
+      select: { id: true, isActive: true },
+    });
+    if (!user || !user.isActive) return null;
+    return user.id;
+  }
+
+  public static async importExternalIcsFeed(userId: string, icsUrlInput?: string): Promise<{
+    importedCount: number;
+    icsUrl: string;
+  }> {
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { externalIcsUrl: true },
+    });
+    const icsUrl = (icsUrlInput || user?.externalIcsUrl || '').trim();
+    if (!icsUrl) {
+      throw new Error('Please provide an external iCal (.ics) feed URL to sync.');
+    }
+
+    const res = await fetch(icsUrl, {
+      headers: { Accept: 'text/calendar, text/plain' },
+    });
+    if (!res.ok) {
+      throw new Error(`Failed to fetch external .ics feed (HTTP ${res.status})`);
+    }
+    const raw = await res.text();
+    if (!raw.includes('BEGIN:VCALENDAR')) {
+      throw new Error('The supplied URL did not return a valid iCalendar (.ics) document.');
+    }
+
+    await prisma.user.update({
+      where: { id: userId },
+      data: { externalIcsUrl: icsUrl },
+    });
+
+    // Unfold RFC 5545 folded lines
+    const unfolded = raw.replace(/\r?\n[ \t]/g, '');
+    const blocks = unfolded.split('BEGIN:VEVENT').slice(1);
+    let importedCount = 0;
+
+    for (const block of blocks.slice(0, 150)) {
+      const body = block.split('END:VEVENT')[0] || '';
+      const lines = body.split(/\r?\n/);
+
+      let uid = '';
+      let summary = '';
+      let description = '';
+      let dtStartRaw = '';
+      let dtEndRaw = '';
+
+      for (const line of lines) {
+        const idx = line.indexOf(':');
+        if (idx === -1) continue;
+        const prop = line.slice(0, idx).toUpperCase();
+        const val = line.slice(idx + 1);
+        const key = prop.split(';')[0];
+        if (key === 'UID') uid = val.trim();
+        else if (key === 'SUMMARY') summary = unescapeIcsText(val);
+        else if (key === 'DESCRIPTION') description = unescapeIcsText(val);
+        else if (key === 'DTSTART') dtStartRaw = val.trim();
+        else if (key === 'DTEND') dtEndRaw = val.trim();
+      }
+
+      if (!summary || !dtStartRaw) continue;
+      const startParsed = parseIcsTimestamp(dtStartRaw);
+      if (!startParsed) continue;
+      const endParsed = dtEndRaw ? parseIcsTimestamp(dtEndRaw) : null;
+      const stableUid = uid || crypto.createHash('sha1').update(`${summary}:${dtStartRaw}`).digest('hex');
+
+      await prisma.calendarEvent.upsert({
+        where: {
+          userId_externalUid: { userId, externalUid: stableUid },
+        },
+        create: {
+          userId,
+          title: summary.slice(0, 180),
+          description: description || null,
+          eventType: 'MEETING',
+          startAt: startParsed.date,
+          endAt: endParsed?.date || null,
+          allDay: startParsed.allDay,
+          sourceSystem: 'EXTERNAL_ICS',
+          externalUid: stableUid,
+        },
+        update: {
+          title: summary.slice(0, 180),
+          description: description || null,
+          startAt: startParsed.date,
+          endAt: endParsed?.date || null,
+          allDay: startParsed.allDay,
+        },
+      });
+      importedCount++;
+    }
+
+    return { importedCount, icsUrl };
   }
 
   public static async generateIcalFeed(userId: string): Promise<string> {

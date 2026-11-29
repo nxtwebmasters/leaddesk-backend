@@ -10,6 +10,7 @@ import {
   UpdateDecisionInputSchema,
   MeetingFiltersSchema,
   DecisionFiltersSchema,
+  EmailMeetingRecapInputSchema,
 } from './meetings.types';
 
 export class MeetingsController {
@@ -179,6 +180,56 @@ export class MeetingsController {
     } catch (error) {
       console.error('Error converting action to task:', error);
       return sendError(res, 'INTERNAL_SERVER_ERROR', 'Failed to convert action to task', 500);
+    }
+  }
+
+  public static async convertAllActions(req: Request, res: Response) {
+    try {
+      const userId = req.user!.userId;
+      const { id } = req.params;
+
+      const result = await MeetingsService.convertAllActions(userId, id);
+      if (!result) {
+        return sendError(res, 'NOT_FOUND', 'Meeting not found', 404);
+      }
+
+      return sendSuccess(res, result);
+    } catch (error) {
+      console.error('Error converting all meeting actions:', error);
+      return sendError(res, 'INTERNAL_SERVER_ERROR', 'Failed to convert action items', 500);
+    }
+  }
+
+  public static async emailRecap(req: Request, res: Response) {
+    try {
+      const userId = req.user!.userId;
+      const { id } = req.params;
+      const parsed = EmailMeetingRecapInputSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return sendError(res, 'VALIDATION_ERROR', 'Invalid email recap payload', 400, parsed.error.format());
+      }
+
+      const result = await MeetingsService.emailRecap(
+        userId,
+        id,
+        parsed.data.recipients,
+        parsed.data.customNote
+      );
+      if (!result.found) {
+        return sendError(res, 'NOT_FOUND', 'Meeting not found', 404);
+      }
+      if (result.sentCount === 0) {
+        return sendError(res, 'EMAIL_RECAP_FAILED', result.errors[0] || 'Failed to send meeting recap', 400);
+      }
+
+      return sendSuccess(res, {
+        sentCount: result.sentCount,
+        errors: result.errors,
+        message: `Recap sent to ${result.sentCount} recipient(s).`,
+      });
+    } catch (error) {
+      console.error('Error sending meeting recap:', error);
+      return sendError(res, 'INTERNAL_SERVER_ERROR', 'Failed to email meeting recap', 500);
     }
   }
 

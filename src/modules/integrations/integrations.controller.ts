@@ -72,7 +72,8 @@ export class IntegrationsController {
         return sendError(res, 'VALIDATION_ERROR', parsed.error.errors[0]?.message || 'Invalid input', 400);
       }
 
-      const updated = await IntegrationsService.updateIntegration(orgId, id, parsed.data);
+      const hostUrl = `${req.protocol}://${req.get('host')}`;
+      const updated = await IntegrationsService.updateIntegration(orgId, id, parsed.data, hostUrl);
       return sendSuccess(res, updated);
     } catch (err: any) {
       return sendError(res, 'BAD_REQUEST', err.message || 'Failed to update integration', 400);
@@ -112,7 +113,8 @@ export class IntegrationsController {
         integrationId,
         eventType,
         req.body,
-        req.headers
+        req.headers,
+        (req as any).rawBody
       );
 
       // If Slack responded with a custom payload
@@ -189,6 +191,43 @@ export class IntegrationsController {
       return sendSuccess(res, { events });
     } catch (err: any) {
       return sendError(res, 'INTERNAL_ERROR', err.message || 'Failed to fetch integration events', 500);
+    }
+  }
+
+  public static async testIntegration(req: Request, res: Response) {
+    try {
+      const orgId = req.headers['x-org-id'] as string;
+      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing x-org-id header', 400);
+
+      const result = await IntegrationsService.testConnection(orgId, req.params.id);
+      return sendSuccess(res, result);
+    } catch (err: any) {
+      return sendError(res, 'BAD_REQUEST', err.message || 'Connection test failed', 400);
+    }
+  }
+
+  public static async syncIntegration(req: Request, res: Response) {
+    try {
+      const orgId = req.headers['x-org-id'] as string;
+      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing x-org-id header', 400);
+
+      const result = await IntegrationsService.syncIntegration(orgId, req.params.id);
+      return sendSuccess(res, result);
+    } catch (err: any) {
+      return sendError(res, 'BAD_REQUEST', err.message || 'Sync failed', 400);
+    }
+  }
+
+  public static async simulateIntegration(req: Request, res: Response) {
+    try {
+      const orgId = req.headers['x-org-id'] as string;
+      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing x-org-id header', 400);
+
+      const actorEmail = (req as any).user?.email;
+      const result = await IntegrationsService.simulateEvent(orgId, req.params.id, actorEmail);
+      return sendSuccess(res, result);
+    } catch (err: any) {
+      return sendError(res, 'BAD_REQUEST', err.message || 'Simulation failed', 400);
     }
   }
 }

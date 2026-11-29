@@ -1,5 +1,6 @@
 import { prisma } from '../../common/prisma';
 import { NotificationsService } from '../notifications/notifications.service';
+import { IntegrationsService } from '../integrations/integrations.service';
 
 function getLocalTimeParts(now: Date, timezone: string): {
   year: number;
@@ -71,6 +72,7 @@ export class SchedulerWorker {
         this.checkDailyKickoff(),
         this.checkFollowUpSweep(),
         this.checkPendingReminders(),
+        this.checkIntegrationsPeriodically(),
       ]);
     } catch (err) {
       console.error('Error during scheduler worker tick:', err);
@@ -268,5 +270,15 @@ export class SchedulerWorker {
         },
       });
     }
+  }
+
+  private static lastIntegrationCheckAt = 0;
+
+  private static async checkIntegrationsPeriodically() {
+    const nowMs = Date.now();
+    // Run SLA scans and pull sync every 5 minutes
+    if (nowMs - this.lastIntegrationCheckAt < 5 * 60 * 1000) return;
+    this.lastIntegrationCheckAt = nowMs;
+    await IntegrationsService.runScheduledSync();
   }
 }

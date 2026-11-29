@@ -23,6 +23,8 @@ router.post('/:id/actions', MeetingsController.addAction);
 router.patch('/:id/actions/:actionId', MeetingsController.updateAction);
 router.delete('/:id/actions/:actionId', MeetingsController.deleteAction);
 router.post('/:id/actions/:actionId/convert-to-task', MeetingsController.convertActionToTask);
+router.post('/:id/convert-all-actions', MeetingsController.convertAllActions);
+router.post('/:id/email-recap', MeetingsController.emailRecap);
 
 // Meeting Decisions
 router.post('/:id/decisions', MeetingsController.addDecision);

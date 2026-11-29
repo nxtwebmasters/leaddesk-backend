@@ -1,7 +1,12 @@
 import { Request, Response } from 'express';
 import { sendSuccess, sendError } from '../../common/response';
 import { CalendarService } from './calendar.service';
-import { CalendarEventsQuerySchema, RescheduleEventInputSchema } from './calendar.types';
+import {
+  CalendarEventsQuerySchema,
+  CreateCalendarEventSchema,
+  ImportIcsFeedSchema,
+  RescheduleEventInputSchema,
+} from './calendar.types';
 import { TokenService } from '../auth/token.service';
 
 export class CalendarController {
@@ -47,12 +52,15 @@ export class CalendarController {
     try {
       let userId: string | null = req.user ? req.user.userId : null;
 
-      // Also allow subscription token via query parameter ?token=...
+      // Also allow persistent calendarFeedToken OR JWT via query parameter ?token=...
       if (!userId && req.query['token']) {
-        const payload = TokenService.verifyAccessToken(String(req.query['token']));
-        if (payload) {
-          userId = payload.userId;
-        } else {
+        const rawTok = String(req.query['token']);
+        userId = await CalendarService.findUserIdByFeedToken(rawTok);
+        if (!userId) {
+          const payload = TokenService.verifyAccessToken(rawTok);
+          if (payload) userId = payload.userId;
+        }
+        if (!userId) {
           return res.status(401).send('Invalid or expired calendar feed token');
         }
       }
@@ -68,6 +76,69 @@ export class CalendarController {
     } catch (error) {
       console.error('Error generating iCal feed:', error);
       return res.status(500).send('Error generating calendar feed');
+    }
+  }
+
+  public static async getFeedToken(req: Request, res: Response) {
+    try {
+      const { token, externalIcsUrl } = await CalendarService.getOrCreateFeedToken(req.user!.userId);
+      const baseHost = `${req.protocol}://${req.get('host')}`;
+      return sendSuccess(res, {
+        token,
+        feedUrl: `${baseHost}/api/v1/calendar/feed.ics?token=${encodeURIComponent(token)}`,
+        externalIcsUrl,
+      });
+    } catch (error: any) {
+      return sendError(res, 'INTERNAL_ERROR', error.message || 'Failed to load feed token', 500);
+    }
+  }
+
+  public static async rotateFeedToken(req: Request, res: Response) {
+    try {
+      const token = await CalendarService.rotateFeedToken(req.user!.userId);
+      const baseHost = `${req.protocol}://${req.get('host')}`;
+      return sendSuccess(res, {
+        token,
+        feedUrl: `${baseHost}/api/v1/calendar/feed.ics?token=${encodeURIComponent(token)}`,
+      });
+    } catch (error: any) {
+      return sendError(res, 'INTERNAL_ERROR', error.message || 'Failed to rotate feed token', 500);
+    }
+  }
+
+  public static async createEvent(req: Request, res: Response) {
+    try {
+      const parsed = CreateCalendarEventSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return sendError(res, 'VALIDATION_ERROR', parsed.error.errors[0]?.message || 'Invalid event input', 400);
+      }
+      const created = await CalendarService.createPersonalEvent(req.user!.userId, parsed.data);
+      return sendSuccess(res, { event: created }, undefined, 201);
+    } catch (error: any) {
+      return sendError(res, 'INTERNAL_ERROR', error.message || 'Failed to create calendar event', 500);
+    }
+  }
+
+  public static async deleteEvent(req: Request, res: Response) {
+    try {
+      const ok = await CalendarService.deletePersonalEvent(req.user!.userId, req.params.id);
+      if (!ok) return sendError(res, 'NOT_FOUND', 'Calendar event not found', 404);
+      return sendSuccess(res, { deleted: true });
+    } catch (error: any) {
+      return sendError(res, 'INTERNAL_ERROR', error.message || 'Failed to delete calendar event', 500);
+    }
+  }
+
+  public static async importIcsFeed(req: Request, res: Response) {
+    try {
+      const parsed = ImportIcsFeedSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return sendError(res, 'VALIDATION_ERROR', parsed.error.errors[0]?.message || 'Invalid ICS URL', 400);
+      }
+      const result = await CalendarService.importExternalIcsFeed(req.user!.userId, parsed.data.icsUrl);
+      return sendSuccess(res, result);
+    } catch (error: any) {
+      return sendError(res, 'BAD_REQUEST', error.message || 'Failed to import external ICS feed', 400);
     }
   }
 }

@@ -5,6 +5,7 @@ import {
   snoozeFollowUpSchema,
   completeFollowUpSchema,
   followUpQuerySchema,
+  nudgeEmailSchema,
 } from './followups.types';
 import { FollowUpsService } from './followups.service';
 import { sendSuccess, sendError } from '../../common/response';
@@ -108,5 +109,40 @@ export class FollowUpsController {
     }
 
     return sendSuccess(res, { message: 'Follow-up deleted successfully.' });
+  }
+
+  public static async convertToTask(req: Request, res: Response) {
+    const userId = req.user!.userId;
+    const { id } = req.params;
+
+    const result = await FollowUpsService.convertToTask(userId, id);
+    if (!result) {
+      return sendError(res, 'NOT_FOUND', 'Follow-up not found.', 404);
+    }
+
+    return sendSuccess(res, result);
+  }
+
+  public static async nudgeEmail(req: Request, res: Response) {
+    const userId = req.user!.userId;
+    const { id } = req.params;
+    const parseResult = nudgeEmailSchema.safeParse(req.body || {});
+    if (!parseResult.success) {
+      return sendError(res, 'VALIDATION_ERROR', 'Invalid email nudge payload.', 400, parseResult.error.errors);
+    }
+
+    const result = await FollowUpsService.sendNudgeEmail(userId, id, parseResult.data);
+    if (!result.found) {
+      return sendError(res, 'NOT_FOUND', 'Follow-up not found.', 404);
+    }
+    if (!result.sent) {
+      return sendError(res, 'EMAIL_NUDGE_FAILED', result.message, 400);
+    }
+
+    return sendSuccess(res, {
+      followUp: result.followUp,
+      recipientEmail: result.recipientEmail,
+      message: result.message,
+    });
   }
 }

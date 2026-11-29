@@ -14,6 +14,8 @@ router.get('/:id', FollowUpsController.getById);
 router.patch('/:id', FollowUpsController.update);
 router.post('/:id/snooze', FollowUpsController.snooze);
 router.post('/:id/complete', FollowUpsController.complete);
+router.post('/:id/convert-to-task', FollowUpsController.convertToTask);
+router.post('/:id/nudge-email', FollowUpsController.nudgeEmail);
 router.delete('/:id', FollowUpsController.delete);
 
 export const followupsRouter = router;

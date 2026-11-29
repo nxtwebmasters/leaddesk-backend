@@ -32,6 +32,11 @@ export const updateTaskStatusSchema = z.object({
   status: TaskStatusEnum,
 });
 
+export const bulkUpdateTaskStatusSchema = z.object({
+  taskIds: z.array(z.string().uuid()).min(1, 'Select at least one task').max(100),
+  status: TaskStatusEnum,
+});
+
 export const createSubtaskSchema = z.object({
   title: z.string().min(1, 'Subtask title is required'),
 });

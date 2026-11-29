@@ -1,20 +1,21 @@
-import { TaskStatus, FollowUpStatus, InboxItemStatus } from '@prisma/client';
+import { TaskStatus, TaskType, FollowUpStatus, InboxItemStatus } from '@prisma/client';
 import { prisma } from '../../common/prisma';
+import { getTimezoneDayBounds } from '../../common/timezone';
 
 export class DashboardService {
-  private static getDayBounds(dateObj?: Date) {
-    const base = dateObj ? new Date(dateObj) : new Date();
-    const startOfDay = new Date(base);
-    startOfDay.setHours(0, 0, 0, 0);
-
-    const endOfDay = new Date(base);
-    endOfDay.setHours(23, 59, 59, 999);
-
-    return { startOfDay, endOfDay, now: new Date() };
-  }
-
   public static async getMetrics(userId: string) {
-    const { startOfDay, endOfDay, now } = this.getDayBounds();
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      select: {
+        timezone: true,
+        orgMemberships: {
+          where: { isActive: true },
+          select: { orgId: true },
+        },
+      },
+    });
+    const { startOfDay, endOfDay, now } = getTimezoneDayBounds(user?.timezone || 'UTC');
+    const orgIds = user?.orgMemberships.map((m) => m.orgId) || [];
 
     const activeTaskStatuses: TaskStatus[] = [
       TaskStatus.INBOX,
@@ -155,44 +156,92 @@ export class DashboardService {
       }),
     ]);
 
-    const overdueTasksCount = await prisma.task.count({
-      where: {
-        userId,
-        status: { in: activeTaskStatuses },
-        dueAt: { lt: now },
-      },
-    });
+    const [overdueTasksCount, delegatedOverdueCount, overdueFollowUpsCount, stalledPrs] = await Promise.all([
+      prisma.task.count({
+        where: {
+          userId,
+          status: { in: activeTaskStatuses },
+          dueAt: { lt: now },
+        },
+      }),
+      prisma.task.count({
+        where: {
+          userId,
+          type: TaskType.DELEGATED,
+          status: { in: activeTaskStatuses },
+          dueAt: { lt: now },
+        },
+      }),
+      prisma.followUp.count({
+        where: {
+          userId,
+          status: { in: activeFollowUpStatuses },
+          nextFollowUpAt: { lt: startOfDay },
+        },
+      }),
+      orgIds.length > 0
+        ? prisma.pullRequestWatch.findMany({
+            where: {
+              orgId: { in: orgIds },
+              status: 'OPEN',
+              isStalled: true,
+            },
+            orderBy: { openedAt: 'asc' },
+            take: 5,
+            select: {
+              id: true,
+              repository: true,
+              prNumber: true,
+              title: true,
+              prUrl: true,
+              authorUsername: true,
+              openedAt: true,
+              slaBreachedAt: true,
+            },
+          })
+        : Promise.resolve([]),
+    ]);
 
-    const overdueFollowUpsCount = await prisma.followUp.count({
-      where: {
-        userId,
-        status: { in: activeFollowUpStatuses },
-        nextFollowUpAt: { lt: startOfDay },
-      },
-    });
+    const stalledPrsCount =
+      orgIds.length > 0
+        ? await prisma.pullRequestWatch.count({
+            where: {
+              orgId: { in: orgIds },
+              status: 'OPEN',
+              isStalled: true,
+            },
+          })
+        : 0;
 
     return {
       counts: {
         inbox: inboxCount,
         overdueTasks: overdueTasksCount,
+        delegatedOverdue: delegatedOverdueCount,
         tasksDueToday: tasksDueTodayCount,
         tasksCompletedToday: tasksCompletedTodayCount,
         waitingTasks: waitingTasks.length,
         followUpsDue: followUpsDue.length,
         overdueFollowUps: overdueFollowUpsCount,
         meetingsToday: meetingsToday.length,
+        stalledPrs: stalledPrsCount,
       },
       overdueTasks,
       waitingTasks,
       followUpsDue,
       meetingsToday,
       recentDecisions,
+      stalledPrs,
     };
   }
 
   public static async getMyDay(userId: string, targetDateStr?: string) {
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { timezone: true },
+    });
     const targetDate = targetDateStr ? new Date(targetDateStr) : new Date();
-    const { startOfDay, endOfDay } = this.getDayBounds(targetDate);
+    const { startOfDay, endOfDay } = getTimezoneDayBounds(user?.timezone || 'UTC', targetDate);
 
     const activeTaskStatuses: TaskStatus[] = [
       TaskStatus.INBOX,

@@ -24,9 +24,12 @@ integrationsRouter.post('/pr-watchdog/scan', IntegrationsController.triggerPrSca
 // Event Mesh Logs
 integrationsRouter.get('/events', IntegrationsController.listEvents);
 
-// Integration CRUD
+// Integration CRUD & Active Sync
 integrationsRouter.get('/', IntegrationsController.listIntegrations);
 integrationsRouter.post('/', IntegrationsController.createIntegration);
 integrationsRouter.get('/:id', IntegrationsController.getIntegration);
 integrationsRouter.patch('/:id', IntegrationsController.updateIntegration);
 integrationsRouter.delete('/:id', IntegrationsController.deleteIntegration);
+integrationsRouter.post('/:id/test', IntegrationsController.testIntegration);
+integrationsRouter.post('/:id/sync', IntegrationsController.syncIntegration);
+integrationsRouter.post('/:id/simulate', IntegrationsController.simulateIntegration);

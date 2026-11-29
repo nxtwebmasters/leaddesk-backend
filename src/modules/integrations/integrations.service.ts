@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import { prisma } from '../../common/prisma';
+import { encryptSensitiveValue, decryptSensitiveValue } from '../../common/crypto';
 import {
   CreateIntegrationInput,
   UpdateIntegrationInput,
@@ -9,9 +10,40 @@ import { GithubWatchdogService } from './github-watchdog.service';
 import { JiraLinearSyncService } from './jira-linear-sync.service';
 import { SlackTeamsService } from './slack-teams.service';
 
+function revealSecretSafe(raw?: string | null): string | null {
+  if (!raw) return null;
+  if (raw.split(':').length === 3) {
+    try {
+      return decryptSensitiveValue(raw);
+    } catch {
+      return raw;
+    }
+  }
+  return raw;
+}
+
+function sanitizeIntegration(item: any, hostUrl: string) {
+  const { apiKey, ...rest } = item;
+  return {
+    ...rest,
+    hasApiKey: !!apiKey,
+    webhookUrl: `${hostUrl}/api/v1/integrations/webhooks/${item.provider.toLowerCase()}/${item.id}`,
+  };
+}
+
+function verifyHmacHex(rawBody: string | Buffer, sigHex: string, secret: string): boolean {
+  try {
+    const cleanHex = sigHex.includes('=') ? sigHex.split('=')[1] : sigHex;
+    const expected = crypto.createHmac('sha256', secret).update(rawBody).digest('hex');
+    return crypto.timingSafeEqual(Buffer.from(cleanHex, 'hex'), Buffer.from(expected, 'hex'));
+  } catch {
+    return false;
+  }
+}
+
 export class IntegrationsService {
   /**
-   * List all configured integrations for organization
+   * List all configured integrations for organization (masks stored API keys)
    */
   public static async listIntegrations(orgId: string, hostUrl = 'http://localhost:4000') {
     const integrations = await prisma.integration.findMany({
@@ -30,14 +62,11 @@ export class IntegrationsService {
       orderBy: { createdAt: 'desc' },
     });
 
-    return integrations.map((item) => ({
-      ...item,
-      webhookUrl: `${hostUrl}/api/v1/integrations/webhooks/${item.provider.toLowerCase()}/${item.id}`,
-    }));
+    return integrations.map((item) => sanitizeIntegration(item, hostUrl));
   }
 
   /**
-   * Get single integration
+   * Get single integration (masks stored API keys)
    */
   public static async getIntegration(orgId: string, id: string, hostUrl = 'http://localhost:4000') {
     const integration = await prisma.integration.findFirst({
@@ -49,10 +78,7 @@ export class IntegrationsService {
 
     if (!integration) throw new Error('Integration not found');
 
-    return {
-      ...integration,
-      webhookUrl: `${hostUrl}/api/v1/integrations/webhooks/${integration.provider.toLowerCase()}/${integration.id}`,
-    };
+    return sanitizeIntegration(integration, hostUrl);
   }
 
   /**
@@ -64,6 +90,7 @@ export class IntegrationsService {
     hostUrl = 'http://localhost:4000'
   ) {
     const webhookSecret = input.webhookSecret || `whsec_${crypto.randomBytes(20).toString('hex')}`;
+    const encryptedApiKey = input.apiKey ? encryptSensitiveValue(input.apiKey) : null;
 
     const integration = await prisma.integration.create({
       data: {
@@ -71,25 +98,33 @@ export class IntegrationsService {
         provider: input.provider,
         name: input.name,
         webhookSecret,
-        apiKey: input.apiKey || null,
+        apiKey: encryptedApiKey,
         externalOrg: input.externalOrg || null,
         workspaceId: input.workspaceId || null,
-        config: input.config || { prSlaHours: 24, autoFollowUpOnStall: true },
+        config: input.config || { prSlaHours: 24, autoFollowUpOnStall: true, autoSync: true },
       },
     });
 
-    return {
-      ...integration,
-      webhookUrl: `${hostUrl}/api/v1/integrations/webhooks/${integration.provider.toLowerCase()}/${integration.id}`,
-    };
+    return sanitizeIntegration(integration, hostUrl);
   }
 
   /**
    * Update integration settings
    */
-  public static async updateIntegration(orgId: string, id: string, input: UpdateIntegrationInput) {
+  public static async updateIntegration(
+    orgId: string,
+    id: string,
+    input: UpdateIntegrationInput,
+    hostUrl = 'http://localhost:4000'
+  ) {
     const existing = await prisma.integration.findFirst({ where: { id, orgId } });
     if (!existing) throw new Error('Integration not found');
+
+    let nextApiKey = existing.apiKey;
+    if (input.apiKey !== undefined) {
+      if (input.apiKey === null) nextApiKey = null;
+      else if (input.apiKey.trim()) nextApiKey = encryptSensitiveValue(input.apiKey.trim());
+    }
 
     const updated = await prisma.integration.update({
       where: { id },
@@ -97,14 +132,14 @@ export class IntegrationsService {
         name: input.name ?? existing.name,
         isEnabled: input.isEnabled ?? existing.isEnabled,
         webhookSecret: input.webhookSecret !== undefined ? input.webhookSecret : existing.webhookSecret,
-        apiKey: input.apiKey !== undefined ? input.apiKey : existing.apiKey,
+        apiKey: nextApiKey,
         externalOrg: input.externalOrg !== undefined ? input.externalOrg : existing.externalOrg,
         workspaceId: input.workspaceId !== undefined ? input.workspaceId : existing.workspaceId,
         config: input.config ? { ...((existing.config as any) || {}), ...input.config } : existing.config,
       },
     });
 
-    return updated;
+    return sanitizeIntegration(updated, hostUrl);
   }
 
   /**
@@ -118,13 +153,154 @@ export class IntegrationsService {
   }
 
   /**
+   * Live Connection Verification against External Provider APIs / Webhooks
+   */
+  public static async testConnection(orgId: string, id: string): Promise<{
+    ok: boolean;
+    identity?: string;
+    message: string;
+  }> {
+    const integration = await prisma.integration.findFirst({ where: { id, orgId } });
+    if (!integration) throw new Error('Integration not found');
+
+    const apiKey = revealSecretSafe(integration.apiKey);
+    const config = (integration.config as any) || {};
+
+    if (integration.provider === 'GITHUB') {
+      if (!apiKey) throw new Error('GitHub Personal Access Token (API Key) is required to test API sync.');
+      const apiBase = (config.baseApiUrl || 'https://api.github.com').replace(/\/$/, '');
+      const res = await fetch(`${apiBase}/user`, {
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          Accept: 'application/vnd.github+json',
+          'User-Agent': 'LeadDesk-Watchdog/1.0',
+        },
+      });
+      if (!res.ok) throw new Error(`GitHub authentication failed (HTTP ${res.status})`);
+      const user: any = await res.json();
+      return { ok: true, identity: user.login, message: `Connected to GitHub as @${user.login}` };
+    }
+
+    if (integration.provider === 'GITLAB') {
+      if (!apiKey) throw new Error('GitLab Personal Access Token is required to test API sync.');
+      const baseUrl = (config.baseApiUrl || 'https://gitlab.com').replace(/\/$/, '');
+      const res = await fetch(`${baseUrl}/api/v4/user`, {
+        headers: { 'PRIVATE-TOKEN': apiKey },
+      });
+      if (!res.ok) throw new Error(`GitLab authentication failed (HTTP ${res.status})`);
+      const user: any = await res.json();
+      return { ok: true, identity: user.username, message: `Connected to GitLab as @${user.username}` };
+    }
+
+    if (integration.provider === 'JIRA') {
+      if (!apiKey || !config.baseApiUrl) {
+        throw new Error('Jira Base Site URL and API Token are required.');
+      }
+      const baseUrl = String(config.baseApiUrl).replace(/\/$/, '');
+      const authHeader = config.apiEmail
+        ? `Basic ${Buffer.from(`${config.apiEmail}:${apiKey}`).toString('base64')}`
+        : `Bearer ${apiKey}`;
+      const res = await fetch(`${baseUrl}/rest/api/3/myself`, {
+        headers: { Authorization: authHeader, Accept: 'application/json' },
+      });
+      if (!res.ok) throw new Error(`Jira authentication failed (HTTP ${res.status})`);
+      const user: any = await res.json();
+      return {
+        ok: true,
+        identity: user.displayName || user.emailAddress,
+        message: `Connected to Jira as ${user.displayName || user.emailAddress}`,
+      };
+    }
+
+    if (integration.provider === 'LINEAR') {
+      if (!apiKey) throw new Error('Linear Personal API Key is required.');
+      const res = await fetch('https://api.linear.app/graphql', {
+        method: 'POST',
+        headers: { Authorization: apiKey, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: '{ viewer { id name email } }' }),
+      });
+      if (!res.ok) throw new Error(`Linear API failed (HTTP ${res.status})`);
+      const json: any = await res.json();
+      if (json.errors?.length) throw new Error(json.errors[0].message);
+      const viewer = json.data?.viewer;
+      return {
+        ok: true,
+        identity: viewer?.email || viewer?.name,
+        message: `Connected to Linear as ${viewer?.name || viewer?.email}`,
+      };
+    }
+
+    if (integration.provider === 'SLACK' || integration.provider === 'TEAMS') {
+      const targetUrl = config.webhookUrl || config.baseApiUrl;
+      if (apiKey && integration.provider === 'SLACK') {
+        const res = await fetch('https://slack.com/api/auth.test', {
+          headers: { Authorization: `Bearer ${apiKey}` },
+        });
+        const json: any = await res.json();
+        if (!json.ok) throw new Error(`Slack auth failed: ${json.error || 'invalid token'}`);
+        return { ok: true, identity: json.team, message: `Connected to Slack workspace "${json.team}"` };
+      }
+      if (!targetUrl) {
+        throw new Error(`Add an Outbound ${integration.provider} Webhook URL or Bot Token first.`);
+      }
+      const ok = await SlackTeamsService.broadcastAlert(integration.id, {
+        title: `LeadDesk ${integration.provider} Connection Verified`,
+        message: 'PR SLA breaches and workflow alerts will be posted to this channel.',
+        level: 'info',
+      });
+      if (!ok) throw new Error(`Webhook endpoint returned an error for ${integration.provider}`);
+      return { ok: true, message: `Verified outbound ${integration.provider} channel webhook!` };
+    }
+
+    return { ok: true, message: 'Integration configuration validated' };
+  }
+
+  /**
+   * Active Pull Sync across GitHub / GitLab / Jira / Linear
+   */
+  public static async syncIntegration(orgId: string, id: string) {
+    const integration = await prisma.integration.findFirst({ where: { id, orgId } });
+    if (!integration) throw new Error('Integration not found');
+
+    let result: any;
+    if (integration.provider === 'GITHUB' || integration.provider === 'GITLAB') {
+      result = await GithubWatchdogService.pullSync(integration.id);
+    } else if (integration.provider === 'JIRA' || integration.provider === 'LINEAR') {
+      result = await JiraLinearSyncService.pullSync(integration.id);
+    } else {
+      throw new Error(`Active pull sync is for GitHub, GitLab, Jira, or Linear; use Test Connection or Simulate Event for ${integration.provider}.`);
+    }
+
+    await prisma.$transaction([
+      prisma.integration.update({
+        where: { id: integration.id },
+        data: { lastSyncAt: new Date() },
+      }),
+      prisma.integrationEvent.create({
+        data: {
+          orgId,
+          integrationId: integration.id,
+          provider: integration.provider,
+          eventType: 'api.pull_sync',
+          payload: result,
+          status: 'PROCESSED',
+          processedAt: new Date(),
+        },
+      }),
+    ]);
+
+    return result;
+  }
+
+  /**
    * Ingest and route raw inbound webhooks (Central Event Mesh)
    */
   public static async handleInboundEvent(
     integrationId: string,
     eventType: string,
     payload: any,
-    headers: any = {}
+    headers: any = {},
+    rawBody?: Buffer | string
   ): Promise<{ status: string; message: string; data?: any }> {
     const integration = await prisma.integration.findUnique({
       where: { id: integrationId },
@@ -137,19 +313,42 @@ export class IntegrationsService {
     const deliveryId =
       headers['x-github-delivery'] ||
       headers['x-gitlab-event-uuid'] ||
+      headers['linear-delivery'] ||
       headers['x-request-id'] ||
       `evt_${crypto.randomBytes(12).toString('hex')}`;
 
-    // Verify signature for GitHub if secret is configured
-    if (integration.provider === 'GITHUB' && integration.webhookSecret && headers['x-hub-signature-256']) {
-      const sig = headers['x-hub-signature-256'];
-      const rawBody = typeof payload === 'string' ? payload : JSON.stringify(payload);
-      if (!GithubWatchdogService.verifySignature(rawBody, sig, integration.webhookSecret)) {
-        throw new Error('Invalid HMAC-SHA256 signature on GitHub webhook');
+    const rawBytes = rawBody ?? (typeof payload === 'string' ? payload : JSON.stringify(payload));
+    const secret = integration.webhookSecret;
+
+    // Verify provider cryptographic signature or token when present
+    if (secret) {
+      if (integration.provider === 'GITHUB' && headers['x-hub-signature-256']) {
+        if (!verifyHmacHex(rawBytes, String(headers['x-hub-signature-256']), secret)) {
+          throw new Error('Invalid HMAC-SHA256 signature on GitHub webhook');
+        }
+      } else if (integration.provider === 'GITLAB' && headers['x-gitlab-token']) {
+        if (String(headers['x-gitlab-token']) !== secret) {
+          throw new Error('Invalid X-Gitlab-Token header');
+        }
+      } else if (integration.provider === 'LINEAR' && headers['linear-signature']) {
+        if (!verifyHmacHex(rawBytes, String(headers['linear-signature']), secret)) {
+          throw new Error('Invalid Linear-Signature HMAC');
+        }
+      } else if (
+        integration.provider === 'SLACK' &&
+        headers['x-slack-signature'] &&
+        headers['x-slack-request-timestamp']
+      ) {
+        const basestring = `v0:${headers['x-slack-request-timestamp']}:${typeof rawBytes === 'string' ? rawBytes : rawBytes.toString('utf8')}`;
+        const expected = `v0=${crypto.createHmac('sha256', secret).update(basestring).digest('hex')}`;
+        const sigBuf = Buffer.from(String(headers['x-slack-signature']), 'utf8');
+        const expBuf = Buffer.from(expected, 'utf8');
+        if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+          throw new Error('Invalid Slack v0 request signature');
+        }
       }
     }
 
-    // Record Event Mesh Log
     const eventLog = await prisma.integrationEvent.create({
       data: {
         orgId: integration.orgId,
@@ -212,7 +411,6 @@ export class IntegrationsService {
           result = { handled: false, message: `Unsupported provider: ${integration.provider}` };
       }
 
-      // Mark event processed
       await prisma.$transaction([
         prisma.integrationEvent.update({
           where: { id: eventLog.id },
@@ -249,23 +447,140 @@ export class IntegrationsService {
   }
 
   /**
-   * PR Watchdog: List tracked pull requests with filtering
+   * One-Click Event Mesh Simulator for testing provider integrations cleanly
    */
+  public static async simulateEvent(orgId: string, id: string, actorEmail?: string) {
+    const integration = await prisma.integration.findFirst({ where: { id, orgId } });
+    if (!integration) throw new Error('Integration not found');
+
+    const num = Math.floor(100 + Math.random() * 899);
+    const nowIso = new Date().toISOString();
+
+    let eventType = 'webhook';
+    let samplePayload: any = {};
+
+    switch (integration.provider) {
+      case 'GITHUB':
+        eventType = 'pull_request';
+        samplePayload = {
+          action: 'opened',
+          repository: { full_name: integration.externalOrg || 'acme/platform-core' },
+          pull_request: {
+            number: num,
+            title: `feat(sync): sample GitHub PR #${num}`,
+            html_url: `https://github.com/${integration.externalOrg || 'acme/platform-core'}/pull/${num}`,
+            state: 'open',
+            merged: false,
+            draft: false,
+            created_at: nowIso,
+            user: { login: 'demo-engineer' },
+            requested_reviewers: [{ login: 'tech-lead' }],
+          },
+        };
+        break;
+      case 'GITLAB':
+        eventType = 'Merge Request Hook';
+        samplePayload = {
+          object_kind: 'merge_request',
+          project: { path_with_namespace: integration.externalOrg || 'acme/backend' },
+          user: { username: 'demo-gitlab' },
+          object_attributes: {
+            iid: num,
+            title: `chore: sample GitLab MR !${num}`,
+            url: `https://gitlab.com/acme/backend/-/merge_requests/${num}`,
+            state: 'opened',
+            created_at: nowIso,
+            updated_at: nowIso,
+          },
+        };
+        break;
+      case 'JIRA':
+        eventType = 'jira:issue_created';
+        samplePayload = {
+          issue: {
+            key: `ENG-${num}`,
+            self: `https://acme.atlassian.net/rest/api/3/issue/ENG-${num}`,
+            fields: {
+              summary: `Sample Jira Issue ENG-${num}: Harden API Rate Limiter`,
+              description: 'Synced cleanly via LeadDesk Jira Event Mesh simulator.',
+              status: { name: 'In Progress' },
+              priority: { name: 'High' },
+              assignee: actorEmail ? { emailAddress: actorEmail } : undefined,
+            },
+          },
+        };
+        break;
+      case 'LINEAR':
+        eventType = 'Issue.create';
+        samplePayload = {
+          data: {
+            identifier: `LIN-${num}`,
+            title: `Sample Linear LIN-${num}: Zero-latency Sync Check`,
+            description: 'Synced cleanly via LeadDesk Linear Event Mesh simulator.',
+            url: `https://linear.app/acme/issue/LIN-${num}`,
+            priority: 2,
+            state: { name: 'In Progress', type: 'started' },
+            assignee: actorEmail ? { email: actorEmail } : undefined,
+          },
+        };
+        break;
+      case 'SLACK':
+        eventType = 'slack.command';
+        samplePayload = {
+          text: `Follow up on release readiness checklist (#${num})`,
+          user_name: 'lead_tester',
+          user_email: actorEmail,
+        };
+        break;
+      case 'TEAMS':
+        eventType = 'teams.message';
+        samplePayload = {
+          text: `Prepare architecture review agenda (#${num})`,
+        };
+        break;
+    }
+
+    return this.handleInboundEvent(integration.id, eventType, samplePayload, {
+      'x-request-id': `sim_${crypto.randomBytes(6).toString('hex')}`,
+    });
+  }
+
+  /**
+   * Periodic background SLA scan + automatic pull sync across organizations
+   */
+  public static async runScheduledSync(): Promise<void> {
+    const enabledOrgs = await prisma.integration.findMany({
+      where: { isEnabled: true },
+      select: { id: true, orgId: true, provider: true, apiKey: true, config: true, lastSyncAt: true },
+    });
+
+    const orgIds = Array.from(new Set(enabledOrgs.map((i) => i.orgId)));
+    for (const orgId of orgIds) {
+      await GithubWatchdogService.scanStalledPrs(orgId).catch(() => {});
+    }
+
+    const tenMinsAgo = Date.now() - 10 * 60 * 1000;
+    for (const item of enabledOrgs) {
+      const cfg = (item.config as any) || {};
+      if (!item.apiKey || cfg.autoSync === false) continue;
+      if (!['GITHUB', 'GITLAB', 'JIRA', 'LINEAR'].includes(item.provider)) continue;
+      if (item.lastSyncAt && item.lastSyncAt.getTime() > tenMinsAgo) continue;
+
+      await this.syncIntegration(item.orgId, item.id).catch((err) => {
+        console.warn(`[Scheduled Sync Skipped/Failed] ${item.provider} ${item.id}: ${err.message}`);
+      });
+    }
+  }
+
   public static async listPullRequests(
     orgId: string,
     filter?: { status?: string; isStalled?: boolean; repository?: string }
   ) {
     const where: any = { orgId };
 
-    if (filter?.status) {
-      where.status = filter.status;
-    }
-    if (filter?.isStalled !== undefined) {
-      where.isStalled = filter.isStalled;
-    }
-    if (filter?.repository) {
-      where.repository = { contains: filter.repository, mode: 'insensitive' };
-    }
+    if (filter?.status) where.status = filter.status;
+    if (filter?.isStalled !== undefined) where.isStalled = filter.isStalled;
+    if (filter?.repository) where.repository = { contains: filter.repository, mode: 'insensitive' };
 
     return prisma.pullRequestWatch.findMany({
       where,
@@ -274,23 +589,14 @@ export class IntegrationsService {
     });
   }
 
-  /**
-   * PR Watchdog: Aggregated statistics
-   */
   public static async getPrWatchdogStats(orgId: string): Promise<PrWatchdogStats> {
     return GithubWatchdogService.getWatchdogStats(orgId);
   }
 
-  /**
-   * PR Watchdog: Trigger on-demand SLA scan
-   */
   public static async triggerPrScan(orgId: string) {
     return GithubWatchdogService.scanStalledPrs(orgId);
   }
 
-  /**
-   * Event Mesh: List recent integration events
-   */
   public static async listEvents(orgId: string, take = 50) {
     return prisma.integrationEvent.findMany({
       where: { orgId },

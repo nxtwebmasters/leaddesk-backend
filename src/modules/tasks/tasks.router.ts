@@ -9,10 +9,12 @@ const router = Router();
 router.use(authenticateJwt, requirePermission('tasks:access'));
 
 router.post('/', TasksController.create);
+router.post('/bulk-status', TasksController.bulkUpdateStatus);
 router.get('/', TasksController.list);
 router.get('/:id', TasksController.getById);
 router.patch('/:id', TasksController.update);
 router.patch('/:id/status', TasksController.updateStatus);
+router.post('/:id/sync', TasksController.syncToExternal);
 router.delete('/:id', TasksController.delete);
 
 // Subtasks

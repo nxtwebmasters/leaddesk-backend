@@ -3,6 +3,7 @@ import {
   createTaskSchema,
   updateTaskSchema,
   updateTaskStatusSchema,
+  bulkUpdateTaskStatusSchema,
   taskQuerySchema,
   createSubtaskSchema,
   updateSubtaskSchema,
@@ -62,6 +63,32 @@ export class TasksController {
     }
 
     return sendSuccess(res, { task: updated });
+  }
+
+  public static async bulkUpdateStatus(req: Request, res: Response) {
+    const userId = req.user!.userId;
+    const parseResult = bulkUpdateTaskStatusSchema.safeParse(req.body);
+    if (!parseResult.success) {
+      return sendError(res, 'VALIDATION_ERROR', 'Invalid bulk status payload.', 400, parseResult.error.errors);
+    }
+
+    const result = await TasksService.bulkUpdateStatus(userId, parseResult.data.taskIds, parseResult.data.status);
+    return sendSuccess(res, result);
+  }
+
+  public static async syncToExternal(req: Request, res: Response) {
+    const userId = req.user!.userId;
+    const { id } = req.params;
+
+    const result = await TasksService.syncToExternal(userId, id);
+    if (!result.found) {
+      return sendError(res, 'NOT_FOUND', 'Task not found.', 404);
+    }
+    if (!result.synced) {
+      return sendError(res, 'SYNC_FAILED', result.message, 400);
+    }
+
+    return sendSuccess(res, { task: result.task, message: result.message });
   }
 
   public static async updateStatus(req: Request, res: Response) {

@@ -3,6 +3,7 @@ import { CreateTaskInput, UpdateTaskInput, TaskQueryInput } from './tasks.types'
 import { TaskStatus, Prisma } from '@prisma/client';
 import { EmailService } from '../email/email.service';
 import { NotificationsService } from '../notifications/notifications.service';
+import { JiraLinearSyncService } from '../integrations/jira-linear-sync.service';
 
 async function dispatchTaskAssignmentNotice(
   assignerUserId: string,
@@ -188,6 +189,14 @@ export class TasksService {
       dispatchTaskAssignmentNotice(userId, updated).catch(() => {});
     }
 
+    if (
+      updated.status !== existing.status &&
+      updated.externalKey &&
+      (updated.sourceSystem === 'JIRA' || updated.sourceSystem === 'LINEAR')
+    ) {
+      JiraLinearSyncService.syncTaskToExternal(id).catch(() => {});
+    }
+
     return updated;
   }
 
@@ -200,7 +209,7 @@ export class TasksService {
       return null;
     }
 
-    return prisma.task.update({
+    const updated = await prisma.task.update({
       where: { id },
       data: {
         status,
@@ -210,6 +219,86 @@ export class TasksService {
         subtasks: true,
       },
     });
+
+    if (
+      updated.status !== existing.status &&
+      updated.externalKey &&
+      (updated.sourceSystem === 'JIRA' || updated.sourceSystem === 'LINEAR')
+    ) {
+      JiraLinearSyncService.syncTaskToExternal(id).catch(() => {});
+    }
+
+    return updated;
+  }
+
+  public static async bulkUpdateStatus(userId: string, taskIds: string[], status: TaskStatus) {
+    const matchingTasks = await prisma.task.findMany({
+      where: {
+        id: { in: taskIds },
+        userId,
+      },
+      select: { id: true, status: true, externalKey: true, sourceSystem: true },
+    });
+
+    if (matchingTasks.length === 0) {
+      return { updatedCount: 0, tasks: [] };
+    }
+
+    const ids = matchingTasks.map((t) => t.id);
+    await prisma.task.updateMany({
+      where: {
+        id: { in: ids },
+        userId,
+      },
+      data: {
+        status,
+        completedAt: status === 'COMPLETED' ? new Date() : null,
+      },
+    });
+
+    for (const task of matchingTasks) {
+      if (
+        task.status !== status &&
+        task.externalKey &&
+        (task.sourceSystem === 'JIRA' || task.sourceSystem === 'LINEAR')
+      ) {
+        JiraLinearSyncService.syncTaskToExternal(task.id).catch(() => {});
+      }
+    }
+
+    const updatedTasks = await prisma.task.findMany({
+      where: { id: { in: ids }, userId },
+      include: { subtasks: true },
+    });
+
+    return { updatedCount: updatedTasks.length, tasks: updatedTasks };
+  }
+
+  public static async syncToExternal(userId: string, id: string) {
+    const existing = await prisma.task.findFirst({
+      where: { id, userId },
+    });
+
+    if (!existing) {
+      return { found: false, synced: false, message: 'Task not found' };
+    }
+
+    if (!existing.externalKey || (existing.sourceSystem !== 'JIRA' && existing.sourceSystem !== 'LINEAR')) {
+      return { found: true, synced: false, message: 'Task is not linked to an external Jira or Linear issue' };
+    }
+
+    const result = await JiraLinearSyncService.syncTaskToExternal(id);
+    const updatedTask = await prisma.task.findUnique({
+      where: { id },
+      include: { subtasks: true },
+    });
+
+    return {
+      found: true,
+      synced: result.synced,
+      message: result.message,
+      task: updatedTask,
+    };
   }
 
   public static async delete(userId: string, id: string) {

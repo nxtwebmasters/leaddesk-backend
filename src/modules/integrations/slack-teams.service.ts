@@ -148,23 +148,77 @@ export class SlackTeamsService {
       const color =
         alert.level === 'alert' ? '#ef4444' : alert.level === 'warning' ? '#f59e0b' : '#3b82f6';
 
-      const payload = {
-        text: `${alert.level === 'alert' ? '🚨' : alert.level === 'warning' ? '⚠️' : 'ℹ️'} *${alert.title}*`,
-        attachments: [
-          {
-            color,
-            text: alert.message,
-            actions: alert.url ? [{ type: 'button', text: 'Open in LeadDesk', url: alert.url }] : [],
-          },
-        ],
-      };
+      const payload =
+        integration.provider === 'TEAMS'
+          ? {
+              '@type': 'MessageCard',
+              '@context': 'http://schema.org/extensions',
+              themeColor: alert.level === 'alert' ? 'EF4444' : alert.level === 'warning' ? 'F59E0B' : '3B82F6',
+              summary: alert.title,
+              sections: [
+                {
+                  activityTitle: alert.title,
+                  activitySubtitle: 'LeadDesk Toolchain Watchdog',
+                  text: alert.message,
+                },
+              ],
+              ...(alert.url
+                ? {
+                    potentialAction: [
+                      {
+                        '@type': 'OpenUri',
+                        name: 'Open in LeadDesk',
+                        targets: [{ os: 'default', uri: alert.url }],
+                      },
+                    ],
+                  }
+                : {}),
+            }
+          : {
+              text: `${alert.level === 'alert' ? '🚨' : alert.level === 'warning' ? '⚠️' : 'ℹ️'} *${alert.title}*`,
+              attachments: [
+                {
+                  color,
+                  text: alert.message,
+                  actions: alert.url ? [{ type: 'button', text: 'Open in LeadDesk', url: alert.url }] : [],
+                },
+              ],
+            };
 
-      // In sandbox/development, log the dispatch
-      console.log(`[Integration Broadcast] Dispatched alert to ${integration.provider}:`, alert.title);
-      return true;
+      const res = await fetch(webhookUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+
+      return res.ok;
     } catch (err) {
       console.error('[Integration Broadcast Error]', err);
       return false;
     }
+  }
+
+  public static async broadcastToOrgChannels(
+    orgId: string,
+    alert: {
+      title: string;
+      message: string;
+      url?: string;
+      level?: 'info' | 'warning' | 'alert';
+    }
+  ): Promise<number> {
+    const integrations = await prisma.integration.findMany({
+      where: { orgId, isEnabled: true, provider: { in: ['SLACK', 'TEAMS'] } },
+      select: { id: true, config: true },
+    });
+
+    let delivered = 0;
+    for (const item of integrations) {
+      const cfg = (item.config as any) || {};
+      if (!cfg.webhookUrl && !cfg.baseApiUrl) continue;
+      const ok = await this.broadcastAlert(item.id, alert);
+      if (ok) delivered++;
+    }
+    return delivered;
   }
 }

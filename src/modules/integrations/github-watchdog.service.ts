@@ -1,6 +1,21 @@
 import crypto from 'crypto';
 import { prisma } from '../../common/prisma';
+import { decryptSensitiveValue } from '../../common/crypto';
+import { NotificationsService } from '../notifications/notifications.service';
+import { SlackTeamsService } from './slack-teams.service';
 import { PrWatchdogStats } from './integrations.types';
+
+function revealSecretSafe(raw?: string | null): string | null {
+  if (!raw) return null;
+  if (raw.split(':').length === 3) {
+    try {
+      return decryptSensitiveValue(raw);
+    } catch {
+      return raw;
+    }
+  }
+  return raw;
+}
 
 export class GithubWatchdogService {
   /**
@@ -279,26 +294,46 @@ export class GithubWatchdogService {
           });
           newlyStalled.push(updated);
 
-          // Automated FollowUp / Alert generation
+          // Automated FollowUp / Alert generation + Slack/Teams + Push Notification
           if (config.autoFollowUpOnStall !== false) {
-            // Find organization owner or lead to assign follow-up
-            const adminMembership = await prisma.orgMembership.findFirst({
-              where: { orgId, role: { in: ['OWNER', 'ORG_ADMIN', 'MANAGER'] } },
+            const admins = await prisma.orgMembership.findMany({
+              where: { orgId, isActive: true, role: { in: ['OWNER', 'ORG_ADMIN', 'MANAGER'] } },
+              take: 5,
             });
 
-            if (adminMembership) {
-              const overdueHours = Math.round((Date.now() - pr.openedAt.getTime()) / (1000 * 60 * 60));
+            const overdueHours = Math.round((Date.now() - pr.openedAt.getTime()) / (1000 * 60 * 60));
+            const primaryAdmin = admins[0];
+
+            if (primaryAdmin) {
               await prisma.followUp.create({
                 data: {
                   contactName: `@${pr.authorUsername}`,
                   subject: `Review Bottleneck: PR #${pr.prNumber} in ${pr.repository} (${overdueHours}h overdue)`,
                   context: `Pull Request "${pr.title}" has breached the ${slaHours}-hour review SLA.\nPR URL: ${pr.prUrl}\nAuthor: @${pr.authorUsername}\nRequested Reviewers: ${pr.requestedReviewers.join(', ') || 'None assigned'}`,
                   status: 'OPEN',
-                  nextFollowUpAt: new Date(Date.now() + 8 * 60 * 60 * 1000), // Next 8h
-                  userId: adminMembership.userId,
+                  nextFollowUpAt: new Date(Date.now() + 8 * 60 * 60 * 1000),
+                  userId: primaryAdmin.userId,
                 },
               });
             }
+
+            await Promise.allSettled([
+              ...admins.map((m) =>
+                NotificationsService.sendToUser(m.userId, {
+                  title: `⚠️ PR #${pr.prNumber} Review SLA Breached`,
+                  body: `${pr.repository}: "${pr.title}" by @${pr.authorUsername} has waited ${overdueHours}h without a first review.`,
+                  type: 'GENERAL',
+                  actionUrl: '/integrations',
+                  urgent: true,
+                })
+              ),
+              SlackTeamsService.broadcastToOrgChannels(orgId, {
+                title: `PR Review SLA Breached (${pr.repository} #${pr.prNumber})`,
+                message: `"${pr.title}" by @${pr.authorUsername} is ${overdueHours}h past opening with no review (SLA: ${slaHours}h).`,
+                url: pr.prUrl,
+                level: 'warning',
+              }),
+            ]);
           }
         }
       }
@@ -308,6 +343,117 @@ export class GithubWatchdogService {
       scanned: totalScanned,
       stalledCount: newlyStalled.length,
       newlyStalled,
+    };
+  }
+
+  /**
+   * Active Pull Sync from GitHub / GitLab APIs (no incoming webhook strictly required)
+   */
+  public static async pullSync(integrationId: string): Promise<{
+    syncedCount: number;
+    repositoriesScanned: number;
+    message: string;
+  }> {
+    const integration = await prisma.integration.findUnique({ where: { id: integrationId } });
+    if (!integration) throw new Error('Integration not found');
+
+    const token = revealSecretSafe(integration.apiKey);
+    if (!token) {
+      throw new Error(`API token required to pull-sync ${integration.provider}. Add an API token in Integrations settings.`);
+    }
+
+    const config = (integration.config as any) || {};
+    let syncedCount = 0;
+    let repositoriesScanned = 0;
+
+    if (integration.provider === 'GITHUB') {
+      const apiBase = (config.baseApiUrl || 'https://api.github.com').replace(/\/$/, '');
+      const ghHeaders = {
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/vnd.github+json',
+        'User-Agent': 'LeadDesk-PR-Watchdog/1.0',
+      };
+
+      let repos: string[] = Array.isArray(config.repositories) ? config.repositories.filter(Boolean) : [];
+      if (repos.length === 0 && integration.externalOrg) {
+        repos = integration.externalOrg
+          .split(',')
+          .map((s) => s.trim())
+          .filter((s) => s.includes('/'));
+      }
+
+      if (repos.length === 0) {
+        const repoUrl = integration.externalOrg && !integration.externalOrg.includes('/')
+          ? `${apiBase}/orgs/${encodeURIComponent(integration.externalOrg)}/repos?sort=updated&per_page=8`
+          : `${apiBase}/user/repos?sort=updated&per_page=8`;
+        const rRes = await fetch(repoUrl, { headers: ghHeaders });
+        if (!rRes.ok) {
+          throw new Error(`GitHub API error (${rRes.status}) listing repositories`);
+        }
+        const rJson: any = await rRes.json();
+        if (Array.isArray(rJson)) {
+          repos = rJson.map((r: any) => r.full_name).filter(Boolean);
+        }
+      }
+
+      repositoriesScanned = repos.length;
+      for (const fullRepo of repos.slice(0, 10)) {
+        const prRes = await fetch(`${apiBase}/repos/${fullRepo}/pulls?state=open&per_page=20`, {
+          headers: ghHeaders,
+        });
+        if (!prRes.ok) continue;
+        const prs: any = await prRes.json();
+        if (!Array.isArray(prs)) continue;
+
+        for (const pr of prs) {
+          await this.processWebhook(integration.id, integration.orgId, 'pull_request', {
+            action: 'synchronize',
+            repository: { full_name: fullRepo },
+            pull_request: pr,
+          });
+          syncedCount++;
+        }
+      }
+    } else if (integration.provider === 'GITLAB') {
+      const baseUrl = (config.baseApiUrl || 'https://gitlab.com').replace(/\/$/, '');
+      const mrRes = await fetch(`${baseUrl}/api/v4/merge_requests?scope=all&state=opened&per_page=30`, {
+        headers: { 'PRIVATE-TOKEN': token },
+      });
+      if (!mrRes.ok) {
+        throw new Error(`GitLab API error (${mrRes.status}) fetching merge requests`);
+      }
+      const mrs: any = await mrRes.json();
+      if (Array.isArray(mrs)) {
+        const repoSet = new Set<string>();
+        for (const mr of mrs) {
+          const repoName = mr.references?.full?.split('!')[0] || integration.externalOrg || 'gitlab-project';
+          repoSet.add(repoName);
+          await this.processWebhook(integration.id, integration.orgId, 'Merge Request Hook', {
+            object_kind: 'merge_request',
+            project: { path_with_namespace: repoName },
+            user: { username: mr.author?.username || 'gitlab-user' },
+            object_attributes: {
+              iid: mr.iid,
+              title: mr.title,
+              url: mr.web_url,
+              state: mr.state,
+              work_in_progress: !!mr.draft || !!mr.work_in_progress,
+              created_at: mr.created_at,
+              updated_at: mr.updated_at,
+            },
+          });
+          syncedCount++;
+        }
+        repositoriesScanned = repoSet.size;
+      }
+    }
+
+    await this.scanStalledPrs(integration.orgId);
+
+    return {
+      syncedCount,
+      repositoriesScanned,
+      message: `Synced ${syncedCount} open PR/MR(s) across ${repositoriesScanned} repository(s).`,
     };
   }
 

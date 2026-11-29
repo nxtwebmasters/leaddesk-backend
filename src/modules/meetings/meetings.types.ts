@@ -71,3 +71,10 @@ export const DecisionFiltersSchema = z.object({
 });
 
 export type DecisionFilters = z.infer<typeof DecisionFiltersSchema>;
+
+export const EmailMeetingRecapInputSchema = z.object({
+  recipients: z.array(z.string().email('Valid email required')).min(1, 'At least one recipient is required').max(30),
+  customNote: z.string().max(2000).optional(),
+});
+
+export type EmailMeetingRecapInput = z.infer<typeof EmailMeetingRecapInputSchema>;
