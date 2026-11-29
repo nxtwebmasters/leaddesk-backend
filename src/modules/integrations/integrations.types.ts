@@ -3,6 +3,7 @@ import { z } from 'zod';
 export const INTEGRATION_PROVIDERS = [
   'GITHUB',
   'GITLAB',
+  'BITBUCKET',
   'JIRA',
   'LINEAR',
   'SLACK',

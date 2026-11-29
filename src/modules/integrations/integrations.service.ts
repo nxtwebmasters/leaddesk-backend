@@ -192,6 +192,22 @@ export class IntegrationsService {
       return { ok: true, identity: user.username, message: `Connected to GitLab as @${user.username}` };
     }
 
+    if (integration.provider === 'BITBUCKET') {
+      if (!apiKey) throw new Error('Bitbucket App Password / Access Token is required to test API sync.');
+      const baseUrl = (config.baseApiUrl || 'https://api.bitbucket.org/2.0').replace(/\/$/, '');
+      const authHeader = config.apiEmail
+        ? `Basic ${Buffer.from(`${config.apiEmail}:${apiKey}`).toString('base64')}`
+        : `Bearer ${apiKey}`;
+      const testPath = baseUrl.includes('bitbucket.org') ? `${baseUrl}/user` : `${baseUrl}/rest/api/1.0/application-properties`;
+      const res = await fetch(testPath, {
+        headers: { Authorization: authHeader, Accept: 'application/json' },
+      });
+      if (!res.ok) throw new Error(`Bitbucket authentication failed (HTTP ${res.status})`);
+      const data: any = await res.json();
+      const identity = data.username || data.display_name || data.displayName || 'bitbucket-user';
+      return { ok: true, identity, message: `Connected to Bitbucket as ${identity}` };
+    }
+
     if (integration.provider === 'JIRA') {
       if (!apiKey || !config.baseApiUrl) {
         throw new Error('Jira Base Site URL and API Token are required.');
@@ -263,12 +279,12 @@ export class IntegrationsService {
     if (!integration) throw new Error('Integration not found');
 
     let result: any;
-    if (integration.provider === 'GITHUB' || integration.provider === 'GITLAB') {
+    if (integration.provider === 'GITHUB' || integration.provider === 'GITLAB' || integration.provider === 'BITBUCKET') {
       result = await GithubWatchdogService.pullSync(integration.id);
     } else if (integration.provider === 'JIRA' || integration.provider === 'LINEAR') {
       result = await JiraLinearSyncService.pullSync(integration.id);
     } else {
-      throw new Error(`Active pull sync is for GitHub, GitLab, Jira, or Linear; use Test Connection or Simulate Event for ${integration.provider}.`);
+      throw new Error(`Active pull sync is for GitHub, GitLab, Bitbucket, Jira, or Linear; use Test Connection or Simulate Event for ${integration.provider}.`);
     }
 
     await prisma.$transaction([
@@ -326,6 +342,10 @@ export class IntegrationsService {
         if (!verifyHmacHex(rawBytes, String(headers['x-hub-signature-256']), secret)) {
           throw new Error('Invalid HMAC-SHA256 signature on GitHub webhook');
         }
+      } else if (integration.provider === 'BITBUCKET' && headers['x-hub-signature']) {
+        if (!verifyHmacHex(rawBytes, String(headers['x-hub-signature']), secret)) {
+          throw new Error('Invalid HMAC-SHA256 signature on Bitbucket webhook');
+        }
       } else if (integration.provider === 'GITLAB' && headers['x-gitlab-token']) {
         if (String(headers['x-gitlab-token']) !== secret) {
           throw new Error('Invalid X-Gitlab-Token header');
@@ -367,6 +387,7 @@ export class IntegrationsService {
       switch (integration.provider) {
         case 'GITHUB':
         case 'GITLAB':
+        case 'BITBUCKET':
           result = await GithubWatchdogService.processWebhook(
             integration.id,
             integration.orgId,
@@ -491,6 +512,23 @@ export class IntegrationsService {
             state: 'opened',
             created_at: nowIso,
             updated_at: nowIso,
+          },
+        };
+        break;
+      case 'BITBUCKET':
+        eventType = 'pullrequest:created';
+        samplePayload = {
+          repository: { full_name: integration.externalOrg || 'acme/core-service' },
+          actor: { display_name: 'Demo Bitbucket Dev', nickname: 'demo-bb' },
+          pullrequest: {
+            id: num,
+            title: `feat(bb): sample Bitbucket PR #${num}`,
+            state: 'OPEN',
+            created_on: nowIso,
+            updated_on: nowIso,
+            links: { html: { href: `https://bitbucket.org/${integration.externalOrg || 'acme/core-service'}/pull-requests/${num}` } },
+            author: { display_name: 'Demo Bitbucket Dev', nickname: 'demo-bb' },
+            reviewers: [{ display_name: 'Tech Lead', nickname: 'tech-lead' }],
           },
         };
         break;

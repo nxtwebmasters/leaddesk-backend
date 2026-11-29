@@ -860,6 +860,7 @@ model EmailDeliveryLog {
 enum IntegrationProvider {
   GITHUB
   GITLAB
+  BITBUCKET
   JIRA
   LINEAR
   SLACK

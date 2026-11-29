@@ -248,6 +248,87 @@ export class GithubWatchdogService {
       };
     }
 
+    // 4. Bitbucket Pull Request Events (Cloud & Server)
+    if (eventType.startsWith('pullrequest:') || (payload.pullrequest && integration.provider === 'BITBUCKET')) {
+      const pr = payload.pullrequest;
+      if (!pr) return { handled: false, message: 'Missing pullrequest object in Bitbucket payload' };
+
+      const repo = payload.repository?.full_name || integration.externalOrg || 'bitbucket-repo';
+      const prNumber = Number(pr.id);
+      const author = pr.author?.nickname || pr.author?.username || pr.author?.display_name || 'bitbucket-user';
+      const reviewers = Array.isArray(pr.reviewers)
+        ? pr.reviewers.map((r: any) => r.nickname || r.username || r.display_name).filter(Boolean)
+        : [];
+
+      let status: 'OPEN' | 'MERGED' | 'CLOSED' | 'DRAFT' = 'OPEN';
+      const rawState = String(pr.state || '').toUpperCase();
+      if (rawState === 'MERGED' || eventType === 'pullrequest:fulfilled') {
+        status = 'MERGED';
+      } else if (rawState === 'DECLINED' || rawState === 'SUPERSEDED' || eventType === 'pullrequest:rejected') {
+        status = 'CLOSED';
+      }
+
+      const openedAt = new Date(pr.created_on || Date.now());
+      const closedAt = status === 'MERGED' || status === 'CLOSED' ? new Date(pr.updated_on || Date.now()) : null;
+      const prUrl = pr.links?.html?.href || `https://bitbucket.org/${repo}/pull-requests/${prNumber}`;
+      const isReviewEvent = eventType === 'pullrequest:approved' || eventType === 'pullrequest:comment_created';
+
+      const existingPr = await prisma.pullRequestWatch.findUnique({
+        where: { integrationId_repository_prNumber: { integrationId, repository: repo, prNumber } },
+      });
+
+      const now = new Date();
+      const firstReviewAt = isReviewEvent
+        ? existingPr?.firstReviewAt || now
+        : existingPr?.firstReviewAt || null;
+      const reviewLatencyMinutes = firstReviewAt
+        ? Math.round((firstReviewAt.getTime() - openedAt.getTime()) / (1000 * 60))
+        : existingPr?.reviewLatencyMinutes || null;
+
+      const record = await prisma.pullRequestWatch.upsert({
+        where: {
+          integrationId_repository_prNumber: { integrationId, repository: repo, prNumber },
+        },
+        create: {
+          integrationId,
+          orgId,
+          provider: 'BITBUCKET',
+          repository: repo,
+          prNumber,
+          title: pr.title || `PR #${prNumber}`,
+          prUrl,
+          authorUsername: author,
+          status,
+          requestedReviewers: reviewers,
+          openedAt,
+          closedAt,
+          mergedAt: status === 'MERGED' ? closedAt : null,
+          firstReviewAt,
+          reviewLatencyMinutes,
+          isStalled: false,
+          lastActivityAt: now,
+        },
+        update: {
+          title: pr.title || `PR #${prNumber}`,
+          prUrl,
+          status,
+          requestedReviewers: reviewers,
+          closedAt,
+          mergedAt: status === 'MERGED' ? closedAt : null,
+          firstReviewAt,
+          reviewLatencyMinutes,
+          isStalled: isReviewEvent || status !== 'OPEN' ? false : undefined,
+          lastActivityAt: now,
+        },
+      });
+
+      return {
+        handled: true,
+        message: `Bitbucket PR #${prNumber} recorded with status ${status}`,
+        prRecord: record,
+      };
+    }
+
     return { handled: false, message: `Ignored event: ${eventType}` };
   }
 
@@ -260,7 +341,7 @@ export class GithubWatchdogService {
     newlyStalled: any[];
   }> {
     const integrations = await prisma.integration.findMany({
-      where: { orgId, isEnabled: true, provider: { in: ['GITHUB', 'GITLAB'] } },
+      where: { orgId, isEnabled: true, provider: { in: ['GITHUB', 'GITLAB', 'BITBUCKET'] } },
     });
 
     const newlyStalled: any[] = [];
@@ -445,6 +526,47 @@ export class GithubWatchdogService {
           syncedCount++;
         }
         repositoriesScanned = repoSet.size;
+      }
+    } else if (integration.provider === 'BITBUCKET') {
+      const apiBase = (config.baseApiUrl || 'https://api.bitbucket.org/2.0').replace(/\/$/, '');
+      const authHeader = config.apiEmail
+        ? `Basic ${Buffer.from(`${config.apiEmail}:${token}`).toString('base64')}`
+        : `Bearer ${token}`;
+      const bbHeaders = { Authorization: authHeader, Accept: 'application/json' };
+
+      let repos: string[] = Array.isArray(config.repositories) ? config.repositories.filter(Boolean) : [];
+      if (repos.length === 0 && integration.externalOrg) {
+        repos = integration.externalOrg
+          .split(',')
+          .map((s) => s.trim())
+          .filter((s) => s.includes('/'));
+      }
+
+      if (repos.length === 0 && integration.externalOrg && !integration.externalOrg.includes('/')) {
+        const rRes = await fetch(`${apiBase}/repositories/${encodeURIComponent(integration.externalOrg)}?pagelen=10`, {
+          headers: bbHeaders,
+        });
+        if (rRes.ok) {
+          const rJson: any = await rRes.json();
+          repos = (rJson.values || []).map((r: any) => r.full_name).filter(Boolean);
+        }
+      }
+
+      repositoriesScanned = repos.length;
+      for (const fullRepo of repos.slice(0, 10)) {
+        const prRes = await fetch(`${apiBase}/repositories/${fullRepo}/pullrequests?state=OPEN&pagelen=20`, {
+          headers: bbHeaders,
+        });
+        if (!prRes.ok) continue;
+        const prJson: any = await prRes.json();
+        const prs = prJson.values || [];
+        for (const pr of prs) {
+          await this.processWebhook(integration.id, integration.orgId, 'pullrequest:updated', {
+            repository: { full_name: fullRepo },
+            pullrequest: pr,
+          });
+          syncedCount++;
+        }
       }
     }
 

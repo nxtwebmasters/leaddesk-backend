@@ -104,6 +104,7 @@ export class IntegrationsController {
       const eventType =
         (req.headers['x-github-event'] as string) ||
         (req.headers['x-gitlab-event'] as string) ||
+        (req.headers['x-event-key'] as string) ||
         req.body?.webhookEvent ||
         req.body?.event ||
         provider ||
