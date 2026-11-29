@@ -98,6 +98,23 @@ export class VectorMemoryService {
     const textToEmbed = `${input.title}\n${input.content}`;
     const embedding = this.generateEmbedding(textToEmbed);
 
+    if (input.entityId) {
+      const existing = await prisma.semanticMemory.findFirst({
+        where: { orgId, entityType: input.entityType, entityId: input.entityId },
+      });
+      if (existing) {
+        return prisma.semanticMemory.update({
+          where: { id: existing.id },
+          data: {
+            title: input.title,
+            content: input.content,
+            embedding,
+            metadata: input.metadata ?? undefined,
+          },
+        });
+      }
+    }
+
     return prisma.semanticMemory.create({
       data: {
         orgId,
@@ -153,10 +170,10 @@ export class VectorMemoryService {
   }
 
   /**
-   * Synchronize existing core database decisions, incidents, and notes into vector memory
+   * Synchronize existing core database decisions, incidents, notes, and meetings into vector memory
    */
   public static async syncCoreEntities(orgId: string): Promise<number> {
-    const [decisions, incidents, notes] = await Promise.all([
+    const [decisions, incidents, notes, meetings] = await Promise.all([
       prisma.decision.findMany({
         where: {
           user: { orgMemberships: { some: { orgId } } },
@@ -172,6 +189,14 @@ export class VectorMemoryService {
           user: { orgMemberships: { some: { orgId } } },
         },
         take: 50,
+      }),
+      prisma.meeting.findMany({
+        where: {
+          user: { orgMemberships: { some: { orgId } } },
+        },
+        include: { actions: true },
+        orderBy: { startedAt: 'desc' },
+        take: 30,
       }),
     ]);
 
@@ -207,6 +232,29 @@ export class VectorMemoryService {
         title: n.title,
         content: n.content,
         metadata: { updatedAt: n.updatedAt },
+      });
+      indexedCount++;
+    }
+
+    for (const m of meetings) {
+      const actionSummary = m.actions
+        .slice(0, 10)
+        .map((a) => `${a.isCompleted ? '[Done]' : '[Open]'} ${a.title}`)
+        .join('; ');
+      const content = [
+        m.description ? `Description: ${m.description}` : '',
+        m.notesMarkdown ? `Notes: ${m.notesMarkdown}` : '',
+        actionSummary ? `Actions: ${actionSummary}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n') || m.title;
+
+      await this.indexDocument(orgId, {
+        entityType: 'MEETING',
+        entityId: m.id,
+        title: m.title,
+        content,
+        metadata: { startedAt: m.startedAt },
       });
       indexedCount++;
     }

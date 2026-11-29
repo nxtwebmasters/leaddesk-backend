@@ -4,6 +4,7 @@ import { VectorMemoryService } from './vector-memory.service';
 import { DecisionRagService } from './decision-rag.service';
 import { AgendaCopilotService } from './agenda-copilot.service';
 import { QbrGeneratorService } from './qbr-generator.service';
+import { DailyCoachService } from './daily-coach.service';
 import {
   indexDocumentSchema,
   searchVectorSchema,
@@ -14,6 +15,7 @@ import {
   updateAiConfigSchema,
   activateAiProviderSchema,
   testAiConfigSchema,
+  dailyCoachSchema,
 } from './ai-decision.types';
 import { sendSuccess, sendError } from '../../common/response';
 
@@ -280,6 +282,27 @@ export class AiDecisionController {
       return sendSuccess(res, result);
     } catch (err: any) {
       return sendError(res, 'INTERNAL_ERROR', err.message || 'Failed to test AI connection', 500);
+    }
+  }
+
+  /**
+   * Generate AI Daily Work Coach Brief for the Lead
+   */
+  public static async generateDailyBrief(req: Request, res: Response) {
+    try {
+      const orgId = req.headers['x-org-id'] as string;
+      const userId = (req as any).user?.userId;
+      if (!orgId || !userId) return sendError(res, 'BAD_REQUEST', 'Missing context', 400);
+
+      const parsed = dailyCoachSchema.safeParse(req.body || {});
+      if (!parsed.success) {
+        return sendError(res, 'VALIDATION_ERROR', parsed.error.errors[0]?.message || 'Invalid focus input', 400);
+      }
+
+      const brief = await DailyCoachService.generateDailyBrief(orgId, userId, parsed.data.focusGoal);
+      return sendSuccess(res, brief);
+    } catch (err: any) {
+      return sendError(res, 'INTERNAL_ERROR', err.message || 'Failed to generate daily work brief', 500);
     }
   }
 }

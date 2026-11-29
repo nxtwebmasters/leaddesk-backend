@@ -30,3 +30,6 @@ aiDecisionRouter.get('/config', AiDecisionController.getConfig);
 aiDecisionRouter.put('/config', AiDecisionController.updateConfig);
 aiDecisionRouter.post('/config/activate', AiDecisionController.activateProvider);
 aiDecisionRouter.post('/config/test', AiDecisionController.testConfig);
+
+// 6. Daily AI Work Coach & Executive Brief
+aiDecisionRouter.post('/coach/brief', AiDecisionController.generateDailyBrief);
