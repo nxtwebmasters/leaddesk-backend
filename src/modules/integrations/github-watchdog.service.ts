@@ -3,7 +3,7 @@ import { prisma } from '../../common/prisma';
 import { decryptSensitiveValue } from '../../common/crypto';
 import { NotificationsService } from '../notifications/notifications.service';
 import { SlackTeamsService } from './slack-teams.service';
-import { PrWatchdogStats } from './integrations.types';
+import { PrWatchdogStats, resolveBitbucketBaseUrl } from './integrations.types';
 
 function revealSecretSafe(raw?: string | null): string | null {
   if (!raw) return null;
@@ -528,7 +528,7 @@ export class GithubWatchdogService {
         repositoriesScanned = repoSet.size;
       }
     } else if (integration.provider === 'BITBUCKET') {
-      const apiBase = (config.baseApiUrl || 'https://api.bitbucket.org/2.0').replace(/\/$/, '');
+      const { baseUrl: apiBase } = resolveBitbucketBaseUrl(config.baseApiUrl);
       const authHeader = config.apiEmail
         ? `Basic ${Buffer.from(`${config.apiEmail}:${token}`).toString('base64')}`
         : `Bearer ${token}`;

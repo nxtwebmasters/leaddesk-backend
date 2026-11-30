@@ -68,3 +68,27 @@ export interface PrWatchdogStats {
     avgLatencyMinutes: number;
   }>;
 }
+
+/**
+ * Resolves the Bitbucket REST API base URL and whether it targets Bitbucket Cloud.
+ * Normalizes mistakenly entered web/endpoint URLs (e.g. bitbucket.org or .../2.0/user)
+ * to https://api.bitbucket.org/2.0.
+ */
+export function resolveBitbucketBaseUrl(rawBaseApiUrl?: string | null): {
+  baseUrl: string;
+  isCloud: boolean;
+} {
+  const trimmed = (rawBaseApiUrl || 'https://api.bitbucket.org/2.0').trim().replace(/\/$/, '');
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.hostname === 'bitbucket.org' || parsed.hostname === 'api.bitbucket.org') {
+      return { baseUrl: 'https://api.bitbucket.org/2.0', isCloud: true };
+    }
+    return { baseUrl: trimmed, isCloud: false };
+  } catch {
+    return {
+      baseUrl: trimmed,
+      isCloud: trimmed.includes('bitbucket.org'),
+    };
+  }
+}

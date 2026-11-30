@@ -5,6 +5,7 @@ import {
   CreateIntegrationInput,
   UpdateIntegrationInput,
   PrWatchdogStats,
+  resolveBitbucketBaseUrl,
 } from './integrations.types';
 import { GithubWatchdogService } from './github-watchdog.service';
 import { JiraLinearSyncService } from './jira-linear-sync.service';
@@ -38,6 +39,23 @@ function verifyHmacHex(rawBody: string | Buffer, sigHex: string, secret: string)
     return crypto.timingSafeEqual(Buffer.from(cleanHex, 'hex'), Buffer.from(expected, 'hex'));
   } catch {
     return false;
+  }
+}
+
+async function fetchExternal(url: string, init: RequestInit, providerLabel: string): Promise<globalThis.Response> {
+  try {
+    return await fetch(url, init);
+  } catch (err: any) {
+    const cause = err?.cause;
+    const detailParts = [cause?.code, cause?.message].filter(Boolean);
+    const detail = detailParts.length ? detailParts.join(': ') : err?.message || 'Unknown network error';
+    let target = url;
+    try {
+      target = new URL(url).origin;
+    } catch {
+      // Keep original string if URL parsing fails
+    }
+    throw new Error(`${providerLabel} connection failed reaching ${target} (${detail})`);
   }
 }
 
@@ -169,13 +187,13 @@ export class IntegrationsService {
     if (integration.provider === 'GITHUB') {
       if (!apiKey) throw new Error('GitHub Personal Access Token (API Key) is required to test API sync.');
       const apiBase = (config.baseApiUrl || 'https://api.github.com').replace(/\/$/, '');
-      const res = await fetch(`${apiBase}/user`, {
+      const res = await fetchExternal(`${apiBase}/user`, {
         headers: {
           Authorization: `Bearer ${apiKey}`,
           Accept: 'application/vnd.github+json',
           'User-Agent': 'LeadDesk-Watchdog/1.0',
         },
-      });
+      }, 'GitHub');
       if (!res.ok) throw new Error(`GitHub authentication failed (HTTP ${res.status})`);
       const user: any = await res.json();
       return { ok: true, identity: user.login, message: `Connected to GitHub as @${user.login}` };
@@ -184,9 +202,9 @@ export class IntegrationsService {
     if (integration.provider === 'GITLAB') {
       if (!apiKey) throw new Error('GitLab Personal Access Token is required to test API sync.');
       const baseUrl = (config.baseApiUrl || 'https://gitlab.com').replace(/\/$/, '');
-      const res = await fetch(`${baseUrl}/api/v4/user`, {
+      const res = await fetchExternal(`${baseUrl}/api/v4/user`, {
         headers: { 'PRIVATE-TOKEN': apiKey },
-      });
+      }, 'GitLab');
       if (!res.ok) throw new Error(`GitLab authentication failed (HTTP ${res.status})`);
       const user: any = await res.json();
       return { ok: true, identity: user.username, message: `Connected to GitLab as @${user.username}` };
@@ -194,15 +212,62 @@ export class IntegrationsService {
 
     if (integration.provider === 'BITBUCKET') {
       if (!apiKey) throw new Error('Bitbucket App Password / Access Token is required to test API sync.');
-      const baseUrl = (config.baseApiUrl || 'https://api.bitbucket.org/2.0').replace(/\/$/, '');
+      const { baseUrl, isCloud } = resolveBitbucketBaseUrl(config.baseApiUrl);
       const authHeader = config.apiEmail
         ? `Basic ${Buffer.from(`${config.apiEmail}:${apiKey}`).toString('base64')}`
         : `Bearer ${apiKey}`;
-      const testPath = baseUrl.includes('bitbucket.org') ? `${baseUrl}/user` : `${baseUrl}/rest/api/1.0/application-properties`;
-      const res = await fetch(testPath, {
-        headers: { Authorization: authHeader, Accept: 'application/json' },
-      });
-      if (!res.ok) throw new Error(`Bitbucket authentication failed (HTTP ${res.status})`);
+      const bbHeaders = { Authorization: authHeader, Accept: 'application/json' };
+      const testPath = isCloud
+        ? `${baseUrl}/user`
+        : `${baseUrl}/rest/api/1.0/application-properties`;
+      const res = await fetchExternal(testPath, { headers: bbHeaders }, 'Bitbucket');
+
+      if (!res.ok) {
+        // Scoped Atlassian API tokens (without Account:Read) and Workspace/Repo Access Tokens
+        // cannot access /2.0/user; fall back to testing the configured repository PRs or workspace.
+        let errorRes = res;
+        if (isCloud && (res.status === 403 || (!config.apiEmail && res.status === 401))) {
+          const repos: string[] = Array.isArray(config.repositories) ? config.repositories.filter(Boolean) : [];
+          const fallbackTarget = repos[0]
+            ? `${baseUrl}/repositories/${repos[0]}/pullrequests?pagelen=1`
+            : integration.externalOrg
+              ? `${baseUrl}/repositories/${encodeURIComponent(integration.externalOrg)}?pagelen=1`
+              : null;
+
+          if (fallbackTarget) {
+            const fallbackRes = await fetchExternal(fallbackTarget, { headers: bbHeaders }, 'Bitbucket');
+            if (fallbackRes.ok) {
+              const scopeLabel = repos[0] || integration.externalOrg || 'workspace';
+              return {
+                ok: true,
+                identity: scopeLabel,
+                message: `Connected to Bitbucket (${scopeLabel})`,
+              };
+            }
+            errorRes = fallbackRes;
+          }
+        }
+
+        let detail = '';
+        try {
+          const rawBody = await errorRes.text();
+          if (rawBody) {
+            const parsed = JSON.parse(rawBody);
+            detail = parsed?.error?.message || parsed?.message || '';
+          }
+        } catch {
+          // Ignore non-JSON error body
+        }
+        const requiredScopes = errorRes.headers.get('x-accepted-oauth-scopes');
+        const scopeHint =
+          errorRes.status === 403
+            ? ` (Endpoint: ${errorRes.url || testPath}${requiredScopes ? `; required scopes: ${requiredScopes}` : '; ensure Bitbucket scopes include read:user:bitbucket, read:repository:bitbucket, read:pullrequest:bitbucket'})`
+            : '';
+        throw new Error(
+          `Bitbucket authentication failed (HTTP ${errorRes.status})${detail ? `: ${detail}` : ''}${scopeHint}`
+        );
+      }
+
       const data: any = await res.json();
       const identity = data.username || data.display_name || data.displayName || 'bitbucket-user';
       return { ok: true, identity, message: `Connected to Bitbucket as ${identity}` };
@@ -216,9 +281,9 @@ export class IntegrationsService {
       const authHeader = config.apiEmail
         ? `Basic ${Buffer.from(`${config.apiEmail}:${apiKey}`).toString('base64')}`
         : `Bearer ${apiKey}`;
-      const res = await fetch(`${baseUrl}/rest/api/3/myself`, {
+      const res = await fetchExternal(`${baseUrl}/rest/api/3/myself`, {
         headers: { Authorization: authHeader, Accept: 'application/json' },
-      });
+      }, 'Jira');
       if (!res.ok) throw new Error(`Jira authentication failed (HTTP ${res.status})`);
       const user: any = await res.json();
       return {
@@ -230,11 +295,11 @@ export class IntegrationsService {
 
     if (integration.provider === 'LINEAR') {
       if (!apiKey) throw new Error('Linear Personal API Key is required.');
-      const res = await fetch('https://api.linear.app/graphql', {
+      const res = await fetchExternal('https://api.linear.app/graphql', {
         method: 'POST',
         headers: { Authorization: apiKey, 'Content-Type': 'application/json' },
         body: JSON.stringify({ query: '{ viewer { id name email } }' }),
-      });
+      }, 'Linear');
       if (!res.ok) throw new Error(`Linear API failed (HTTP ${res.status})`);
       const json: any = await res.json();
       if (json.errors?.length) throw new Error(json.errors[0].message);
@@ -249,9 +314,9 @@ export class IntegrationsService {
     if (integration.provider === 'SLACK' || integration.provider === 'TEAMS') {
       const targetUrl = config.webhookUrl || config.baseApiUrl;
       if (apiKey && integration.provider === 'SLACK') {
-        const res = await fetch('https://slack.com/api/auth.test', {
+        const res = await fetchExternal('https://slack.com/api/auth.test', {
           headers: { Authorization: `Bearer ${apiKey}` },
-        });
+        }, 'Slack');
         const json: any = await res.json();
         if (!json.ok) throw new Error(`Slack auth failed: ${json.error || 'invalid token'}`);
         return { ok: true, identity: json.team, message: `Connected to Slack workspace "${json.team}"` };
@@ -594,7 +659,7 @@ export class IntegrationsService {
 
     const orgIds = Array.from(new Set(enabledOrgs.map((i) => i.orgId)));
     for (const orgId of orgIds) {
-      await GithubWatchdogService.scanStalledPrs(orgId).catch(() => {});
+      await GithubWatchdogService.scanStalledPrs(orgId).catch(() => { });
     }
 
     const tenMinsAgo = Date.now() - 10 * 60 * 1000;

@@ -203,7 +203,13 @@ export class IntegrationsController {
       const result = await IntegrationsService.testConnection(orgId, req.params.id);
       return sendSuccess(res, result);
     } catch (err: any) {
-      return sendError(res, 'BAD_REQUEST', err.message || 'Connection test failed', 400);
+      console.error('[testIntegration Error]', err);
+      const causeMsg = err?.cause?.code || err?.cause?.message;
+      const message =
+        err?.message === 'fetch failed' && causeMsg
+          ? `Connection test failed (${causeMsg})`
+          : err?.message || 'Connection test failed';
+      return sendError(res, 'BAD_REQUEST', message, 400);
     }
   }
 
