@@ -394,9 +394,26 @@ export class IntegrationsService {
     const deliveryId =
       headers['x-github-delivery'] ||
       headers['x-gitlab-event-uuid'] ||
+      headers['x-request-uuid'] ||
       headers['linear-delivery'] ||
       headers['x-request-id'] ||
       `evt_${crypto.randomBytes(12).toString('hex')}`;
+
+    // Deduplicate repeated webhook deliveries (e.g., Bitbucket/GitHub retries)
+    const existingDelivery = await prisma.integrationEvent.findFirst({
+      where: {
+        integrationId: integration.id,
+        deliveryId: String(deliveryId),
+        status: 'PROCESSED',
+      },
+    });
+    if (existingDelivery) {
+      return {
+        status: 'SUCCESS',
+        message: 'Duplicate webhook delivery ignored (already processed)',
+        data: { handled: true, deduplicated: true },
+      };
+    }
 
     const rawBytes = rawBody ?? (typeof payload === 'string' ? payload : JSON.stringify(payload));
     const secret = integration.webhookSecret;
@@ -457,7 +474,8 @@ export class IntegrationsService {
             integration.id,
             integration.orgId,
             eventType,
-            payload
+            payload,
+            { triggerAiReview: !String(deliveryId).startsWith('sim_') }
           );
           break;
 
@@ -666,7 +684,7 @@ export class IntegrationsService {
     for (const item of enabledOrgs) {
       const cfg = (item.config as any) || {};
       if (!item.apiKey || cfg.autoSync === false) continue;
-      if (!['GITHUB', 'GITLAB', 'JIRA', 'LINEAR'].includes(item.provider)) continue;
+      if (!['GITHUB', 'GITLAB', 'BITBUCKET', 'JIRA', 'LINEAR'].includes(item.provider)) continue;
       if (item.lastSyncAt && item.lastSyncAt.getTime() > tenMinsAgo) continue;
 
       await this.syncIntegration(item.orgId, item.id).catch((err) => {
@@ -677,18 +695,57 @@ export class IntegrationsService {
 
   public static async listPullRequests(
     orgId: string,
-    filter?: { status?: string; isStalled?: boolean; repository?: string }
+    filter?: {
+      status?: string;
+      isStalled?: boolean;
+      repository?: string;
+      provider?: string;
+      author?: string;
+      search?: string;
+    }
   ) {
     const where: any = { orgId };
 
     if (filter?.status) where.status = filter.status;
     if (filter?.isStalled !== undefined) where.isStalled = filter.isStalled;
     if (filter?.repository) where.repository = { contains: filter.repository, mode: 'insensitive' };
+    if (filter?.provider) where.provider = filter.provider.toUpperCase();
+    if (filter?.author) where.authorUsername = { contains: filter.author, mode: 'insensitive' };
+    if (filter?.search) {
+      const q = filter.search.trim();
+      const numMatch = Number(q.replace(/^#/, ''));
+      where.OR = [
+        { title: { contains: q, mode: 'insensitive' } },
+        { repository: { contains: q, mode: 'insensitive' } },
+        { authorUsername: { contains: q, mode: 'insensitive' } },
+        ...(Number.isInteger(numMatch) && numMatch > 0 ? [{ prNumber: numMatch }] : []),
+      ];
+    }
 
     return prisma.pullRequestWatch.findMany({
       where,
+      include: {
+        aiReviewSession: {
+          select: {
+            id: true,
+            status: true,
+            currentIterationNumber: true,
+            linkedJiraKeys: true,
+            recommendedDecision: true,
+            humanDecision: true,
+            progressPercent: true,
+            currentStage: true,
+            updatedAt: true,
+            publishedAt: true,
+            findings: {
+              where: { status: { in: ['OPEN', 'REOPENED', 'IN_PROGRESS', 'ACKNOWLEDGED'] } },
+              select: { severity: true },
+            },
+          },
+        },
+      },
       orderBy: [{ isStalled: 'desc' }, { openedAt: 'desc' }],
-      take: 100,
+      take: 250,
     });
   }
 

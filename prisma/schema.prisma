@@ -139,6 +139,12 @@ model User {
   ledAgendas        OneOnOneAgenda[]    @relation("AgendaLead")
   memberAgendas     OneOnOneAgenda[]    @relation("AgendaMember")
   quarterlyReviews  QuarterlyReview[]
+  aiReviewSessionsCreated   AiPrReviewSession[]   @relation("AiReviewCreator")
+  aiReviewSessionsPublished AiPrReviewSession[]   @relation("AiReviewPublisher")
+  aiReviewFindingsDismissed AiPrReviewFinding[]   @relation("AiReviewFindingDismisser")
+  aiReviewCommentsAuthored  AiPrReviewComment[]   @relation("AiReviewCommentAuthor")
+  aiReviewDecisions         AiPrReviewDecision[]  @relation("AiReviewDecisionActor")
+  aiReviewAuditLogs         AiPrReviewAuditLog[]  @relation("AiReviewAuditActor")
 
   @@map("users")
 }
@@ -663,6 +669,9 @@ model Organization {
   semanticMemories  SemanticMemory[]
   oneOnOneAgendas   OneOnOneAgenda[]
   quarterlyReviews  QuarterlyReview[]
+  aiReviewPolicies  AiPrReviewPolicy[]
+  aiReviewSessions  AiPrReviewSession[]
+  aiReviewAuditLogs AiPrReviewAuditLog[]
 
   @@map("organizations")
 }
@@ -906,6 +915,7 @@ model Integration {
 
   events         IntegrationEvent[]
   pullRequests   PullRequestWatch[]
+  aiReviewSessions AiPrReviewSession[]
 
   @@unique([orgId, provider, name])
   @@index([orgId, provider])
@@ -940,6 +950,8 @@ model PullRequestWatch {
 
   orgId                String              @db.Uuid
   organization         Organization        @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  aiReviewSession      AiPrReviewSession?
 
   @@unique([integrationId, repository, prNumber])
   @@index([orgId, status, isStalled])
@@ -1268,6 +1280,427 @@ model QuarterlyReview {
 
   @@unique([orgId, quarter])
   @@map("quarterly_reviews")
+}
+
+// ==========================================
+// V3 PHASE 7: AI ENGINEERING PR REVIEW ENGINE
+// ==========================================
+
+enum AiReviewSessionStatus {
+  IDLE
+  QUEUED
+  RUNNING
+  AWAITING_HUMAN_APPROVAL
+  DRAFT_SAVED
+  PUBLISHED
+  FAILED
+  CANCELLED
+}
+
+enum AiReviewAgentStatus {
+  PENDING
+  RUNNING
+  COMPLETED
+  SKIPPED
+  FAILED
+}
+
+enum CriterionStatus {
+  SATISFIED
+  PARTIALLY_SATISFIED
+  NOT_SATISFIED
+  UNVERIFIED
+  NOT_APPLICABLE
+}
+
+enum ReviewFindingSeverity {
+  CRITICAL
+  HIGH
+  MEDIUM
+  LOW
+  INFORMATIONAL
+}
+
+enum ReviewFindingStatus {
+  OPEN
+  ACKNOWLEDGED
+  IN_PROGRESS
+  RESOLVED
+  REOPENED
+  DISMISSED
+  FALSE_POSITIVE
+}
+
+enum ReviewRecommendation {
+  APPROVE
+  REQUEST_CHANGES
+  COMMENT_ONLY
+  NEEDS_MORE_INFORMATION
+}
+
+enum ReviewDecisionAction {
+  SAVE_DRAFT
+  APPROVE
+  REQUEST_CHANGES
+  COMMENT_ONLY
+  CANCEL
+}
+
+enum TestRunStatus {
+  GENERATED
+  RUNNING
+  PASSED
+  FAILED
+  NOT_EXECUTED
+  ERROR
+  TIMED_OUT
+}
+
+enum TestRunKind {
+  UNIT
+  INTEGRATION
+  API
+  BROWSER_FUNCTIONAL
+  REGRESSION
+  GENERATED_SPEC
+}
+
+model AiPrReviewPolicy {
+  id                               String       @id @default(uuid()) @db.Uuid
+  repository                       String       @default("*") // "*" applies as org default; "workspace/repo" overrides
+  reviewDepth                      String       @default("STANDARD") // "LIGHT" | "STANDARD" | "DEEP"
+  autoReviewOnWebhook              Boolean      @default(true)
+  requireJiraIssue                 Boolean      @default(true)
+  blockApprovalOnCritical          Boolean      @default(true)
+  blockApprovalOnHigh              Boolean      @default(true)
+  blockApprovalOnUnsatisfiedCriteria Boolean    @default(true)
+  blockApprovalOnFailedTests       Boolean      @default(true)
+  enableSandboxTests               Boolean      @default(false)
+  customInstructions               String?      @db.Text
+  knowledgeBasePaths               String[]     @default(["README.md", "ARCHITECTURE.md", "docs", "solution-plan"])
+  lastKbSyncedAt                   DateTime?
+  agentModelOverrides              Json?        // e.g. { "RequirementsReviewAgent": "gemini-3.8-pro", ... }
+  maxDiffBytes                     Int          @default(180000)
+  tokenBudget                      Int          @default(60000)
+  createdAt                        DateTime     @default(now())
+  updatedAt                        DateTime     @updatedAt
+
+  orgId                            String       @db.Uuid
+  organization                     Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@unique([orgId, repository])
+  @@index([orgId])
+  @@map("ai_pr_review_policies")
+}
+
+model AiPrReviewSession {
+  id                     String                @id @default(uuid()) @db.Uuid
+  repository             String
+  prNumber               Int
+  status                 AiReviewSessionStatus @default(IDLE)
+  currentIterationNumber Int                   @default(0)
+  linkedJiraKeys         String[]              @default([])
+  headCommitSha          String?
+  sourceBranch           String?
+  destinationBranch      String?
+  recommendedDecision    ReviewRecommendation?
+  humanDecision          ReviewDecisionAction?
+  draftSummary           String?               @db.Text
+  progressPercent        Int                   @default(0)
+  currentStage           String?
+  lastError              String?               @db.Text
+  publishedAt            DateTime?
+  createdAt              DateTime              @default(now())
+  updatedAt              DateTime              @updatedAt
+
+  orgId                  String                @db.Uuid
+  organization           Organization          @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  integrationId          String                @db.Uuid
+  integration            Integration           @relation(fields: [integrationId], references: [id], onDelete: Cascade)
+
+  pullRequestWatchId     String                @unique @db.Uuid
+  pullRequestWatch       PullRequestWatch      @relation(fields: [pullRequestWatchId], references: [id], onDelete: Cascade)
+
+  createdById            String?               @db.Uuid
+  createdBy              User?                 @relation("AiReviewCreator", fields: [createdById], references: [id], onDelete: SetNull)
+
+  publishedById          String?               @db.Uuid
+  publishedBy            User?                 @relation("AiReviewPublisher", fields: [publishedById], references: [id], onDelete: SetNull)
+
+  iterations             AiPrReviewIteration[]
+  criteria               AiPrReviewCriterion[]
+  findings               AiPrReviewFinding[]
+  comments               AiPrReviewComment[]
+  decisions              AiPrReviewDecision[]
+  auditLogs              AiPrReviewAuditLog[]
+
+  @@index([orgId, status])
+  @@index([orgId, repository, prNumber])
+  @@map("ai_pr_review_sessions")
+}
+
+model AiPrReviewIteration {
+  id                   String                @id @default(uuid()) @db.Uuid
+  iterationNumber      Int
+  triggerType          String                @default("MANUAL") // "MANUAL" | "WEBHOOK" | "JIRA_LINKED" | "RE_RUN"
+  headCommitSha        String?
+  baseCommitSha        String?
+  status               AiReviewSessionStatus @default(QUEUED)
+  progressPercent      Int                   @default(0)
+  currentStage         String?
+  executiveSummary     String?               @db.Text
+  assessmentsJson      Json?                 // Structured domain assessments + recommendedActions
+  recommendedDecision  ReviewRecommendation?
+  contextSnapshotJson  Json?                 // Safe PR/Jira/Repo summary (with secrets redacted)
+  hasJiraContext       Boolean               @default(false)
+  estimatedTokens      Int                   @default(0)
+  estimatedCostUsd     Float                 @default(0)
+  actualTokens         Int                   @default(0)
+  actualCostUsd        Float                 @default(0)
+  startedAt            DateTime?
+  completedAt          DateTime?
+  errorMessage         String?               @db.Text
+  createdAt            DateTime              @default(now())
+  updatedAt            DateTime              @updatedAt
+
+  sessionId            String                @db.Uuid
+  session              AiPrReviewSession     @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  agentExecutions      AiPrReviewAgentExecution[]
+  criteria             AiPrReviewCriterion[]
+  latestFindings       AiPrReviewFinding[]   @relation("FindingLatestIteration")
+  evidences            AiPrReviewEvidence[]
+  testRuns             AiPrReviewTestRun[]
+  comments             AiPrReviewComment[]
+  decisions            AiPrReviewDecision[]
+  auditLogs            AiPrReviewAuditLog[]
+
+  @@unique([sessionId, iterationNumber])
+  @@index([sessionId, status])
+  @@map("ai_pr_review_iterations")
+}
+
+model AiPrReviewAgentExecution {
+  id               String              @id @default(uuid()) @db.Uuid
+  agentName        String
+  stageOrder       Int                 @default(1)
+  status           AiReviewAgentStatus @default(PENDING)
+  provider         String?
+  model            String?
+  promptTokens     Int                 @default(0)
+  completionTokens Int                 @default(0)
+  estimatedCostUsd Float               @default(0)
+  durationMs       Int                 @default(0)
+  summary          String?             @db.Text
+  structuredOutput Json?
+  errorMessage     String?             @db.Text
+  startedAt        DateTime?
+  completedAt      DateTime?
+  createdAt        DateTime            @default(now())
+
+  iterationId      String              @db.Uuid
+  iteration        AiPrReviewIteration @relation(fields: [iterationId], references: [id], onDelete: Cascade)
+
+  @@unique([iterationId, agentName])
+  @@index([iterationId, stageOrder])
+  @@map("ai_pr_review_agent_executions")
+}
+
+model AiPrReviewCriterion {
+  id              String              @id @default(uuid()) @db.Uuid
+  jiraIssueKey    String?
+  criterionKey    String
+  title           String
+  description     String              @db.Text
+  status          CriterionStatus     @default(UNVERIFIED)
+  isMandatory     Boolean             @default(true)
+  evidenceSummary String?             @db.Text
+  reasoning       String?             @db.Text
+  mappedFiles     String[]            @default([])
+  createdAt       DateTime            @default(now())
+
+  sessionId       String              @db.Uuid
+  session         AiPrReviewSession   @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  iterationId     String              @db.Uuid
+  iteration       AiPrReviewIteration @relation(fields: [iterationId], references: [id], onDelete: Cascade)
+
+  evidences       AiPrReviewEvidence[]
+
+  @@index([iterationId])
+  @@index([sessionId, jiraIssueKey])
+  @@map("ai_pr_review_criteria")
+}
+
+model AiPrReviewFinding {
+  id                    String                @id @default(uuid()) @db.Uuid
+  fingerprint           String
+  agentName             String
+  mergedAgents          String[]              @default([])
+  category              String
+  title                 String
+  description           String                @db.Text
+  severity              ReviewFindingSeverity
+  aiOriginalSeverity    ReviewFindingSeverity
+  confidence            Float                 @default(0.8)
+  filePath              String?
+  lineStart             Int?
+  lineEnd               Int?
+  evidence              String                @db.Text
+  relatedCriterion      String?
+  businessImpact        String?               @db.Text
+  recommendedCorrection String?               @db.Text
+  suggestedComment      String?               @db.Text
+  status                ReviewFindingStatus   @default(OPEN)
+  dismissReason         String?               @db.Text
+  firstDetectedIteration Int                  @default(1)
+  lastDetectedIteration  Int                  @default(1)
+  createdAt             DateTime              @default(now())
+  updatedAt             DateTime              @updatedAt
+
+  sessionId             String                @db.Uuid
+  session               AiPrReviewSession     @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  latestIterationId     String?               @db.Uuid
+  latestIteration       AiPrReviewIteration?  @relation("FindingLatestIteration", fields: [latestIterationId], references: [id], onDelete: SetNull)
+
+  dismissedById         String?               @db.Uuid
+  dismissedBy           User?                 @relation("AiReviewFindingDismisser", fields: [dismissedById], references: [id], onDelete: SetNull)
+
+  evidences             AiPrReviewEvidence[]
+  comments              AiPrReviewComment[]
+
+  @@unique([sessionId, fingerprint])
+  @@index([sessionId, status, severity])
+  @@map("ai_pr_review_findings")
+}
+
+model AiPrReviewEvidence {
+  id          String               @id @default(uuid()) @db.Uuid
+  sourceType  String               // "DIFF" | "JIRA" | "REPO_FILE" | "TEST_RUN" | "COMMIT" | "COMMENT"
+  sourceRef   String
+  excerpt     String               @db.Text
+  metadata    Json?
+  createdAt   DateTime             @default(now())
+
+  iterationId String               @db.Uuid
+  iteration   AiPrReviewIteration  @relation(fields: [iterationId], references: [id], onDelete: Cascade)
+
+  findingId   String?              @db.Uuid
+  finding     AiPrReviewFinding?   @relation(fields: [findingId], references: [id], onDelete: Cascade)
+
+  criterionId String?              @db.Uuid
+  criterion   AiPrReviewCriterion? @relation(fields: [criterionId], references: [id], onDelete: Cascade)
+
+  @@index([iterationId])
+  @@index([findingId])
+  @@index([criterionId])
+  @@map("ai_pr_review_evidences")
+}
+
+model AiPrReviewTestRun {
+  id            String              @id @default(uuid()) @db.Uuid
+  kind          TestRunKind
+  name          String
+  status        TestRunStatus       @default(NOT_EXECUTED)
+  command       String?
+  exitCode      Int?
+  durationMs    Int                 @default(0)
+  stdout        String?             @db.Text
+  stderr        String?             @db.Text
+  generatedSpec String?             @db.Text
+  isolationMode String              @default("NONE") // "TEMP_SANDBOX" | "DOCKER_ISOLATED" | "NONE"
+  artifacts     Json?
+  reason        String?             @db.Text
+  createdAt     DateTime            @default(now())
+
+  iterationId   String              @db.Uuid
+  iteration     AiPrReviewIteration @relation(fields: [iterationId], references: [id], onDelete: Cascade)
+
+  @@index([iterationId, kind])
+  @@map("ai_pr_review_test_runs")
+}
+
+model AiPrReviewComment {
+  id                 String              @id @default(uuid()) @db.Uuid
+  commentType        String              @default("INLINE") // "GENERAL" | "INLINE"
+  filePath           String?
+  lineNumber         Int?
+  originalBody       String              @db.Text
+  editedBody         String              @db.Text
+  isSelected         Boolean             @default(true)
+  isCustom           Boolean             @default(false)
+  isPublished        Boolean             @default(false)
+  bitbucketCommentId String?
+  publishedAt        DateTime?
+  createdAt          DateTime            @default(now())
+  updatedAt          DateTime            @updatedAt
+
+  sessionId          String              @db.Uuid
+  session            AiPrReviewSession   @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  iterationId        String              @db.Uuid
+  iteration          AiPrReviewIteration @relation(fields: [iterationId], references: [id], onDelete: Cascade)
+
+  findingId          String?             @db.Uuid
+  finding            AiPrReviewFinding?  @relation(fields: [findingId], references: [id], onDelete: SetNull)
+
+  authorId           String?             @db.Uuid
+  author             User?               @relation("AiReviewCommentAuthor", fields: [authorId], references: [id], onDelete: SetNull)
+
+  @@index([iterationId, isSelected])
+  @@index([sessionId, isPublished])
+  @@map("ai_pr_review_comments")
+}
+
+model AiPrReviewDecision {
+  id                      String                @id @default(uuid()) @db.Uuid
+  action                  ReviewDecisionAction
+  recommendedDecision     ReviewRecommendation?
+  headCommitShaAtDecision String?
+  generalSummary          String?               @db.Text
+  publishedCommentCount   Int                   @default(0)
+  bitbucketResponse       Json?
+  idempotencyKey          String?               @unique
+  confirmedByHuman        Boolean               @default(false)
+  notes                   String?               @db.Text
+  createdAt               DateTime              @default(now())
+
+  sessionId               String                @db.Uuid
+  session                 AiPrReviewSession     @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  iterationId             String                @db.Uuid
+  iteration               AiPrReviewIteration   @relation(fields: [iterationId], references: [id], onDelete: Cascade)
+
+  decidedById             String?               @db.Uuid
+  decidedBy               User?                 @relation("AiReviewDecisionActor", fields: [decidedById], references: [id], onDelete: SetNull)
+
+  @@index([sessionId, createdAt])
+  @@map("ai_pr_review_decisions")
+}
+
+model AiPrReviewAuditLog {
+  id          String               @id @default(uuid()) @db.Uuid
+  action      String               // "REVIEW_QUEUED" | "ITERATION_COMPLETED" | "FINDING_DISMISSED" | "COMMENT_EDITED" | "DRAFT_SAVED" | "REVIEW_PUBLISHED" | ...
+  details     Json?
+  createdAt   DateTime             @default(now())
+
+  orgId       String               @db.Uuid
+  organization Organization        @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  sessionId   String               @db.Uuid
+  session     AiPrReviewSession    @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  iterationId String?              @db.Uuid
+  iteration   AiPrReviewIteration? @relation(fields: [iterationId], references: [id], onDelete: SetNull)
+
+  actorId     String?              @db.Uuid
+  actor       User?                @relation("AiReviewAuditActor", fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([orgId, createdAt])
+  @@index([sessionId, createdAt])
+  @@map("ai_pr_review_audit_logs")
 }
 
 

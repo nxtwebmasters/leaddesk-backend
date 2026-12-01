@@ -24,6 +24,7 @@ import { scimRouter } from './modules/scim/scim.router';
 import { engopsRouter } from './modules/engops/engops.router';
 import { complianceRouter } from './modules/compliance/compliance.router';
 import { aiDecisionRouter } from './modules/ai-decision/ai-decision.router';
+import { prReviewRouter } from './modules/pr-review/pr-review.router';
 import { authenticateJwt } from './common/middleware/auth.middleware';
 import { requirePermission } from './common/middleware/tenant.middleware';
 import { MeetingsController } from './modules/meetings/meetings.controller';
@@ -94,6 +95,7 @@ export function createApp(): Application {
   app.use('/api/v1/engops', engopsRouter);
   app.use('/api/v1/compliance', complianceRouter);
   app.use('/api/v1/ai', aiDecisionRouter);
+  app.use('/api/v1/pr-reviews', prReviewRouter);
 
   // 404 Handler
   app.use((req: Request, res: Response) => {

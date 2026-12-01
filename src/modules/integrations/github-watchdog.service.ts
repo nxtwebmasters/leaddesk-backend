@@ -4,6 +4,8 @@ import { decryptSensitiveValue } from '../../common/crypto';
 import { NotificationsService } from '../notifications/notifications.service';
 import { SlackTeamsService } from './slack-teams.service';
 import { PrWatchdogStats, resolveBitbucketBaseUrl } from './integrations.types';
+import { PrReviewOrchestratorService } from '../pr-review/pr-review-orchestrator.service';
+import { SolutionKnowledgeService } from '../pr-review/solution-knowledge.service';
 
 function revealSecretSafe(raw?: string | null): string | null {
   if (!raw) return null;
@@ -50,7 +52,8 @@ export class GithubWatchdogService {
     integrationId: string,
     orgId: string,
     eventType: string,
-    payload: any
+    payload: any,
+    options?: { triggerAiReview?: boolean }
   ): Promise<{ handled: boolean; message: string; prRecord?: any }> {
     const integration = await prisma.integration.findUnique({
       where: { id: integrationId },
@@ -124,6 +127,24 @@ export class GithubWatchdogService {
           lastActivityAt: new Date(),
         },
       });
+
+      if (options?.triggerAiReview && status === 'OPEN' && ['opened', 'synchronize', 'reopened'].includes(action)) {
+        PrReviewOrchestratorService.handleBitbucketWebhookTrigger({
+          orgId,
+          prWatchId: record.id,
+          eventType: `pull_request:${action}`,
+          headCommitSha: pr.head?.sha || null,
+        }).catch(() => {});
+      }
+
+      if (options?.triggerAiReview && status === 'MERGED') {
+        SolutionKnowledgeService.syncRepoDocs({
+          orgId,
+          integrationId,
+          repository: repo,
+          branch: pr.base?.ref || undefined,
+        }).catch(() => {});
+      }
 
       return {
         handled: true,
@@ -241,6 +262,24 @@ export class GithubWatchdogService {
         },
       });
 
+      if (options?.triggerAiReview && status === 'OPEN' && ['open', 'update', 'reopen'].includes(String(mr.action || '').toLowerCase())) {
+        PrReviewOrchestratorService.handleBitbucketWebhookTrigger({
+          orgId,
+          prWatchId: record.id,
+          eventType: `merge_request:${String(mr.action).toLowerCase()}`,
+          headCommitSha: mr.last_commit?.id || null,
+        }).catch(() => {});
+      }
+
+      if (options?.triggerAiReview && status === 'MERGED') {
+        SolutionKnowledgeService.syncRepoDocs({
+          orgId,
+          integrationId,
+          repository: repo,
+          branch: mr.target_branch || undefined,
+        }).catch(() => {});
+      }
+
       return {
         handled: true,
         message: `GitLab MR !${prNumber} recorded with status ${status}`,
@@ -321,6 +360,25 @@ export class GithubWatchdogService {
           lastActivityAt: now,
         },
       });
+
+      if (options?.triggerAiReview && status === 'OPEN') {
+        const headCommitSha = pr.source?.commit?.hash || null;
+        PrReviewOrchestratorService.handleBitbucketWebhookTrigger({
+          orgId,
+          prWatchId: record.id,
+          eventType,
+          headCommitSha,
+        }).catch(() => {});
+      }
+
+      if (options?.triggerAiReview && status === 'MERGED') {
+        SolutionKnowledgeService.syncRepoDocs({
+          orgId,
+          integrationId,
+          repository: repo,
+          branch: pr.destination?.branch?.name || undefined,
+        }).catch(() => {});
+      }
 
       return {
         handled: true,

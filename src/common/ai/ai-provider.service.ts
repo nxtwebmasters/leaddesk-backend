@@ -342,14 +342,26 @@ export class AiProviderService {
   public static async generateText(
     prompt: string,
     options: AiGenerateOptions = {}
-  ): Promise<{ text: string; model: string; provider: AiProviderType; source: AiKeySource } | null> {
+  ): Promise<{
+    text: string;
+    model: string;
+    provider: AiProviderType;
+    source: AiKeySource;
+    usage?: { promptTokens: number; completionTokens: number; totalTokens: number };
+  } | null> {
     return this.executeCompletion(prompt, false, options);
   }
 
   public static async generateJson<T>(
     prompt: string,
     options: AiGenerateOptions = {}
-  ): Promise<{ data: T; model: string; provider: AiProviderType; source: AiKeySource } | null> {
+  ): Promise<{
+    data: T;
+    model: string;
+    provider: AiProviderType;
+    source: AiKeySource;
+    usage?: { promptTokens: number; completionTokens: number; totalTokens: number };
+  } | null> {
     const res = await this.executeCompletion(prompt, true, options);
     if (!res) return null;
     const cleaned = stripJsonFences(res.text);
@@ -359,6 +371,7 @@ export class AiProviderService {
       model: res.model,
       provider: res.provider,
       source: res.source,
+      usage: res.usage,
     };
   }
 
@@ -366,7 +379,13 @@ export class AiProviderService {
     prompt: string,
     jsonMode: boolean,
     options: AiGenerateOptions
-  ): Promise<{ text: string; model: string; provider: AiProviderType; source: AiKeySource } | null> {
+  ): Promise<{
+    text: string;
+    model: string;
+    provider: AiProviderType;
+    source: AiKeySource;
+    usage?: { promptTokens: number; completionTokens: number; totalTokens: number };
+  } | null> {
     const resolved = await this.resolveForCall(options);
     if (!resolved.apiKey || resolved.provider === 'NONE') return null;
 
@@ -400,7 +419,15 @@ export class AiProviderService {
         const data: any = await resp.json();
         const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
         if (!text) throw new Error('Gemini returned empty content');
-        return { text, model, provider, source: resolved.source };
+        const um = data?.usageMetadata;
+        const usage = um
+          ? {
+              promptTokens: Number(um.promptTokenCount || 0),
+              completionTokens: Number(um.candidatesTokenCount || 0),
+              totalTokens: Number(um.totalTokenCount || (um.promptTokenCount || 0) + (um.candidatesTokenCount || 0)),
+            }
+          : undefined;
+        return { text, model, provider, source: resolved.source, usage };
       }
 
       if (provider === 'ANTHROPIC') {
@@ -427,7 +454,15 @@ export class AiProviderService {
         const data: any = await resp.json();
         const text = data?.content?.[0]?.text;
         if (!text) throw new Error('Anthropic returned empty content');
-        return { text, model, provider, source: resolved.source };
+        const au = data?.usage;
+        const usage = au
+          ? {
+              promptTokens: Number(au.input_tokens || 0),
+              completionTokens: Number(au.output_tokens || 0),
+              totalTokens: Number(au.input_tokens || 0) + Number(au.output_tokens || 0),
+            }
+          : undefined;
+        return { text, model, provider, source: resolved.source, usage };
       }
 
       // OPENAI, GROQ, OPENAI_COMPATIBLE
@@ -470,7 +505,15 @@ export class AiProviderService {
       const data: any = await resp.json();
       const text = data?.choices?.[0]?.message?.content;
       if (!text) throw new Error(`${provider} returned empty content`);
-      return { text, model, provider, source: resolved.source };
+      const ou = data?.usage;
+      const usage = ou
+        ? {
+            promptTokens: Number(ou.prompt_tokens || 0),
+            completionTokens: Number(ou.completion_tokens || 0),
+            totalTokens: Number(ou.total_tokens || (ou.prompt_tokens || 0) + (ou.completion_tokens || 0)),
+          }
+        : undefined;
+      return { text, model, provider, source: resolved.source, usage };
     } finally {
       clearTimeout(timeout);
     }

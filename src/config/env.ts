@@ -30,6 +30,9 @@ const envSchema = z.object({
   SMTP_FROM: z.string().optional(),
   GEMINI_API_KEY: z.string().optional(),
   GEMINI_MODEL: z.string().default('gemini-3.8-flash'),
+  PR_REVIEW_ENABLE_SANDBOX_TESTS: z.coerce.boolean().default(false),
+  PR_REVIEW_SANDBOX_TIMEOUT_MS: z.coerce.number().default(45000),
+  PR_REVIEW_MAX_DIFF_BYTES: z.coerce.number().default(180000),
 });
 
 const parsed = envSchema.safeParse(process.env);

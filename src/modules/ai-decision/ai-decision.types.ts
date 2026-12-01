@@ -35,7 +35,7 @@ export interface AgendaTalkingPoint {
 }
 
 export const indexDocumentSchema = z.object({
-  entityType: z.enum(['DECISION', 'NOTE', 'INCIDENT', 'MEETING', 'RFC']),
+  entityType: z.enum(['DECISION', 'NOTE', 'INCIDENT', 'MEETING', 'RFC', 'BUSINESS_PLAN', 'SOLUTION_PLAN', 'REPO_DOC']),
   entityId: z.string().uuid().optional().nullable(),
   title: z.string().trim().min(2),
   content: z.string().trim().min(3),
@@ -46,7 +46,7 @@ export type IndexDocumentInput = z.infer<typeof indexDocumentSchema>;
 
 export const searchVectorSchema = z.object({
   query: z.string().trim().min(2),
-  entityType: z.enum(['DECISION', 'NOTE', 'INCIDENT', 'MEETING', 'RFC']).optional().nullable(),
+  entityType: z.enum(['DECISION', 'NOTE', 'INCIDENT', 'MEETING', 'RFC', 'BUSINESS_PLAN', 'SOLUTION_PLAN', 'REPO_DOC']).optional().nullable(),
   limit: z.coerce.number().int().min(1).max(20).default(5),
   minSimilarity: z.coerce.number().min(0).max(1).default(0.15),
 });
@@ -55,7 +55,7 @@ export type SearchVectorInput = z.infer<typeof searchVectorSchema>;
 
 export const askRagSchema = z.object({
   question: z.string().trim().min(3),
-  contextFilter: z.enum(['DECISION', 'NOTE', 'INCIDENT', 'MEETING', 'RFC']).optional().nullable(),
+  contextFilter: z.enum(['DECISION', 'NOTE', 'INCIDENT', 'MEETING', 'RFC', 'BUSINESS_PLAN', 'SOLUTION_PLAN', 'REPO_DOC']).optional().nullable(),
 });
 
 export type AskRagInput = z.infer<typeof askRagSchema>;

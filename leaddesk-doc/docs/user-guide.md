@@ -147,6 +147,9 @@ Configure the backend and database behavior using the following environment vari
 | `CORS_ORIGIN` | String | `http://localhost:4200` | Allowed origin for frontend requests |
 | `STORAGE_DRIVER` | String | `local` | Upload storage driver (`local`, `s3`) |
 | `STORAGE_LOCAL_PATH`| String| `/app/uploads` | Path to store file attachments inside container |
+| `PR_REVIEW_ENABLE_SANDBOX_TESTS` | Boolean | `false` | Enable isolated Docker sandbox test execution during AI PR reviews |
+| `PR_REVIEW_SANDBOX_TIMEOUT_MS` | Number | `45000` | Timeout in ms for isolated sandbox test execution |
+| `PR_REVIEW_MAX_DIFF_BYTES` | Number | `180000` | Maximum unified diff payload size retrieved per PR review |
 
 ---
 
@@ -621,3 +624,22 @@ LeadDesk encodes ADRs, post-mortems, and team notes into continuous 64-dimension
 | `> ai` | Omni-Search | Direct jump command to AI Decisions & RAG |
 | `> compliance` | Omni-Search | Direct jump command to Audit & Compliance |
 | `> guide` | Omni-Search | Direct jump command to User Guide & SOP |
+
+---
+
+## 5.5 AI Engineering PR Review Engine (Bitbucket, GitHub, GitLab + Jira)
+
+LeadDesk includes an autonomous, human-in-the-loop **AI Engineering PR Review Engine** under `/integrations` → **PR Review Watchdog** → **AI Review** (`/integrations/pr-reviews/:pullRequestId`).
+
+### Supported Capabilities
+- **VCS Providers:** Bitbucket Cloud/Server, GitHub, and GitLab (`VcsProviderService`), including an in-app **Diff Viewer** with click-to-comment inline anchors (`GET /api/v1/pr-reviews/:sessionId/diff`).
+- **Context & Large PRs:** Correlates Jira issues & acceptance criteria, reverse consumer files, and map-reduce diff batching for large PRs, while tracking real AI provider token usage and enforcing `tokenBudget`.
+- **Solution Knowledge Base (Business & Solution Plans):** Under `/integrations` → **Solution Knowledge Base** (and directly from any PR workspace via **Add Solution Context**), upload `.md`/`.txt` files, author pinned Business Plans, Solution Plans, RFCs, or Decisions (`GET/POST/DELETE /api/v1/pr-reviews/knowledge`), and sync repository architecture docs (`POST /api/v1/pr-reviews/knowledge/sync-repo`). Merged PRs automatically refresh configured repo docs (defaulting to `README.md`, `ARCHITECTURE.md`, `SOLUTION.md`, `DESIGN.md`, `docs/`), and every AI review retrieves and cites relevant sections under **Referenced Business & Solution Knowledge Base**.
+- **Isolated Sandbox QA:** Supports Node.js, Python, and Go test suites via disposable `--network=none` Docker containers (`PR_REVIEW_ENABLE_SANDBOX_TESTS=true`).
+
+### Required Bitbucket Scopes (for Publishing)
+- **Read-only review:** `read:pullrequest:bitbucket`, `read:repository:bitbucket`, `read:user:bitbucket`
+- **Human-approved publishing (comments, approve, request changes):** additionally enable `write:pullrequest:bitbucket` on your Atlassian/Bitbucket token (user Email + Atlassian API Token required for Approve / Request Changes; Workspace/Repository Access Tokens support `COMMENT_ONLY`).
+
+### Mandatory Human Approval
+AI agents never publish comments or review decisions autonomously. Every generated summary, inline comment, and recommendation (`APPROVE`, `REQUEST_CHANGES`, `COMMENT_ONLY`, `NEEDS_MORE_INFORMATION`) remains inside LeadDesk until explicitly reviewed, edited, and confirmed by a human reviewer.

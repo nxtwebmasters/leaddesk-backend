@@ -1,0 +1,516 @@
+import { Integration } from '@prisma/client';
+import { decryptSensitiveValue } from '../../common/crypto';
+import { BitbucketClientService } from './bitbucket-client.service';
+import { splitBitbucketDiffByFilePure } from './pr-review-utils';
+import {
+  BitbucketCommitInfo,
+  BitbucketDiffStatEntry,
+  BitbucketExistingComment,
+  BitbucketPrContext,
+} from './pr-review.types';
+
+function revealSecretSafe(raw?: string | null): string | null {
+  if (!raw) return null;
+  if (raw.split(':').length === 3) {
+    try {
+      return decryptSensitiveValue(raw);
+    } catch {
+      return raw;
+    }
+  }
+  return raw;
+}
+
+async function vcsFetch(url: string, init: RequestInit = {}): Promise<globalThis.Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 25000);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export class VcsProviderService {
+  public static isSupportedProvider(provider: string): boolean {
+    return ['BITBUCKET', 'GITHUB', 'GITLAB'].includes(provider);
+  }
+
+  public static async getPullRequestContext(
+    integration: Integration,
+    repository: string,
+    prNumber: number,
+    maxDiffBytes = 180000
+  ): Promise<BitbucketPrContext> {
+    if (integration.provider === 'BITBUCKET') {
+      return BitbucketClientService.getPullRequestContext(integration, repository, prNumber, maxDiffBytes);
+    }
+    if (integration.provider === 'GITHUB') {
+      return this.getGitHubPrContext(integration, repository, prNumber, maxDiffBytes);
+    }
+    if (integration.provider === 'GITLAB') {
+      return this.getGitLabMrContext(integration, repository, prNumber, maxDiffBytes);
+    }
+    throw new Error(`Unsupported VCS provider: ${integration.provider}`);
+  }
+
+  public static async getPullRequestHeadState(
+    integration: Integration,
+    repository: string,
+    prNumber: number
+  ): Promise<{ state: string; headCommitSha: string; title: string }> {
+    if (integration.provider === 'BITBUCKET') {
+      return BitbucketClientService.getPullRequestHeadState(integration, repository, prNumber);
+    }
+    const token = revealSecretSafe(integration.apiKey);
+    if (!token) throw new Error(`${integration.provider} API token is not configured.`);
+    const config = (integration.config as any) || {};
+
+    if (integration.provider === 'GITHUB') {
+      const apiBase = (config.baseApiUrl || 'https://api.github.com').replace(/\/$/, '');
+      const res = await vcsFetch(`${apiBase}/repos/${repository}/pulls/${prNumber}`, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/vnd.github+json',
+          'User-Agent': 'LeadDesk-AiReview/1.0',
+        },
+      });
+      if (!res.ok) throw new Error(`GitHub PR check failed (${res.status})`);
+      const pr: any = await res.json();
+      return {
+        state: pr.merged ? 'MERGED' : String(pr.state || 'open').toUpperCase(),
+        headCommitSha: pr.head?.sha || '',
+        title: pr.title || '',
+      };
+    }
+
+    if (integration.provider === 'GITLAB') {
+      const baseUrl = (config.baseApiUrl || 'https://gitlab.com').replace(/\/$/, '');
+      const res = await vcsFetch(
+        `${baseUrl}/api/v4/projects/${encodeURIComponent(repository)}/merge_requests/${prNumber}`,
+        { headers: { 'PRIVATE-TOKEN': token } }
+      );
+      if (!res.ok) throw new Error(`GitLab MR check failed (${res.status})`);
+      const mr: any = await res.json();
+      return {
+        state: String(mr.state || 'opened').toUpperCase() === 'OPENED' ? 'OPEN' : String(mr.state || '').toUpperCase(),
+        headCommitSha: mr.sha || mr.diff_refs?.head_sha || '',
+        title: mr.title || '',
+      };
+    }
+
+    throw new Error(`Unsupported VCS provider: ${integration.provider}`);
+  }
+
+  public static async getRepositoryFile(
+    integration: Integration,
+    repository: string,
+    commitSha: string,
+    filePath: string,
+    maxChars = 12000
+  ): Promise<{ content: string; truncated: boolean } | null> {
+    if (integration.provider === 'BITBUCKET') {
+      return BitbucketClientService.getRepositoryFile(integration, repository, commitSha, filePath, maxChars);
+    }
+    const token = revealSecretSafe(integration.apiKey);
+    if (!token || !commitSha || !filePath) return null;
+    const config = (integration.config as any) || {};
+    const cleanPath = filePath.replace(/^\/+/, '');
+
+    if (integration.provider === 'GITHUB') {
+      const apiBase = (config.baseApiUrl || 'https://api.github.com').replace(/\/$/, '');
+      const encoded = cleanPath.split('/').map(encodeURIComponent).join('/');
+      const res = await vcsFetch(`${apiBase}/repos/${repository}/contents/${encoded}?ref=${encodeURIComponent(commitSha)}`, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/vnd.github.raw+json',
+          'User-Agent': 'LeadDesk-AiReview/1.0',
+        },
+      });
+      if (!res.ok) return null;
+      const text = await res.text();
+      return { content: text.slice(0, maxChars), truncated: text.length > maxChars };
+    }
+
+    if (integration.provider === 'GITLAB') {
+      const baseUrl = (config.baseApiUrl || 'https://gitlab.com').replace(/\/$/, '');
+      const res = await vcsFetch(
+        `${baseUrl}/api/v4/projects/${encodeURIComponent(repository)}/repository/files/${encodeURIComponent(cleanPath)}/raw?ref=${encodeURIComponent(commitSha)}`,
+        { headers: { 'PRIVATE-TOKEN': token } }
+      );
+      if (!res.ok) return null;
+      const text = await res.text();
+      return { content: text.slice(0, maxChars), truncated: text.length > maxChars };
+    }
+
+    return null;
+  }
+
+  public static async listDirectory(
+    integration: Integration,
+    repository: string,
+    commitSha: string,
+    dirPath = ''
+  ): Promise<string[]> {
+    if (integration.provider === 'BITBUCKET') {
+      return BitbucketClientService.listDirectory(integration, repository, commitSha, dirPath);
+    }
+    const token = revealSecretSafe(integration.apiKey);
+    if (!token || !commitSha) return [];
+    const config = (integration.config as any) || {};
+    const cleanDir = dirPath.replace(/^\/+|\/+$/g, '');
+
+    if (integration.provider === 'GITHUB') {
+      const apiBase = (config.baseApiUrl || 'https://api.github.com').replace(/\/$/, '');
+      const encoded = cleanDir ? cleanDir.split('/').map(encodeURIComponent).join('/') : '';
+      const res = await vcsFetch(`${apiBase}/repos/${repository}/contents/${encoded}?ref=${encodeURIComponent(commitSha)}`, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/vnd.github+json',
+          'User-Agent': 'LeadDesk-AiReview/1.0',
+        },
+      });
+      if (!res.ok) return [];
+      const arr: any = await res.json();
+      return Array.isArray(arr) ? arr.map((e: any) => String(e.path || '')).filter(Boolean) : [];
+    }
+
+    if (integration.provider === 'GITLAB') {
+      const baseUrl = (config.baseApiUrl || 'https://gitlab.com').replace(/\/$/, '');
+      const res = await vcsFetch(
+        `${baseUrl}/api/v4/projects/${encodeURIComponent(repository)}/repository/tree?path=${encodeURIComponent(cleanDir)}&ref=${encodeURIComponent(commitSha)}&per_page=50`,
+        { headers: { 'PRIVATE-TOKEN': token } }
+      );
+      if (!res.ok) return [];
+      const arr: any = await res.json();
+      return Array.isArray(arr) ? arr.map((e: any) => String(e.path || '')).filter(Boolean) : [];
+    }
+
+    return [];
+  }
+
+  public static async postPullRequestComment(
+    integration: Integration,
+    repository: string,
+    prNumber: number,
+    params: { body: string; filePath?: string | null; lineNumber?: number | null; headCommitSha?: string | null }
+  ): Promise<{ id: string; raw: any }> {
+    if (integration.provider === 'BITBUCKET') {
+      return BitbucketClientService.postPullRequestComment(integration, repository, prNumber, params);
+    }
+
+    const token = revealSecretSafe(integration.apiKey);
+    if (!token) throw new Error(`${integration.provider} API token is not configured.`);
+    const config = (integration.config as any) || {};
+
+    if (integration.provider === 'GITHUB') {
+      const apiBase = (config.baseApiUrl || 'https://api.github.com').replace(/\/$/, '');
+      const ghHeaders = {
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/vnd.github+json',
+        'Content-Type': 'application/json',
+        'User-Agent': 'LeadDesk-AiReview/1.0',
+      };
+
+      if (params.filePath && params.lineNumber && params.headCommitSha) {
+        const inlineRes = await vcsFetch(`${apiBase}/repos/${repository}/pulls/${prNumber}/comments`, {
+          method: 'POST',
+          headers: ghHeaders,
+          body: JSON.stringify({
+            body: params.body,
+            commit_id: params.headCommitSha,
+            path: params.filePath,
+            line: params.lineNumber,
+            side: 'RIGHT',
+          }),
+        });
+        if (inlineRes.ok) {
+          const data: any = await inlineRes.json();
+          return { id: String(data.id || ''), raw: data };
+        }
+      }
+
+      const bodyText = params.filePath
+        ? `**\`${params.filePath}${params.lineNumber ? `:${params.lineNumber}` : ''}\`**\n\n${params.body}`
+        : params.body;
+      const res = await vcsFetch(`${apiBase}/repos/${repository}/issues/${prNumber}/comments`, {
+        method: 'POST',
+        headers: ghHeaders,
+        body: JSON.stringify({ body: bodyText }),
+      });
+      if (!res.ok) throw new Error(`GitHub comment publish failed (${res.status})`);
+      const data: any = await res.json();
+      return { id: String(data.id || ''), raw: data };
+    }
+
+    if (integration.provider === 'GITLAB') {
+      const baseUrl = (config.baseApiUrl || 'https://gitlab.com').replace(/\/$/, '');
+      const bodyText = params.filePath
+        ? `**\`${params.filePath}${params.lineNumber ? `:${params.lineNumber}` : ''}\`**\n\n${params.body}`
+        : params.body;
+      const res = await vcsFetch(
+        `${baseUrl}/api/v4/projects/${encodeURIComponent(repository)}/merge_requests/${prNumber}/notes`,
+        {
+          method: 'POST',
+          headers: { 'PRIVATE-TOKEN': token, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ body: bodyText }),
+        }
+      );
+      if (!res.ok) throw new Error(`GitLab comment publish failed (${res.status})`);
+      const data: any = await res.json();
+      return { id: String(data.id || ''), raw: data };
+    }
+
+    throw new Error(`Unsupported VCS provider: ${integration.provider}`);
+  }
+
+  public static async submitPullRequestDecision(
+    integration: Integration,
+    repository: string,
+    prNumber: number,
+    action: 'APPROVE' | 'REQUEST_CHANGES'
+  ): Promise<any> {
+    if (integration.provider === 'BITBUCKET') {
+      return action === 'APPROVE'
+        ? BitbucketClientService.approvePullRequest(integration, repository, prNumber)
+        : BitbucketClientService.requestChangesPullRequest(integration, repository, prNumber);
+    }
+
+    const token = revealSecretSafe(integration.apiKey);
+    if (!token) throw new Error(`${integration.provider} API token is not configured.`);
+    const config = (integration.config as any) || {};
+
+    if (integration.provider === 'GITHUB') {
+      const apiBase = (config.baseApiUrl || 'https://api.github.com').replace(/\/$/, '');
+      const res = await vcsFetch(`${apiBase}/repos/${repository}/pulls/${prNumber}/reviews`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/vnd.github+json',
+          'Content-Type': 'application/json',
+          'User-Agent': 'LeadDesk-AiReview/1.0',
+        },
+        body: JSON.stringify({
+          event: action === 'APPROVE' ? 'APPROVE' : 'REQUEST_CHANGES',
+          body: action === 'APPROVE' ? 'Approved via LeadDesk Human Review' : 'Changes requested via LeadDesk Human Review',
+        }),
+      });
+      if (!res.ok) throw new Error(`GitHub ${action} failed (${res.status})`);
+      return res.json().catch(() => ({ event: action }));
+    }
+
+    if (integration.provider === 'GITLAB') {
+      const baseUrl = (config.baseApiUrl || 'https://gitlab.com').replace(/\/$/, '');
+      const endpoint = action === 'APPROVE' ? 'approve' : 'unapprove';
+      const res = await vcsFetch(
+        `${baseUrl}/api/v4/projects/${encodeURIComponent(repository)}/merge_requests/${prNumber}/${endpoint}`,
+        { method: 'POST', headers: { 'PRIVATE-TOKEN': token } }
+      );
+      if (!res.ok && action === 'APPROVE') {
+        throw new Error(`GitLab approve failed (${res.status})`);
+      }
+      return res.json().catch(() => ({ action }));
+    }
+
+    throw new Error(`Unsupported VCS provider: ${integration.provider}`);
+  }
+
+  private static async getGitHubPrContext(
+    integration: Integration,
+    repository: string,
+    prNumber: number,
+    maxDiffBytes: number
+  ): Promise<BitbucketPrContext> {
+    const token = revealSecretSafe(integration.apiKey);
+    if (!token) throw new Error('GitHub Personal Access Token is not configured.');
+    const config = (integration.config as any) || {};
+    const apiBase = (config.baseApiUrl || 'https://api.github.com').replace(/\/$/, '');
+    const ghHeaders = {
+      Authorization: `Bearer ${token}`,
+      Accept: 'application/vnd.github+json',
+      'User-Agent': 'LeadDesk-AiReview/1.0',
+    };
+
+    const prRes = await vcsFetch(`${apiBase}/repos/${repository}/pulls/${prNumber}`, { headers: ghHeaders });
+    if (!prRes.ok) throw new Error(`Failed to fetch GitHub PR #${prNumber} (${prRes.status})`);
+    const pr: any = await prRes.json();
+
+    const [commitsRes, filesRes, diffRes, commentsRes, reviewsRes] = await Promise.all([
+      vcsFetch(`${apiBase}/repos/${repository}/pulls/${prNumber}/commits?per_page=50`, { headers: ghHeaders }),
+      vcsFetch(`${apiBase}/repos/${repository}/pulls/${prNumber}/files?per_page=100`, { headers: ghHeaders }),
+      vcsFetch(`${apiBase}/repos/${repository}/pulls/${prNumber}`, {
+        headers: { ...ghHeaders, Accept: 'application/vnd.github.v3.diff' },
+      }),
+      vcsFetch(`${apiBase}/repos/${repository}/issues/${prNumber}/comments?per_page=50`, { headers: ghHeaders }),
+      vcsFetch(`${apiBase}/repos/${repository}/pulls/${prNumber}/reviews?per_page=50`, { headers: ghHeaders }),
+    ]);
+
+    const commits: BitbucketCommitInfo[] = commitsRes.ok
+      ? ((await commitsRes.json()) as any[]).map((c) => ({
+          hash: c.sha || '',
+          message: c.commit?.message || '',
+          author: c.commit?.author?.name || c.author?.login || 'author',
+          date: c.commit?.author?.date || '',
+        }))
+      : [];
+
+    const diffStats: BitbucketDiffStatEntry[] = filesRes.ok
+      ? ((await filesRes.json()) as any[]).map((f) => ({
+          status: f.status || 'modified',
+          linesAdded: Number(f.additions || 0),
+          linesRemoved: Number(f.deletions || 0),
+          filePath: f.filename || '',
+        }))
+      : [];
+
+    let rawDiff = diffRes.ok ? await diffRes.text() : '';
+    const totalDiffBytes = Buffer.byteLength(rawDiff, 'utf8');
+    const diffTruncated = totalDiffBytes > maxDiffBytes;
+    if (diffTruncated) {
+      rawDiff = rawDiff.slice(0, maxDiffBytes);
+    }
+
+    const existingComments: BitbucketExistingComment[] = commentsRes.ok
+      ? ((await commentsRes.json()) as any[]).map((c) => ({
+          id: c.id,
+          author: c.user?.login || 'user',
+          body: c.body || '',
+          createdOn: c.created_at || '',
+        }))
+      : [];
+
+    const approvals: string[] = reviewsRes.ok
+      ? ((await reviewsRes.json()) as any[])
+          .filter((r) => r.state === 'APPROVED')
+          .map((r) => r.user?.login)
+          .filter(Boolean)
+      : [];
+
+    const changedFiles = Array.from(
+      new Set([
+        ...diffStats.map((d) => d.filePath),
+        ...splitBitbucketDiffByFilePure(rawDiff).map((c) => c.filePath),
+      ])
+    ).filter(Boolean);
+
+    return {
+      workspace: repository.split('/')[0] || '',
+      repository,
+      prNumber,
+      title: pr.title || `PR #${prNumber}`,
+      description: pr.body || '',
+      sourceBranch: pr.head?.ref || '',
+      destinationBranch: pr.base?.ref || '',
+      headCommitSha: pr.head?.sha || '',
+      baseCommitSha: pr.base?.sha || undefined,
+      state: pr.merged ? 'MERGED' : String(pr.state || 'OPEN').toUpperCase(),
+      author: pr.user?.login || 'github-user',
+      reviewers: (pr.requested_reviewers || []).map((r: any) => r.login).filter(Boolean),
+      approvals,
+      commits,
+      diffStats,
+      changedFiles,
+      rawDiff,
+      diffTruncated,
+      totalDiffBytes,
+      existingComments,
+      prUrl: pr.html_url || `https://github.com/${repository}/pull/${prNumber}`,
+    };
+  }
+
+  private static async getGitLabMrContext(
+    integration: Integration,
+    repository: string,
+    prNumber: number,
+    maxDiffBytes: number
+  ): Promise<BitbucketPrContext> {
+    const token = revealSecretSafe(integration.apiKey);
+    if (!token) throw new Error('GitLab Personal Access Token is not configured.');
+    const config = (integration.config as any) || {};
+    const baseUrl = (config.baseApiUrl || 'https://gitlab.com').replace(/\/$/, '');
+    const glHeaders = { 'PRIVATE-TOKEN': token };
+    const encodedProj = encodeURIComponent(repository);
+
+    const mrRes = await vcsFetch(`${baseUrl}/api/v4/projects/${encodedProj}/merge_requests/${prNumber}`, {
+      headers: glHeaders,
+    });
+    if (!mrRes.ok) throw new Error(`Failed to fetch GitLab MR !${prNumber} (${mrRes.status})`);
+    const mr: any = await mrRes.json();
+
+    const [commitsRes, changesRes, notesRes] = await Promise.all([
+      vcsFetch(`${baseUrl}/api/v4/projects/${encodedProj}/merge_requests/${prNumber}/commits`, {
+        headers: glHeaders,
+      }),
+      vcsFetch(`${baseUrl}/api/v4/projects/${encodedProj}/merge_requests/${prNumber}/changes`, {
+        headers: glHeaders,
+      }),
+      vcsFetch(`${baseUrl}/api/v4/projects/${encodedProj}/merge_requests/${prNumber}/notes?per_page=50`, {
+        headers: glHeaders,
+      }),
+    ]);
+
+    const commits: BitbucketCommitInfo[] = commitsRes.ok
+      ? ((await commitsRes.json()) as any[]).map((c) => ({
+          hash: c.id || '',
+          message: c.message || c.title || '',
+          author: c.author_name || 'author',
+          date: c.created_at || '',
+        }))
+      : [];
+
+    const changesJson: any = changesRes.ok ? await changesRes.json() : { changes: [] };
+    const diffStats: BitbucketDiffStatEntry[] = [];
+    let rawDiff = '';
+    for (const ch of changesJson.changes || []) {
+      const filePath = ch.new_path || ch.old_path || '';
+      if (filePath) {
+        diffStats.push({
+          status: ch.new_file ? 'added' : ch.deleted_file ? 'removed' : 'modified',
+          linesAdded: 0,
+          linesRemoved: 0,
+          filePath,
+        });
+      }
+      rawDiff += `\ndiff --git a/${ch.old_path || filePath} b/${filePath}\n${ch.diff || ''}\n`;
+    }
+
+    const totalDiffBytes = Buffer.byteLength(rawDiff, 'utf8');
+    const diffTruncated = totalDiffBytes > maxDiffBytes;
+    if (diffTruncated) rawDiff = rawDiff.slice(0, maxDiffBytes);
+
+    const existingComments: BitbucketExistingComment[] = notesRes.ok
+      ? ((await notesRes.json()) as any[])
+          .filter((n) => !n.system)
+          .map((n) => ({
+            id: n.id,
+            author: n.author?.username || 'user',
+            body: n.body || '',
+            createdOn: n.created_at || '',
+          }))
+      : [];
+
+    return {
+      workspace: repository.split('/')[0] || '',
+      repository,
+      prNumber,
+      title: mr.title || `MR !${prNumber}`,
+      description: mr.description || '',
+      sourceBranch: mr.source_branch || '',
+      destinationBranch: mr.target_branch || '',
+      headCommitSha: mr.sha || mr.diff_refs?.head_sha || '',
+      baseCommitSha: mr.diff_refs?.base_sha || undefined,
+      state: String(mr.state || 'opened').toUpperCase() === 'OPENED' ? 'OPEN' : String(mr.state || '').toUpperCase(),
+      author: mr.author?.username || 'gitlab-user',
+      reviewers: (mr.reviewers || []).map((r: any) => r.username).filter(Boolean),
+      approvals: [],
+      commits,
+      diffStats,
+      changedFiles: diffStats.map((d) => d.filePath),
+      rawDiff,
+      diffTruncated,
+      totalDiffBytes,
+      existingComments,
+      prUrl: mr.web_url || '',
+    };
+  }
+}

@@ -1,6 +1,7 @@
 import { prisma } from '../../common/prisma';
 import { NotificationsService } from '../notifications/notifications.service';
 import { IntegrationsService } from '../integrations/integrations.service';
+import { PrReviewOrchestratorService } from '../pr-review/pr-review-orchestrator.service';
 
 function getLocalTimeParts(now: Date, timezone: string): {
   year: number;
@@ -276,9 +277,10 @@ export class SchedulerWorker {
 
   private static async checkIntegrationsPeriodically() {
     const nowMs = Date.now();
-    // Run SLA scans and pull sync every 5 minutes
+    // Run SLA scans, interrupted review recovery, and pull sync every 5 minutes
     if (nowMs - this.lastIntegrationCheckAt < 5 * 60 * 1000) return;
     this.lastIntegrationCheckAt = nowMs;
+    await PrReviewOrchestratorService.recoverInterruptedReviews().catch(() => {});
     await IntegrationsService.runScheduledSync();
   }
 }

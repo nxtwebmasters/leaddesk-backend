@@ -156,8 +156,18 @@ export class IntegrationsController {
       const status = req.query.status as string | undefined;
       const isStalled = req.query.isStalled === 'true' ? true : req.query.isStalled === 'false' ? false : undefined;
       const repository = req.query.repository as string | undefined;
+      const provider = req.query.provider as string | undefined;
+      const author = req.query.author as string | undefined;
+      const search = req.query.search as string | undefined;
 
-      const pullRequests = await IntegrationsService.listPullRequests(orgId, { status, isStalled, repository });
+      const pullRequests = await IntegrationsService.listPullRequests(orgId, {
+        status,
+        isStalled,
+        repository,
+        provider,
+        author,
+        search,
+      });
       return sendSuccess(res, { pullRequests });
     } catch (err: any) {
       return sendError(res, 'INTERNAL_ERROR', err.message || 'Failed to list pull requests', 500);
