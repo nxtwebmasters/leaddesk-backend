@@ -128,6 +128,10 @@ export class GithubWatchdogService {
         },
       });
 
+      if (status === 'MERGED' || status === 'CLOSED') {
+        await PrReviewOrchestratorService.closeOutSessionForClosedPr(record.id, status).catch(() => false);
+      }
+
       if (options?.triggerAiReview && status === 'OPEN' && ['opened', 'synchronize', 'reopened'].includes(action)) {
         PrReviewOrchestratorService.handleBitbucketWebhookTrigger({
           orgId,
@@ -262,6 +266,10 @@ export class GithubWatchdogService {
         },
       });
 
+      if (status === 'MERGED' || status === 'CLOSED') {
+        await PrReviewOrchestratorService.closeOutSessionForClosedPr(record.id, status).catch(() => false);
+      }
+
       if (options?.triggerAiReview && status === 'OPEN' && ['open', 'update', 'reopen'].includes(String(mr.action || '').toLowerCase())) {
         PrReviewOrchestratorService.handleBitbucketWebhookTrigger({
           orgId,
@@ -311,6 +319,13 @@ export class GithubWatchdogService {
       const closedAt = status === 'MERGED' || status === 'CLOSED' ? new Date(pr.updated_on || Date.now()) : null;
       const prUrl = pr.links?.html?.href || `https://bitbucket.org/${repo}/pull-requests/${prNumber}`;
       const isReviewEvent = eventType === 'pullrequest:approved' || eventType === 'pullrequest:comment_created';
+      const reviewStateByEvent: Record<string, string> = {
+        'pullrequest:approved': 'APPROVED',
+        'pullrequest:changes_request_created': 'CHANGES_REQUESTED',
+        'pullrequest:unapproved': 'PENDING',
+        'pullrequest:changes_request_removed': 'PENDING',
+      };
+      const reviewState = reviewStateByEvent[eventType];
 
       const existingPr = await prisma.pullRequestWatch.findUnique({
         where: { integrationId_repository_prNumber: { integrationId, repository: repo, prNumber } },
@@ -356,10 +371,15 @@ export class GithubWatchdogService {
           mergedAt: status === 'MERGED' ? closedAt : null,
           firstReviewAt,
           reviewLatencyMinutes,
+          reviewState,
           isStalled: isReviewEvent || status !== 'OPEN' ? false : undefined,
           lastActivityAt: now,
         },
       });
+
+      if (status === 'MERGED' || status === 'CLOSED') {
+        await PrReviewOrchestratorService.closeOutSessionForClosedPr(record.id, status).catch(() => false);
+      }
 
       if (options?.triggerAiReview && status === 'OPEN') {
         const headCommitSha = pr.source?.commit?.hash || null;
@@ -504,6 +524,8 @@ export class GithubWatchdogService {
     const config = (integration.config as any) || {};
     let syncedCount = 0;
     let repositoriesScanned = 0;
+    let reconcile = { checked: 0, merged: 0, closed: 0, unreachable: 0 };
+    const seenOpen = new Set<string>();
 
     if (integration.provider === 'GITHUB') {
       const apiBase = (config.baseApiUrl || 'https://api.github.com').replace(/\/$/, '');
@@ -550,9 +572,21 @@ export class GithubWatchdogService {
             repository: { full_name: fullRepo },
             pull_request: pr,
           });
+          seenOpen.add(`${fullRepo}#${pr.number}`);
           syncedCount++;
         }
       }
+
+      reconcile = await this.reconcileTrackedPrs(
+        integration.id,
+        integration.orgId,
+        seenOpen,
+        (tracked) => fetch(`${apiBase}/repos/${tracked.repository}/pulls/${tracked.prNumber}`, { headers: ghHeaders }),
+        (tracked, pr) => ({
+          eventType: 'pull_request',
+          payload: { action: 'synchronize', repository: { full_name: tracked.repository }, pull_request: pr },
+        })
+      );
     } else if (integration.provider === 'GITLAB') {
       const baseUrl = (config.baseApiUrl || 'https://gitlab.com').replace(/\/$/, '');
       const mrRes = await fetch(`${baseUrl}/api/v4/merge_requests?scope=all&state=opened&per_page=30`, {
@@ -567,24 +601,31 @@ export class GithubWatchdogService {
         for (const mr of mrs) {
           const repoName = mr.references?.full?.split('!')[0] || integration.externalOrg || 'gitlab-project';
           repoSet.add(repoName);
-          await this.processWebhook(integration.id, integration.orgId, 'Merge Request Hook', {
-            object_kind: 'merge_request',
-            project: { path_with_namespace: repoName },
-            user: { username: mr.author?.username || 'gitlab-user' },
-            object_attributes: {
-              iid: mr.iid,
-              title: mr.title,
-              url: mr.web_url,
-              state: mr.state,
-              work_in_progress: !!mr.draft || !!mr.work_in_progress,
-              created_at: mr.created_at,
-              updated_at: mr.updated_at,
-            },
-          });
+          await this.processWebhook(
+            integration.id,
+            integration.orgId,
+            'Merge Request Hook',
+            this.buildGitLabMrPayload(repoName, mr)
+          );
+          seenOpen.add(`${repoName}#${mr.iid}`);
           syncedCount++;
         }
         repositoriesScanned = repoSet.size;
       }
+
+      reconcile = await this.reconcileTrackedPrs(
+        integration.id,
+        integration.orgId,
+        seenOpen,
+        (tracked) =>
+          fetch(`${baseUrl}/api/v4/projects/${encodeURIComponent(tracked.repository)}/merge_requests/${tracked.prNumber}`, {
+            headers: { 'PRIVATE-TOKEN': token },
+          }),
+        (tracked, mr) => ({
+          eventType: 'Merge Request Hook',
+          payload: this.buildGitLabMrPayload(tracked.repository, mr),
+        })
+      );
     } else if (integration.provider === 'BITBUCKET') {
       const { baseUrl: apiBase } = resolveBitbucketBaseUrl(config.baseApiUrl);
       const authHeader = config.apiEmail
@@ -623,18 +664,114 @@ export class GithubWatchdogService {
             repository: { full_name: fullRepo },
             pullrequest: pr,
           });
+          seenOpen.add(`${fullRepo}#${pr.id}`);
           syncedCount++;
         }
       }
+
+      reconcile = await this.reconcileTrackedPrs(
+        integration.id,
+        integration.orgId,
+        seenOpen,
+        (tracked) => fetch(`${apiBase}/repositories/${tracked.repository}/pullrequests/${tracked.prNumber}`, { headers: bbHeaders }),
+        (tracked, pr) => ({
+          eventType: 'pullrequest:updated',
+          payload: { repository: { full_name: tracked.repository }, pullrequest: pr },
+        })
+      );
     }
 
     await this.scanStalledPrs(integration.orgId);
 
+    const reconcileNote =
+      reconcile.checked > 0
+        ? ` Reconciled ${reconcile.checked} PR(s) no longer open in the open list: ${reconcile.merged} merged, ${reconcile.closed} closed${reconcile.unreachable ? `, ${reconcile.unreachable} unreachable` : ''}.`
+        : '';
+
     return {
       syncedCount,
       repositoriesScanned,
-      message: `Synced ${syncedCount} open PR/MR(s) across ${repositoriesScanned} repository(s).`,
+      message: `Synced ${syncedCount} open PR/MR(s) across ${repositoriesScanned} repository(s).${reconcileNote}`,
     };
+  }
+
+  private static buildGitLabMrPayload(repoName: string, mr: any) {
+    return {
+      object_kind: 'merge_request',
+      project: { path_with_namespace: repoName },
+      user: { username: mr.author?.username || 'gitlab-user' },
+      object_attributes: {
+        iid: mr.iid,
+        title: mr.title,
+        url: mr.web_url,
+        state: mr.state,
+        work_in_progress: !!mr.draft || !!mr.work_in_progress,
+        created_at: mr.created_at,
+        updated_at: mr.updated_at,
+      },
+    };
+  }
+
+  /**
+   * Pull sync only lists OPEN PRs, so a tracked PR that was merged/declined on the provider
+   * would otherwise stay OPEN (and its review "pending approval") forever. This re-fetches each
+   * tracked OPEN/DRAFT PR missing from the open list and routes it through the normal webhook mapping,
+   * and also clears pending reviews of PRs that are already MERGED/CLOSED locally.
+   */
+  private static async reconcileTrackedPrs(
+    integrationId: string,
+    orgId: string,
+    seenOpen: Set<string>,
+    fetchOne: (tracked: { repository: string; prNumber: number }) => Promise<Response>,
+    toEvent: (tracked: { repository: string; prNumber: number }, remote: any) => { eventType: string; payload: any }
+  ): Promise<{ checked: number; merged: number; closed: number; unreachable: number }> {
+    const result = { checked: 0, merged: 0, closed: 0, unreachable: 0 };
+    const MAX_PER_SYNC = 50;
+
+    try {
+      const staleSessions = await prisma.aiPrReviewSession.findMany({
+        where: {
+          integrationId,
+          status: { in: ['AWAITING_HUMAN_APPROVAL', 'DRAFT_SAVED'] },
+          pullRequestWatch: { status: { in: ['MERGED', 'CLOSED'] } },
+        },
+        select: { pullRequestWatchId: true, pullRequestWatch: { select: { status: true } } },
+      });
+      for (const s of staleSessions) {
+        const outcome = s.pullRequestWatch.status === 'MERGED' ? 'MERGED' : 'CLOSED';
+        await PrReviewOrchestratorService.closeOutSessionForClosedPr(s.pullRequestWatchId, outcome).catch(() => false);
+      }
+
+      const tracked = await prisma.pullRequestWatch.findMany({
+        where: { integrationId, status: { in: ['OPEN', 'DRAFT'] } },
+        orderBy: { updatedAt: 'asc' },
+        select: { repository: true, prNumber: true },
+      });
+      const missing = tracked.filter((t) => !seenOpen.has(`${t.repository}#${t.prNumber}`)).slice(0, MAX_PER_SYNC);
+
+      for (const pr of missing) {
+        result.checked++;
+        try {
+          const res = await fetchOne(pr);
+          if (!res.ok) {
+            result.unreachable++;
+            continue;
+          }
+          const remote = await res.json();
+          const event = toEvent(pr, remote);
+          const out = await this.processWebhook(integrationId, orgId, event.eventType, event.payload);
+          const nextStatus = out.prRecord?.status;
+          if (nextStatus === 'MERGED') result.merged++;
+          else if (nextStatus === 'CLOSED') result.closed++;
+        } catch {
+          result.unreachable++;
+        }
+      }
+    } catch (err: any) {
+      console.warn(`[PR Reconcile Skipped] integration=${integrationId}: ${err?.message || err}`);
+    }
+
+    return result;
   }
 
   /**

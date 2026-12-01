@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import { prisma } from '../../common/prisma';
 import { AuditService } from '../compliance/audit.service';
+import { PrReviewOrchestratorService } from './pr-review-orchestrator.service';
 import { VcsProviderService } from './vcs-provider.service';
 import {
   FindingSeverityType,
@@ -374,6 +375,10 @@ export class PrReviewApprovalService {
     );
 
     if (liveHead.state !== 'OPEN') {
+      // Keep LeadDesk in sync with the provider so the PR no longer shows as pending approval
+      await PrReviewOrchestratorService.refreshExternalPrState(params.orgId, session.pullRequestWatchId, {
+        force: true,
+      }).catch(() => undefined);
       throw new Error(`Bitbucket PR #${session.prNumber} is currently ${liveHead.state} and can no longer receive review decisions.`);
     }
 

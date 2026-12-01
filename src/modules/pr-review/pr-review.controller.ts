@@ -51,6 +51,18 @@ export function computeVcsCapabilities(provider: string, config: any) {
 }
 
 async function loadFullReviewWorkspace(orgId: string, sessionId: string) {
+  // Reflect merges/declines done directly on the provider (bounded so a slow provider can't block the page)
+  const pending = await prisma.aiPrReviewSession.findFirst({
+    where: { id: sessionId, orgId },
+    select: { pullRequestWatchId: true },
+  });
+  if (pending) {
+    await Promise.race([
+      PrReviewOrchestratorService.refreshExternalPrState(orgId, pending.pullRequestWatchId),
+      new Promise((resolve) => setTimeout(resolve, 4000)),
+    ]).catch(() => undefined);
+  }
+
   const session = await prisma.aiPrReviewSession.findFirst({
     where: { id: sessionId, orgId },
     include: {

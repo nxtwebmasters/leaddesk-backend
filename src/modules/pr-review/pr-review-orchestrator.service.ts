@@ -742,6 +742,16 @@ export class PrReviewOrchestratorService {
         }),
       ]);
 
+      // The PR may have been merged/closed on the provider while this review was running
+      const livePrWatch = await prisma.pullRequestWatch.findUnique({
+        where: { id: prWatch.id },
+        select: { status: true },
+      });
+      if (livePrWatch && (livePrWatch.status === 'MERGED' || livePrWatch.status === 'CLOSED')) {
+        await this.closeOutSessionForClosedPr(prWatch.id, livePrWatch.status);
+        return;
+      }
+
       // Notify org leads that AI review proposal is ready for human approval
       const ownerMembership = await prisma.orgMembership.findFirst({
         where: { orgId, isActive: true, role: { in: ['OWNER', 'ORG_ADMIN'] } },
@@ -789,6 +799,115 @@ export class PrReviewOrchestratorService {
         }),
       ]).catch(() => { });
     }
+  }
+
+  /**
+   * Closes out a review that was still waiting for a human decision when the PR/MR was
+   * merged or closed on the provider (e.g. approved + merged directly in Bitbucket).
+   * The review findings/history are kept; only the pending-approval state is cleared.
+   */
+  public static async closeOutSessionForClosedPr(
+    prWatchId: string,
+    outcome: 'MERGED' | 'CLOSED'
+  ): Promise<boolean> {
+    const pendingStatuses = ['AWAITING_HUMAN_APPROVAL', 'DRAFT_SAVED'];
+    const session = await prisma.aiPrReviewSession.findUnique({
+      where: { pullRequestWatchId: prWatchId },
+      include: { iterations: { orderBy: { iterationNumber: 'desc' }, take: 1 } },
+    });
+    if (!session || !pendingStatuses.includes(session.status)) return false;
+
+    const stage =
+      outcome === 'MERGED'
+        ? 'PR merged on the provider before a decision was published'
+        : 'PR closed on the provider before a decision was published';
+    const latest = session.iterations[0];
+
+    await prisma.$transaction(async (tx) => {
+      await tx.aiPrReviewSession.update({
+        where: { id: session.id },
+        data: { status: 'CANCELLED', currentStage: stage },
+      });
+      if (latest && pendingStatuses.includes(latest.status)) {
+        await tx.aiPrReviewIteration.update({
+          where: { id: latest.id },
+          data: { status: 'CANCELLED', currentStage: stage },
+        });
+      }
+      await tx.aiPrReviewAuditLog.create({
+        data: {
+          orgId: session.orgId,
+          sessionId: session.id,
+          iterationId: latest?.id || null,
+          actorId: null,
+          action: 'PR_CLOSED_EXTERNALLY',
+          details: { outcome, previousStatus: session.status },
+        },
+      });
+    });
+    return true;
+  }
+
+  /**
+   * Live-checks the PR on the provider and, if it was merged/closed outside LeadDesk,
+   * syncs the local PullRequestWatch and closes out any pending review. Throttled per PR.
+   */
+  private static readonly EXTERNAL_STATE_CHECKED_AT = new Map<string, number>();
+
+  public static async refreshExternalPrState(
+    orgId: string,
+    prWatchId: string,
+    options?: { force?: boolean }
+  ): Promise<'OPEN' | 'MERGED' | 'CLOSED' | 'UNKNOWN'> {
+    const watch = await prisma.pullRequestWatch.findFirst({
+      where: { id: prWatchId, orgId },
+      include: { integration: true },
+    });
+    if (!watch) return 'UNKNOWN';
+
+    if (watch.status === 'MERGED' || watch.status === 'CLOSED') {
+      await this.closeOutSessionForClosedPr(watch.id, watch.status);
+      return watch.status;
+    }
+    if (!VcsProviderService.isSupportedProvider(watch.integration.provider)) return 'UNKNOWN';
+
+    const lastChecked = this.EXTERNAL_STATE_CHECKED_AT.get(watch.id) || 0;
+    if (!options?.force && Date.now() - lastChecked < 60_000) return 'OPEN';
+    this.EXTERNAL_STATE_CHECKED_AT.set(watch.id, Date.now());
+
+    let liveState: string;
+    try {
+      const live = await VcsProviderService.getPullRequestHeadState(
+        watch.integration,
+        watch.repository,
+        watch.prNumber
+      );
+      liveState = String(live.state || '').toUpperCase();
+    } catch {
+      return 'UNKNOWN';
+    }
+
+    const next: 'MERGED' | 'CLOSED' | null =
+      liveState === 'MERGED'
+        ? 'MERGED'
+        : ['DECLINED', 'SUPERSEDED', 'CLOSED'].includes(liveState)
+          ? 'CLOSED'
+          : null;
+    if (!next) return 'OPEN';
+
+    const now = new Date();
+    await prisma.pullRequestWatch.update({
+      where: { id: watch.id },
+      data: {
+        status: next,
+        closedAt: watch.closedAt || now,
+        mergedAt: next === 'MERGED' ? watch.mergedAt || now : null,
+        isStalled: false,
+        lastActivityAt: now,
+      },
+    });
+    await this.closeOutSessionForClosedPr(watch.id, next);
+    return next;
   }
 
   /**
