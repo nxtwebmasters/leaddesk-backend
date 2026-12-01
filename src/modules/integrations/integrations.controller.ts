@@ -159,6 +159,9 @@ export class IntegrationsController {
       const provider = req.query.provider as string | undefined;
       const author = req.query.author as string | undefined;
       const search = req.query.search as string | undefined;
+      // ai_generated_code: optional page size, clamped to 1..1000 (service default stays 250)
+      const rawLimit = Number(req.query.limit);
+      const limit = Number.isInteger(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 1000) : undefined;
 
       const pullRequests = await IntegrationsService.listPullRequests(orgId, {
         status,
@@ -167,6 +170,7 @@ export class IntegrationsController {
         provider,
         author,
         search,
+        limit,
       });
       return sendSuccess(res, { pullRequests });
     } catch (err: any) {

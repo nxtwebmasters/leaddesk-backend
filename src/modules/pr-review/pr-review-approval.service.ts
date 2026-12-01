@@ -5,6 +5,7 @@ import { VcsProviderService } from './vcs-provider.service';
 import {
   FindingSeverityType,
   FindingStatusType,
+  MergeStrategyType,
   ReviewRecommendationType,
 } from './pr-review.types';
 
@@ -326,6 +327,9 @@ export class PrReviewApprovalService {
     allowStaleHead?: boolean;
     idempotencyKey?: string;
     notes?: string;
+    mergeAfterApprove?: boolean;
+    mergeStrategy?: MergeStrategyType;
+    deleteSourceBranch?: boolean;
     ipAddress?: string;
     userAgent?: string;
   }) {
@@ -387,6 +391,35 @@ export class PrReviewApprovalService {
       throw err;
     }
 
+    // ai_generated_code: merge preflight - runs before any external mutation so nothing is half-published
+    const wantsMerge = params.mergeAfterApprove === true;
+    if (wantsMerge) {
+      if (params.action !== 'APPROVE') {
+        throw new Error('Merge is only available together with the APPROVE decision.');
+      }
+      // Never merge a commit the lead did not review, even if stale publishing was allowed for comments
+      if (expectedSha && liveHead.headCommitSha && expectedSha !== liveHead.headCommitSha) {
+        const err: any = new Error(
+          `Cannot merge: the PR head changed since review (${expectedSha.slice(0, 8)} -> ${liveHead.headCommitSha.slice(0, 8)}). Re-run the review before merging.`
+        );
+        err.statusCode = 409;
+        throw err;
+      }
+      // Open Critical/High findings block the merge (same "active" statuses the PR list uses)
+      const blockingFindings = await prisma.aiPrReviewFinding.count({
+        where: {
+          sessionId: session.id,
+          severity: { in: ['CRITICAL', 'HIGH'] },
+          status: { in: ['OPEN', 'REOPENED', 'IN_PROGRESS', 'ACKNOWLEDGED'] },
+        },
+      });
+      if (blockingFindings > 0) {
+        throw new Error(
+          `Cannot merge: ${blockingFindings} open Critical/High finding(s) remain. Resolve or dismiss them, or approve without merging.`
+        );
+      }
+    }
+
     // Determine exact comments to publish
     const commentWhere: any = {
       iterationId: latestIteration.id,
@@ -407,7 +440,10 @@ export class PrReviewApprovalService {
 
     // 1. Publish general summary comment if provided
     const summaryText = (params.generalSummary ?? session.draftSummary ?? '').trim();
-    if (summaryText) {
+    // ai_generated_code: on a merge re-run of an already published review, do not re-post the identical summary
+    const summaryAlreadyPublished =
+      wantsMerge && session.status === 'PUBLISHED' && summaryText === (session.draftSummary ?? '').trim();
+    if (summaryText && !summaryAlreadyPublished) {
       const genRes = await VcsProviderService.postPullRequestComment(
         session.integration,
         session.repository,
@@ -550,11 +586,143 @@ export class PrReviewApprovalService {
       },
     }).catch(() => {});
 
+    // ai_generated_code: merge runs AFTER the approval is recorded; a refused merge never undoes the approval
+    const merge = wantsMerge
+      ? await this.attemptMerge({
+          orgId: params.orgId,
+          userId: params.userId,
+          session,
+          iterationId: latestIteration.id,
+          headCommitSha: liveHead.headCommitSha,
+          strategy: params.mergeStrategy || 'MERGE_COMMIT',
+          deleteSourceBranch: params.deleteSourceBranch === true,
+          ipAddress: params.ipAddress,
+          userAgent: params.userAgent,
+        })
+      : null;
+
     return {
       deduplicated: false,
       decision,
       publishedCommentsCount: publishedCommentResults.length,
+      merge,
       bitbucketDecisionResponse,
     };
+  }
+
+  /**
+   * ai_generated_code: attempts the provider merge after a recorded APPROVE. Never throws:
+   * any refusal (changes requested, branch rules, failed checks, conflicts) is returned as a
+   * non-merged outcome so the already-posted approval stays intact. Outcome is audit-logged.
+   */
+  private static async attemptMerge(params: {
+    orgId: string;
+    userId: string;
+    session: any;
+    iterationId: string;
+    headCommitSha: string;
+    strategy: MergeStrategyType;
+    deleteSourceBranch: boolean;
+    ipAddress?: string;
+    userAgent?: string;
+  }) {
+    const { session } = params;
+    let outcome: {
+      attempted: true;
+      merged: boolean;
+      pending?: boolean;
+      message: string;
+      mergeCommitSha?: string | null;
+      branchDeleted?: boolean | null;
+      branchDeleteError?: string | null;
+    };
+
+    try {
+      // A reviewer's "changes requested" on the provider blocks the merge (our own approval supersedes ours only)
+      const changes = await VcsProviderService.getChangesRequestedState(
+        session.integration,
+        session.repository,
+        session.prNumber
+      );
+      if (changes.changesRequested) {
+        outcome = {
+          attempted: true,
+          merged: false,
+          message: `Merge skipped: changes are still requested by ${changes.by.join(', ') || 'a reviewer'}.`,
+        };
+      } else {
+        const res = await VcsProviderService.mergePullRequest(
+          session.integration,
+          session.repository,
+          session.prNumber,
+          {
+            strategy: params.strategy,
+            deleteSourceBranch: params.deleteSourceBranch,
+            headCommitSha: params.headCommitSha,
+          }
+        );
+        outcome = {
+          attempted: true,
+          merged: res.merged,
+          pending: res.pending,
+          mergeCommitSha: res.mergeCommitSha,
+          branchDeleted: res.branchDeleted,
+          branchDeleteError: res.branchDeleteError,
+          message: res.merged
+            ? 'Pull request merged.'
+            : 'Merge accepted by the provider and is still in progress.',
+        };
+      }
+    } catch (err: any) {
+      outcome = { attempted: true, merged: false, message: err?.message || 'Merge failed' };
+    }
+
+    const now = new Date();
+    try {
+      if (outcome.merged) {
+        await prisma.pullRequestWatch.update({
+          where: { id: session.pullRequestWatchId },
+          data: { status: 'MERGED', mergedAt: now, lastActivityAt: now, isStalled: false },
+        });
+      }
+      await prisma.aiPrReviewAuditLog.create({
+        data: {
+          orgId: params.orgId,
+          sessionId: session.id,
+          iterationId: params.iterationId,
+          actorId: params.userId,
+          action: outcome.merged ? 'PR_MERGED' : 'PR_MERGE_NOT_COMPLETED',
+          details: {
+            strategy: params.strategy,
+            deleteSourceBranch: params.deleteSourceBranch,
+            headCommitSha: params.headCommitSha,
+            pending: outcome.pending || false,
+            mergeCommitSha: outcome.mergeCommitSha || null,
+            branchDeleted: outcome.branchDeleted ?? null,
+            message: outcome.message,
+          },
+        },
+      });
+      await AuditService.log({
+        orgId: params.orgId,
+        userId: params.userId,
+        action: outcome.merged ? 'PR_REVIEW_MERGED' : 'PR_REVIEW_MERGE_NOT_COMPLETED',
+        entityType: 'AiPrReviewSession',
+        entityId: session.id,
+        ipAddress: params.ipAddress,
+        userAgent: params.userAgent,
+        payload: {
+          repository: session.repository,
+          prNumber: session.prNumber,
+          strategy: params.strategy,
+          merged: outcome.merged,
+          message: outcome.message,
+        },
+      });
+    } catch {
+      // Bookkeeping must not turn a completed provider merge into an API error
+    }
+
+    return outcome;
   }
 }

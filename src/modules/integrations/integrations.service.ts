@@ -702,6 +702,7 @@ export class IntegrationsService {
       provider?: string;
       author?: string;
       search?: string;
+      limit?: number;
     }
   ) {
     const where: any = { orgId };
@@ -745,7 +746,7 @@ export class IntegrationsService {
         },
       },
       orderBy: [{ isStalled: 'desc' }, { openedAt: 'desc' }],
-      take: 250,
+      take: filter?.limit ?? 250,
     });
   }
 

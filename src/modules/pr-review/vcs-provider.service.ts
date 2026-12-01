@@ -7,6 +7,8 @@ import {
   BitbucketDiffStatEntry,
   BitbucketExistingComment,
   BitbucketPrContext,
+  MergeStrategyType,
+  PullRequestMergeResult,
 } from './pr-review.types';
 
 function revealSecretSafe(raw?: string | null): string | null {
@@ -310,6 +312,160 @@ export class VcsProviderService {
         throw new Error(`GitLab approve failed (${res.status})`);
       }
       return res.json().catch(() => ({ action }));
+    }
+
+    throw new Error(`Unsupported VCS provider: ${integration.provider}`);
+  }
+
+  /**
+   * ai_generated_code: reports whether the PR currently has "changes requested" on the provider side.
+   * GitHub: latest non-comment review per reviewer. GitLab: detailed_merge_status === 'requested_changes'.
+   */
+  public static async getChangesRequestedState(
+    integration: Integration,
+    repository: string,
+    prNumber: number
+  ): Promise<{ changesRequested: boolean; by: string[] }> {
+    if (integration.provider === 'BITBUCKET') {
+      return BitbucketClientService.getChangesRequestedState(integration, repository, prNumber);
+    }
+
+    const token = revealSecretSafe(integration.apiKey);
+    if (!token) throw new Error(`${integration.provider} API token is not configured.`);
+    const config = (integration.config as any) || {};
+
+    if (integration.provider === 'GITHUB') {
+      const apiBase = (config.baseApiUrl || 'https://api.github.com').replace(/\/$/, '');
+      const res = await vcsFetch(`${apiBase}/repos/${repository}/pulls/${prNumber}/reviews?per_page=100`, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/vnd.github+json',
+          'User-Agent': 'LeadDesk-AiReview/1.0',
+        },
+      });
+      if (!res.ok) throw new Error(`GitHub review check failed (${res.status})`);
+      const reviews = (await res.json()) as any[];
+      // Reviews are chronological; the last APPROVED / CHANGES_REQUESTED / DISMISSED per user is the effective state
+      const latestByUser = new Map<string, string>();
+      for (const r of reviews) {
+        if (['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(r.state) && r.user?.login) {
+          latestByUser.set(r.user.login, r.state);
+        }
+      }
+      const by = Array.from(latestByUser.entries())
+        .filter(([, state]) => state === 'CHANGES_REQUESTED')
+        .map(([login]) => login);
+      return { changesRequested: by.length > 0, by };
+    }
+
+    if (integration.provider === 'GITLAB') {
+      const baseUrl = (config.baseApiUrl || 'https://gitlab.com').replace(/\/$/, '');
+      const res = await vcsFetch(
+        `${baseUrl}/api/v4/projects/${encodeURIComponent(repository)}/merge_requests/${prNumber}`,
+        { headers: { 'PRIVATE-TOKEN': token } }
+      );
+      if (!res.ok) throw new Error(`GitLab MR check failed (${res.status})`);
+      const mr: any = await res.json();
+      const requested = mr.detailed_merge_status === 'requested_changes';
+      return { changesRequested: requested, by: requested ? ['a reviewer'] : [] };
+    }
+
+    throw new Error(`Unsupported VCS provider: ${integration.provider}`);
+  }
+
+  /**
+   * ai_generated_code: merges the PR on the provider. headCommitSha is sent where supported so that
+   * only the reviewed commit can be merged. Throws with the provider's message if the merge is refused.
+   */
+  public static async mergePullRequest(
+    integration: Integration,
+    repository: string,
+    prNumber: number,
+    opts: { strategy: MergeStrategyType; deleteSourceBranch: boolean; headCommitSha?: string | null }
+  ): Promise<PullRequestMergeResult> {
+    if (integration.provider === 'BITBUCKET') {
+      return BitbucketClientService.mergePullRequest(integration, repository, prNumber, opts);
+    }
+
+    const token = revealSecretSafe(integration.apiKey);
+    if (!token) throw new Error(`${integration.provider} API token is not configured.`);
+    const config = (integration.config as any) || {};
+
+    if (integration.provider === 'GITHUB') {
+      const apiBase = (config.baseApiUrl || 'https://api.github.com').replace(/\/$/, '');
+      const ghHeaders = {
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/vnd.github+json',
+        'Content-Type': 'application/json',
+        'User-Agent': 'LeadDesk-AiReview/1.0',
+      };
+
+      // Read branch info before merging (needed only when the lead asked to delete the source branch)
+      let headRef: string | null = null;
+      let isSameRepoBranch = false;
+      if (opts.deleteSourceBranch) {
+        const prRes = await vcsFetch(`${apiBase}/repos/${repository}/pulls/${prNumber}`, { headers: ghHeaders });
+        if (prRes.ok) {
+          const pr: any = await prRes.json();
+          headRef = pr.head?.ref || null;
+          isSameRepoBranch = String(pr.head?.repo?.full_name || '').toLowerCase() === repository.toLowerCase();
+        }
+      }
+
+      const res = await vcsFetch(`${apiBase}/repos/${repository}/pulls/${prNumber}/merge`, {
+        method: 'PUT',
+        headers: ghHeaders,
+        body: JSON.stringify({
+          merge_method: opts.strategy === 'SQUASH' ? 'squash' : 'merge',
+          ...(opts.headCommitSha ? { sha: opts.headCommitSha } : {}),
+        }),
+      });
+      if (!res.ok) {
+        const detail: any = await res.json().catch(() => ({}));
+        throw new Error(`GitHub merge failed (${res.status}): ${detail?.message || 'not mergeable'}`);
+      }
+      const data: any = await res.json().catch(() => ({}));
+
+      let branchDeleted: boolean | null = null;
+      let branchDeleteError: string | null = null;
+      if (opts.deleteSourceBranch && headRef && isSameRepoBranch) {
+        const encodedRef = headRef.split('/').map(encodeURIComponent).join('/');
+        const delRes = await vcsFetch(`${apiBase}/repos/${repository}/git/refs/heads/${encodedRef}`, {
+          method: 'DELETE',
+          headers: ghHeaders,
+        });
+        branchDeleted = delRes.ok;
+        if (!delRes.ok) branchDeleteError = `HTTP ${delRes.status}`;
+      }
+
+      return { merged: data.merged !== false, mergeCommitSha: data.sha || null, branchDeleted, branchDeleteError };
+    }
+
+    if (integration.provider === 'GITLAB') {
+      const baseUrl = (config.baseApiUrl || 'https://gitlab.com').replace(/\/$/, '');
+      const res = await vcsFetch(
+        `${baseUrl}/api/v4/projects/${encodeURIComponent(repository)}/merge_requests/${prNumber}/merge`,
+        {
+          method: 'PUT',
+          headers: { 'PRIVATE-TOKEN': token, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            squash: opts.strategy === 'SQUASH',
+            should_remove_source_branch: opts.deleteSourceBranch,
+            ...(opts.headCommitSha ? { sha: opts.headCommitSha } : {}),
+          }),
+        }
+      );
+      if (!res.ok) {
+        const detail: any = await res.json().catch(() => ({}));
+        throw new Error(`GitLab merge failed (${res.status}): ${detail?.message || detail?.error || 'not mergeable'}`);
+      }
+      const data: any = await res.json().catch(() => ({}));
+      return {
+        merged: String(data.state || '').toLowerCase() === 'merged',
+        pending: String(data.state || '').toLowerCase() !== 'merged',
+        mergeCommitSha: data.merge_commit_sha || data.squash_commit_sha || null,
+        branchDeleted: opts.deleteSourceBranch ? true : null,
+      };
     }
 
     throw new Error(`Unsupported VCS provider: ${integration.provider}`);

@@ -727,6 +727,9 @@ export class PrReviewController {
         allowStaleHead: parsed.data.allowStaleHead,
         idempotencyKey: parsed.data.idempotencyKey,
         notes: parsed.data.notes,
+        mergeAfterApprove: parsed.data.mergeAfterApprove,
+        mergeStrategy: parsed.data.mergeStrategy,
+        deleteSourceBranch: parsed.data.deleteSourceBranch,
         ipAddress: req.ip,
         userAgent: req.get('user-agent') || undefined,
       });

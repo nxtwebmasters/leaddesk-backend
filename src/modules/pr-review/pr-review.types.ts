@@ -277,7 +277,23 @@ export const publishDecisionSchema = z.object({
   allowStaleHead: z.boolean().optional(),
   idempotencyKey: z.string().trim().min(8).max(128).optional(),
   notes: z.string().max(5000).optional(),
+  // ai_generated_code: optional merge after APPROVE (strategy chosen by lead; branch deletion is opt-in)
+  mergeAfterApprove: z.boolean().optional(),
+  mergeStrategy: z.enum(['MERGE_COMMIT', 'SQUASH']).optional(),
+  deleteSourceBranch: z.boolean().optional(),
 });
+
+// ai_generated_code: merge strategies supported across Bitbucket, GitHub and GitLab
+export type MergeStrategyType = 'MERGE_COMMIT' | 'SQUASH';
+
+// ai_generated_code: result of a provider merge call
+export interface PullRequestMergeResult {
+  merged: boolean;
+  pending?: boolean;
+  mergeCommitSha?: string | null;
+  branchDeleted?: boolean | null;
+  branchDeleteError?: string | null;
+}
 
 export const updatePolicySchema = z.object({
   repository: z.string().trim().min(1).default('*'),

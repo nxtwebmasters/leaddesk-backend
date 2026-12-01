@@ -7,6 +7,8 @@ import {
   BitbucketDiffStatEntry,
   BitbucketExistingComment,
   BitbucketPrContext,
+  MergeStrategyType,
+  PullRequestMergeResult,
 } from './pr-review.types';
 
 function revealSecretSafe(raw?: string | null): string | null {
@@ -524,5 +526,111 @@ export class BitbucketClientService {
       );
     }
     return res.json().catch(() => ({ state: 'changes_requested' }));
+  }
+
+  /**
+   * ai_generated_code: checks whether any reviewer currently has "changes requested" on the PR
+   * (Cloud: participant state 'changes_requested'; Server/DC: reviewer status 'NEEDS_WORK').
+   */
+  public static async getChangesRequestedState(
+    integration: Integration,
+    repository: string,
+    prNumber: number
+  ): Promise<{ changesRequested: boolean; by: string[] }> {
+    const { baseUrl, isCloud, headers } = buildBitbucketAuth(integration);
+    if (!isCloud) {
+      const [projectKey, repoSlug] = repository.split('/');
+      const res = await bbFetch(
+        `${baseUrl}/rest/api/1.0/projects/${encodeURIComponent(projectKey)}/repos/${encodeURIComponent(repoSlug)}/pull-requests/${prNumber}`,
+        { headers }
+      );
+      if (!res.ok) throw new Error(`Bitbucket Server PR check failed (${res.status}): ${await parseErrorDetail(res)}`);
+      const pr: any = await res.json();
+      const by = (pr.reviewers || [])
+        .filter((r: any) => r.status === 'NEEDS_WORK')
+        .map((r: any) => r.user?.displayName || r.user?.name)
+        .filter(Boolean);
+      return { changesRequested: by.length > 0, by };
+    }
+
+    const res = await bbFetch(`${baseUrl}/repositories/${repository}/pullrequests/${prNumber}`, { headers });
+    if (!res.ok) throw new Error(`Bitbucket PR check failed (${res.status}): ${await parseErrorDetail(res)}`);
+    const pr: any = await res.json();
+    const by = (pr.participants || [])
+      .filter((p: any) => p.state === 'changes_requested')
+      .map((p: any) => p.user?.display_name || p.user?.nickname)
+      .filter(Boolean);
+    return { changesRequested: by.length > 0, by };
+  }
+
+  /**
+   * ai_generated_code: merges the PR using the lead-selected strategy; optionally deletes the source branch.
+   * Cloud may answer 202 (async merge) which is reported as pending. Server/DC branch deletion is best-effort.
+   */
+  public static async mergePullRequest(
+    integration: Integration,
+    repository: string,
+    prNumber: number,
+    opts: { strategy: MergeStrategyType; deleteSourceBranch: boolean }
+  ): Promise<PullRequestMergeResult> {
+    const { baseUrl, isCloud, headers } = buildBitbucketAuth(integration);
+    const jsonHeaders = { ...headers, 'Content-Type': 'application/json' };
+
+    if (isCloud) {
+      const res = await bbFetch(`${baseUrl}/repositories/${repository}/pullrequests/${prNumber}/merge`, {
+        method: 'POST',
+        headers: jsonHeaders,
+        body: JSON.stringify({
+          type: 'pullrequest',
+          merge_strategy: opts.strategy === 'SQUASH' ? 'squash' : 'merge_commit',
+          close_source_branch: opts.deleteSourceBranch,
+        }),
+      });
+      if (res.status === 202) return { merged: false, pending: true };
+      if (!res.ok) throw new Error(`Bitbucket merge failed (${res.status}): ${await parseErrorDetail(res)}`);
+      const data: any = await res.json().catch(() => ({}));
+      return {
+        merged: String(data.state || 'MERGED').toUpperCase() === 'MERGED',
+        mergeCommitSha: data.merge_commit?.hash || null,
+        branchDeleted: opts.deleteSourceBranch ? true : null,
+      };
+    }
+
+    // Bitbucket Server / Data Center: merge requires the current PR version for optimistic locking
+    const [projectKey, repoSlug] = repository.split('/');
+    const prBase = `${baseUrl}/rest/api/1.0/projects/${encodeURIComponent(projectKey)}/repos/${encodeURIComponent(repoSlug)}/pull-requests/${prNumber}`;
+    const prRes = await bbFetch(prBase, { headers });
+    if (!prRes.ok) throw new Error(`Bitbucket Server PR check failed (${prRes.status}): ${await parseErrorDetail(prRes)}`);
+    const pr: any = await prRes.json();
+
+    const mergeRes = await bbFetch(`${prBase}/merge?version=${encodeURIComponent(String(pr.version ?? 0))}`, {
+      method: 'POST',
+      headers: jsonHeaders,
+      body: JSON.stringify({ strategyId: opts.strategy === 'SQUASH' ? 'squash' : 'no-ff' }),
+    });
+    if (!mergeRes.ok) {
+      throw new Error(`Bitbucket Server merge failed (${mergeRes.status}): ${await parseErrorDetail(mergeRes)}`);
+    }
+    const merged: any = await mergeRes.json().catch(() => ({}));
+
+    let branchDeleted: boolean | null = null;
+    let branchDeleteError: string | null = null;
+    const sourceBranch = pr.fromRef?.id as string | undefined;
+    const sameRepo = pr.fromRef?.repository?.id === pr.toRef?.repository?.id;
+    if (opts.deleteSourceBranch && sourceBranch && sameRepo) {
+      const delRes = await bbFetch(
+        `${baseUrl}/rest/branch-utils/1.0/projects/${encodeURIComponent(projectKey)}/repos/${encodeURIComponent(repoSlug)}/branches`,
+        { method: 'DELETE', headers: jsonHeaders, body: JSON.stringify({ name: sourceBranch, dryRun: false }) }
+      );
+      branchDeleted = delRes.ok;
+      if (!delRes.ok) branchDeleteError = `HTTP ${delRes.status}: ${await parseErrorDetail(delRes)}`;
+    }
+
+    return {
+      merged: String(merged.state || 'MERGED').toUpperCase() === 'MERGED',
+      mergeCommitSha: merged.properties?.mergeCommit?.id || null,
+      branchDeleted,
+      branchDeleteError,
+    };
   }
 }
