@@ -18,6 +18,7 @@ export interface DecisionEvaluationInput {
   findings: Array<{ severity: FindingSeverityType | string; status: string }>;
   criteria: Array<{ status: CriterionStatusType | string; isMandatory: boolean }>;
   testRuns: Array<{ status: string }>;
+  incompleteAgents?: string[];
 }
 
 export interface DecisionEvaluationResult {
@@ -33,7 +34,7 @@ const ACTIVE_FINDING_STATUSES = new Set(['OPEN', 'REOPENED', 'IN_PROGRESS', 'ACK
  * Never relies on a raw numeric score as the sole approval gate.
  */
 export function evaluateReviewDecision(input: DecisionEvaluationInput): DecisionEvaluationResult {
-  const { policy, hasJiraContext, findings, criteria, testRuns } = input;
+  const { policy, hasJiraContext, findings, criteria, testRuns, incompleteAgents = [] } = input;
   const activeFindings = findings.filter((f) => ACTIVE_FINDING_STATUSES.has(f.status));
 
   const criticalCount = activeFindings.filter((f) => f.severity === 'CRITICAL').length;
@@ -69,6 +70,15 @@ export function evaluateReviewDecision(input: DecisionEvaluationInput): Decision
       recommendation: 'REQUEST_CHANGES',
       reasons: blockingReasons,
       blockingReasons,
+    };
+  }
+
+  if (incompleteAgents.length > 0) {
+    const incompleteReason = `Core review agent(s) did not complete: ${incompleteAgents.join(', ')}. Re-run the review or explicitly accept the incomplete review before approving.`;
+    return {
+      recommendation: 'NEEDS_MORE_INFORMATION',
+      reasons: [incompleteReason],
+      blockingReasons: [incompleteReason],
     };
   }
 

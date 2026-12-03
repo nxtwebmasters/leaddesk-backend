@@ -145,6 +145,7 @@ model User {
   aiReviewCommentsAuthored  AiPrReviewComment[]   @relation("AiReviewCommentAuthor")
   aiReviewDecisions         AiPrReviewDecision[]  @relation("AiReviewDecisionActor")
   aiReviewAuditLogs         AiPrReviewAuditLog[]  @relation("AiReviewAuditActor")
+  intakeLinksCreated        IntakeLink[]          @relation("IntakeLinkCreator")
 
   @@map("users")
 }
@@ -672,6 +673,8 @@ model Organization {
   aiReviewPolicies  AiPrReviewPolicy[]
   aiReviewSessions  AiPrReviewSession[]
   aiReviewAuditLogs AiPrReviewAuditLog[]
+  intakeItems       IntakeItem[]
+  conversionProfiles ConversionProfile[]
 
   @@map("organizations")
 }
@@ -681,7 +684,8 @@ model OrganizationAiConfig {
   orgId           String       @db.Uuid
   organization    Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
   provider        String       // 'GEMINI' | 'OPENAI' | 'ANTHROPIC' | 'GROQ' | 'OPENAI_COMPATIBLE'
-  isActive        Boolean      @default(false)
+  isActive        Boolean      @default(false) // connected: a usable API key is stored; several providers may be connected
+  isDefault       Boolean      @default(false) // default provider for non-review AI features (one per org)
   apiKeyEncrypted String?      @db.Text
   model           String
   baseUrl         String?
@@ -878,6 +882,15 @@ enum IntegrationProvider {
   LINEAR
   SLACK
   TEAMS
+  CLICKUP
+  GENERIC_REST
+}
+
+enum IntakeTriageStatus {
+  NEW
+  TRIAGED
+  CONVERTED
+  IGNORED
 }
 
 enum PrStatus {
@@ -916,6 +929,9 @@ model Integration {
   events         IntegrationEvent[]
   pullRequests   PullRequestWatch[]
   aiReviewSessions AiPrReviewSession[]
+  intakeItems      IntakeItem[]        @relation("IntakeSource")
+  intakeLinks      IntakeLink[]        @relation("IntakeTarget")
+  conversionProfiles ConversionProfile[]
 
   @@unique([orgId, provider, name])
   @@index([orgId, provider])
@@ -979,6 +995,88 @@ model IntegrationEvent {
   @@index([orgId, provider, createdAt])
   @@index([deliveryId])
   @@map("integration_events")
+}
+
+// ==========================================
+// UNIVERSAL INTAKE: any tool -> LeadDesk inbox -> ticket in any tool
+// ==========================================
+
+model IntakeItem {
+  id              String             @id @default(uuid()) @db.Uuid
+  externalId      String             // Stable id in the source tool
+  externalKey     String?            // Human key in the source tool (e.g. "FB-12", "ENG-7")
+  externalUrl     String?
+  title           String
+  description     String?            @db.Text
+  itemType        String             @default("TASK") // BUG | FEEDBACK | TASK | STORY | OTHER
+  priority        Priority           @default(MEDIUM)
+  rawStatus       String?            // Status as reported by the source tool
+  reporterName    String?
+  reporterEmail   String?
+  labels          String[]           @default([])
+  attachments     Json?              // [{ name, url }]
+  raw             Json?              // Original source payload
+  triageStatus    IntakeTriageStatus @default(NEW)
+  sourceCreatedAt DateTime?
+  sourceUpdatedAt DateTime?
+  lastSyncedAt    DateTime           @default(now())
+  createdAt       DateTime           @default(now())
+  updatedAt       DateTime           @updatedAt
+
+  orgId           String             @db.Uuid
+  organization    Organization       @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  integrationId   String             @db.Uuid
+  integration     Integration        @relation("IntakeSource", fields: [integrationId], references: [id], onDelete: Cascade)
+
+  links           IntakeLink[]
+
+  @@unique([integrationId, externalId])
+  @@index([orgId, triageStatus, updatedAt])
+  @@map("intake_items")
+}
+
+model IntakeLink {
+  id                  String      @id @default(uuid()) @db.Uuid
+  targetKey           String      // Ticket key in the target tool (e.g. "ENG-101")
+  targetUrl           String?
+  targetStatus        String?
+  targetProjectKey    String?
+  sprintId            String?
+  sprintName          String?
+  lastSyncedAt        DateTime    @default(now())
+  createdAt           DateTime    @default(now())
+
+  intakeItemId        String      @db.Uuid
+  intakeItem          IntakeItem  @relation(fields: [intakeItemId], references: [id], onDelete: Cascade)
+
+  targetIntegrationId String      @db.Uuid
+  targetIntegration   Integration @relation("IntakeTarget", fields: [targetIntegrationId], references: [id], onDelete: Cascade)
+
+  createdById         String?     @db.Uuid
+  createdBy           User?       @relation("IntakeLinkCreator", fields: [createdById], references: [id], onDelete: SetNull)
+
+  @@unique([intakeItemId, targetIntegrationId])
+  @@index([targetIntegrationId, targetKey])
+  @@map("intake_links")
+}
+
+model ConversionProfile {
+  id                  String      @id @default(uuid()) @db.Uuid
+  name                String
+  isDefault           Boolean     @default(false)
+  settings            Json        // { projectKey, issueType, issueTypeMap, sprintMode, boardId, sprintId, labels, components, assigneeAccountId, priorityMap }
+  createdAt           DateTime    @default(now())
+  updatedAt           DateTime    @updatedAt
+
+  orgId               String      @db.Uuid
+  organization        Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  targetIntegrationId String      @db.Uuid
+  targetIntegration   Integration @relation(fields: [targetIntegrationId], references: [id], onDelete: Cascade)
+
+  @@unique([orgId, targetIntegrationId, name])
+  @@map("conversion_profiles")
 }
 
 // ==========================================
@@ -1380,6 +1478,7 @@ model AiPrReviewPolicy {
   knowledgeBasePaths               String[]     @default(["README.md", "ARCHITECTURE.md", "docs", "solution-plan"])
   lastKbSyncedAt                   DateTime?
   agentModelOverrides              Json?        // e.g. { "RequirementsReviewAgent": "gemini-3.8-pro", ... }
+  routing                          Json?        // e.g. { "LIGHT": { "provider": "GEMINI", "model": "...", "fallbacks": [{ "provider": "OPENAI", "model": "..." }] }, "PRIMARY": {...} }
   maxDiffBytes                     Int          @default(180000)
   tokenBudget                      Int          @default(60000)
   createdAt                        DateTime     @default(now())
@@ -1461,6 +1560,7 @@ model AiPrReviewIteration {
   startedAt            DateTime?
   completedAt          DateTime?
   errorMessage         String?               @db.Text
+  incompleteAgents     String[]              @default([]) // core agents that failed even after retries and fallbacks
   createdAt            DateTime              @default(now())
   updatedAt            DateTime              @updatedAt
 
@@ -1495,6 +1595,8 @@ model AiPrReviewAgentExecution {
   summary          String?             @db.Text
   structuredOutput Json?
   errorMessage     String?             @db.Text
+  attempts         Int                 @default(1) // total API calls made for this agent (retries included)
+  usedFallback     Boolean             @default(false) // true when the agent ran on a fallback route
   startedAt        DateTime?
   completedAt      DateTime?
   createdAt        DateTime            @default(now())

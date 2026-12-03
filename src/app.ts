@@ -20,6 +20,7 @@ import { searchRouter } from './modules/search/search.router';
 import { reportsRouter } from './modules/reports/reports.router';
 import { organizationsRouter } from './modules/organizations/organizations.router';
 import { integrationsRouter } from './modules/integrations/integrations.router';
+import { intakeRouter } from './modules/intake/intake.router';
 import { scimRouter } from './modules/scim/scim.router';
 import { engopsRouter } from './modules/engops/engops.router';
 import { complianceRouter } from './modules/compliance/compliance.router';
@@ -92,6 +93,7 @@ export function createApp(): Application {
   app.use('/api/v1/reports', reportsRouter);
   app.use('/api/v1/orgs', organizationsRouter);
   app.use('/api/v1/integrations', integrationsRouter);
+  app.use('/api/v1/intake', intakeRouter);
   app.use('/api/v1/engops', engopsRouter);
   app.use('/api/v1/compliance', complianceRouter);
   app.use('/api/v1/ai', aiDecisionRouter);

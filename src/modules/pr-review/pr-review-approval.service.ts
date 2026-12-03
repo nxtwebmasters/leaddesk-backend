@@ -326,6 +326,7 @@ export class PrReviewApprovalService {
     selectedCommentIds?: string[];
     expectedHeadCommitSha?: string | null;
     allowStaleHead?: boolean;
+    acceptIncompleteReview?: boolean;
     idempotencyKey?: string;
     notes?: string;
     mergeAfterApprove?: boolean;
@@ -365,6 +366,19 @@ export class PrReviewApprovalService {
     if (!latestIteration) throw new Error('No completed review iteration to publish.');
     if (['QUEUED', 'RUNNING'].includes(session.status)) {
       throw new Error('Cannot publish while AI review iteration is still running.');
+    }
+
+    // Core agents that failed after fallbacks: approval needs a re-run or an explicit acceptance
+    if (
+      params.action === 'APPROVE' &&
+      latestIteration.incompleteAgents.length > 0 &&
+      params.acceptIncompleteReview !== true
+    ) {
+      const err: any = new Error(
+        `Approval blocked: core review agent(s) did not complete (${latestIteration.incompleteAgents.join(', ')}). Re-run the review or explicitly accept the incomplete review.`
+      );
+      err.statusCode = 409;
+      throw err;
     }
 
     // Verify live VCS PR state and head commit SHA immediately before external mutation

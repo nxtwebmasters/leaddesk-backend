@@ -1,4 +1,5 @@
 import { Request, Response } from 'express';
+import { Prisma } from '@prisma/client';
 import { prisma } from '../../common/prisma';
 import { sendError, sendSuccess } from '../../common/response';
 import { PrReviewApprovalService } from './pr-review-approval.service';
@@ -216,6 +217,7 @@ export class PrReviewController {
           customInstructions: data.customInstructions || null,
           ...(data.knowledgeBasePaths ? { knowledgeBasePaths: data.knowledgeBasePaths } : {}),
           agentModelOverrides: data.agentModelOverrides ?? undefined,
+          routing: data.routing ?? undefined,
           maxDiffBytes: data.maxDiffBytes ?? 180000,
           tokenBudget: data.tokenBudget ?? 60000,
         },
@@ -233,6 +235,9 @@ export class PrReviewController {
           ...(data.customInstructions !== undefined ? { customInstructions: data.customInstructions } : {}),
           ...(data.knowledgeBasePaths !== undefined ? { knowledgeBasePaths: data.knowledgeBasePaths } : {}),
           ...(data.agentModelOverrides !== undefined ? { agentModelOverrides: data.agentModelOverrides ?? {} } : {}),
+          ...(data.routing !== undefined
+            ? { routing: data.routing === null ? Prisma.DbNull : data.routing }
+            : {}),
           ...(data.maxDiffBytes !== undefined ? { maxDiffBytes: data.maxDiffBytes } : {}),
           ...(data.tokenBudget !== undefined ? { tokenBudget: data.tokenBudget } : {}),
         },
@@ -760,6 +765,7 @@ export class PrReviewController {
         selectedCommentIds: parsed.data.selectedCommentIds,
         expectedHeadCommitSha: parsed.data.expectedHeadCommitSha,
         allowStaleHead: parsed.data.allowStaleHead,
+        acceptIncompleteReview: parsed.data.acceptIncompleteReview,
         idempotencyKey: parsed.data.idempotencyKey,
         notes: parsed.data.notes,
         mergeAfterApprove: parsed.data.mergeAfterApprove,

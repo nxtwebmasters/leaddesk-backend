@@ -1,0 +1,152 @@
+import { Request, Response } from 'express';
+import { sendError, sendSuccess } from '../../common/response';
+import { IntakeService } from './intake.service';
+import { IntakeStatusSyncService } from './intake-status-sync.service';
+import {
+  convertItemSchema,
+  createProfileSchema,
+  listItemsQuerySchema,
+  syncSourceSchema,
+  targetOptionsQuerySchema,
+  updateProfileSchema,
+} from './intake.types';
+
+function orgOf(req: Request): string {
+  const orgId = req.headers['x-org-id'] as string;
+  if (!orgId) throw new Error('Missing x-org-id header');
+  return orgId;
+}
+
+function metaOf(req: Request) {
+  return { userId: req.user?.userId, ipAddress: req.ip, userAgent: req.get('user-agent') || undefined };
+}
+
+function fail(res: Response, err: any, status = 400) {
+  return sendError(res, status === 404 ? 'NOT_FOUND' : 'BAD_REQUEST', err?.message || 'Request failed', status);
+}
+
+function invalid(res: Response, error: { errors: Array<{ message: string }> }) {
+  return sendError(res, 'VALIDATION_ERROR', error.errors[0]?.message || 'Invalid input', 400);
+}
+
+export class IntakeController {
+  public static async listConnections(req: Request, res: Response) {
+    try {
+      return sendSuccess(res, { connections: await IntakeService.listConnections(orgOf(req)) });
+    } catch (err: any) {
+      return fail(res, err);
+    }
+  }
+
+  public static async listItems(req: Request, res: Response) {
+    try {
+      const parsed = listItemsQuerySchema.safeParse(req.query);
+      if (!parsed.success) return invalid(res, parsed.error);
+      return sendSuccess(res, await IntakeService.listItems(orgOf(req), parsed.data));
+    } catch (err: any) {
+      return fail(res, err);
+    }
+  }
+
+  public static async getItem(req: Request, res: Response) {
+    try {
+      return sendSuccess(res, await IntakeService.getItem(orgOf(req), req.params.id));
+    } catch (err: any) {
+      return fail(res, err, 404);
+    }
+  }
+
+  public static async ignoreItem(req: Request, res: Response) {
+    try {
+      return sendSuccess(res, await IntakeService.setTriageStatus(orgOf(req), req.params.id, 'IGNORED', metaOf(req)));
+    } catch (err: any) {
+      return fail(res, err);
+    }
+  }
+
+  public static async restoreItem(req: Request, res: Response) {
+    try {
+      return sendSuccess(res, await IntakeService.setTriageStatus(orgOf(req), req.params.id, 'NEW', metaOf(req)));
+    } catch (err: any) {
+      return fail(res, err);
+    }
+  }
+
+  public static async convertItem(req: Request, res: Response) {
+    try {
+      const parsed = convertItemSchema.safeParse(req.body);
+      if (!parsed.success) return invalid(res, parsed.error);
+      return sendSuccess(res, await IntakeService.convertItem(orgOf(req), req.params.id, parsed.data, metaOf(req)), undefined, 201);
+    } catch (err: any) {
+      console.error('[intake.convert]', err?.message);
+      return fail(res, err);
+    }
+  }
+
+  public static async refreshLink(req: Request, res: Response) {
+    try {
+      return sendSuccess(res, await IntakeStatusSyncService.refreshLink(orgOf(req), req.params.id));
+    } catch (err: any) {
+      return fail(res, err);
+    }
+  }
+
+  public static async syncSource(req: Request, res: Response) {
+    try {
+      const parsed = syncSourceSchema.safeParse(req.body || {});
+      if (!parsed.success) return invalid(res, parsed.error);
+      return sendSuccess(res, await IntakeService.syncSource(orgOf(req), req.params.id, parsed.data.full));
+    } catch (err: any) {
+      return fail(res, err);
+    }
+  }
+
+  public static async listTargetOptions(req: Request, res: Response) {
+    try {
+      const parsed = targetOptionsQuerySchema.safeParse(req.query);
+      if (!parsed.success) return invalid(res, parsed.error);
+      const { kind, ...params } = parsed.data;
+      return sendSuccess(res, { options: await IntakeService.listTargetOptions(orgOf(req), req.params.id, kind, params) });
+    } catch (err: any) {
+      return fail(res, err);
+    }
+  }
+
+  public static async listProfiles(req: Request, res: Response) {
+    try {
+      const targetId = typeof req.query.targetId === 'string' ? req.query.targetId : undefined;
+      return sendSuccess(res, { profiles: await IntakeService.listProfiles(orgOf(req), targetId) });
+    } catch (err: any) {
+      return fail(res, err);
+    }
+  }
+
+  public static async createProfile(req: Request, res: Response) {
+    try {
+      const parsed = createProfileSchema.safeParse(req.body);
+      if (!parsed.success) return invalid(res, parsed.error);
+      return sendSuccess(res, await IntakeService.createProfile(orgOf(req), parsed.data), undefined, 201);
+    } catch (err: any) {
+      return fail(res, err);
+    }
+  }
+
+  public static async updateProfile(req: Request, res: Response) {
+    try {
+      const parsed = updateProfileSchema.safeParse(req.body);
+      if (!parsed.success) return invalid(res, parsed.error);
+      return sendSuccess(res, await IntakeService.updateProfile(orgOf(req), req.params.id, parsed.data));
+    } catch (err: any) {
+      return fail(res, err);
+    }
+  }
+
+  public static async deleteProfile(req: Request, res: Response) {
+    try {
+      await IntakeService.deleteProfile(orgOf(req), req.params.id);
+      return sendSuccess(res, { message: 'Profile deleted' });
+    } catch (err: any) {
+      return fail(res, err);
+    }
+  }
+}

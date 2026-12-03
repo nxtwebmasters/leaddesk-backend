@@ -2,6 +2,7 @@ import { PrismaClient } from '@prisma/client';
 import bcrypt from 'bcryptjs';
 import dotenv from 'dotenv';
 import { backfillTenants } from './backfill-tenants';
+import { backfillAiProviderDefaults } from './backfill-ai-provider-defaults';
 
 dotenv.config();
 
@@ -38,6 +39,7 @@ async function main() {
   }
 
   await backfillTenants(prisma);
+  await backfillAiProviderDefaults(prisma);
 }
 
 main()

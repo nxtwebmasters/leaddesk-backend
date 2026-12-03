@@ -15,7 +15,7 @@ COPY . .
 
 RUN npx prisma generate
 RUN npm run build
-RUN npx tsc prisma/seed.ts prisma/backfill-tenants.ts --outDir dist-prisma --module CommonJS --target ES2022 --moduleResolution node --esModuleInterop --skipLibCheck --strict
+RUN npx tsc prisma/seed.ts prisma/backfill-tenants.ts prisma/backfill-ai-provider-defaults.ts --outDir dist-prisma --module CommonJS --target ES2022 --moduleResolution node --esModuleInterop --skipLibCheck --strict
 
 # Production stage
 FROM node:20-alpine AS runner

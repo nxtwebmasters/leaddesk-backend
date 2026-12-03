@@ -1,6 +1,7 @@
 import { prisma } from '../prisma';
 import { env } from '../../config/env';
 import { encryptSensitiveValue, decryptSensitiveValue } from '../crypto';
+import { AiProviderHttpError, parseRetryAfterMs } from './ai-retry';
 
 export type AiProviderType =
   | 'GEMINI'
@@ -74,7 +75,8 @@ export interface ResolvedAiConfig {
 export interface ProviderStatusItem {
   provider: AiProviderType;
   label: string;
-  isActive: boolean;
+  isActive: boolean; // connected: key stored and usable
+  isDefault: boolean; // default for non-review AI features
   configured: boolean;
   maskedKey: string | null;
   model: string;
@@ -135,8 +137,10 @@ export class AiProviderService {
 
   public static async resolveConfig(orgId?: string): Promise<ResolvedAiConfig> {
     if (orgId) {
+      // Default provider first; otherwise any connected provider (most recently updated)
       const activeCfg = await prisma.organizationAiConfig.findFirst({
         where: { orgId, isActive: true },
+        orderBy: [{ isDefault: 'desc' }, { updatedAt: 'desc' }],
       });
 
       if (activeCfg?.apiKeyEncrypted) {
@@ -204,6 +208,7 @@ export class AiProviderService {
         provider: cat.provider,
         label: cat.label,
         isActive: Boolean(row?.isActive && configured),
+        isDefault: Boolean(row?.isDefault && configured),
         configured,
         maskedKey,
         model: row?.model || cat.defaultModel,
@@ -249,13 +254,17 @@ export class AiProviderService {
 
     const model = (input.model || existing?.model || cat.defaultModel).trim();
     const baseUrl = input.baseUrl !== undefined ? (input.baseUrl?.trim() || null) : existing?.baseUrl ?? null;
-    const shouldActivate = Boolean(apiKeyEncrypted) && (input.setActive ?? true);
+    // Connected = usable key stored. Several providers can be connected at once.
+    const connected = Boolean(apiKeyEncrypted);
+    // Saving a key makes this provider the org default unless setActive is explicitly false
+    const makeDefault = connected && (input.setActive ?? true);
+    const nextDefault = !connected ? false : makeDefault ? true : Boolean(existing?.isDefault);
 
     await prisma.$transaction(async (tx) => {
-      if (shouldActivate) {
+      if (makeDefault) {
         await tx.organizationAiConfig.updateMany({
-          where: { orgId },
-          data: { isActive: false },
+          where: { orgId, isDefault: true },
+          data: { isDefault: false },
         });
       }
 
@@ -267,13 +276,15 @@ export class AiProviderService {
           apiKeyEncrypted,
           model,
           baseUrl,
-          isActive: shouldActivate,
+          isActive: connected,
+          isDefault: nextDefault,
         },
         update: {
           apiKeyEncrypted,
           model,
           baseUrl,
-          isActive: apiKeyEncrypted ? shouldActivate || existing?.isActive || false : false,
+          isActive: connected,
+          isDefault: nextDefault,
         },
       });
     });
@@ -293,14 +304,15 @@ export class AiProviderService {
       throw new Error(`No API key saved for ${provider}. Save a key first.`);
     }
 
+    // Connected providers stay connected; only the default changes
     await prisma.$transaction(async (tx) => {
       await tx.organizationAiConfig.updateMany({
-        where: { orgId },
-        data: { isActive: false },
+        where: { orgId, isDefault: true },
+        data: { isDefault: false },
       });
       await tx.organizationAiConfig.update({
         where: { id: target.id },
-        data: { isActive: true },
+        data: { isActive: true, isDefault: true },
       });
     });
 
@@ -334,6 +346,8 @@ export class AiProviderService {
           source: 'ORG_DB',
         };
       }
+      // A route that names a provider must never silently run on the default provider instead
+      throw new Error(`No API key saved for ${options.overrideProvider}. Save a key first.`);
     }
 
     return this.resolveConfig(options.orgId);
@@ -415,7 +429,9 @@ export class AiProviderService {
           signal: controller.signal,
           body: JSON.stringify(body),
         });
-        if (!resp.ok) throw new Error(`Gemini API ${resp.status}: ${await resp.text()}`);
+        if (!resp.ok) {
+          throw new AiProviderHttpError('Gemini', resp.status, await resp.text(), parseRetryAfterMs(resp.headers.get('retry-after')));
+        }
         const data: any = await resp.json();
         const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
         if (!text) throw new Error('Gemini returned empty content');
@@ -450,7 +466,9 @@ export class AiProviderService {
           signal: controller.signal,
           body: JSON.stringify(body),
         });
-        if (!resp.ok) throw new Error(`Anthropic API ${resp.status}: ${await resp.text()}`);
+        if (!resp.ok) {
+          throw new AiProviderHttpError('Anthropic', resp.status, await resp.text(), parseRetryAfterMs(resp.headers.get('retry-after')));
+        }
         const data: any = await resp.json();
         const text = data?.content?.[0]?.text;
         if (!text) throw new Error('Anthropic returned empty content');
@@ -501,7 +519,9 @@ export class AiProviderService {
         signal: controller.signal,
         body: JSON.stringify(body),
       });
-      if (!resp.ok) throw new Error(`${provider} API ${resp.status}: ${await resp.text()}`);
+      if (!resp.ok) {
+        throw new AiProviderHttpError(provider, resp.status, await resp.text(), parseRetryAfterMs(resp.headers.get('retry-after')));
+      }
       const data: any = await resp.json();
       const text = data?.choices?.[0]?.message?.content;
       if (!text) throw new Error(`${provider} returned empty content`);

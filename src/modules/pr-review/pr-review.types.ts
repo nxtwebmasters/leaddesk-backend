@@ -3,6 +3,7 @@ import {
   redactSecretsPure,
   sanitizeUntrustedContentPure,
 } from './pr-review-utils';
+import { estimateModelCostUsd, modelMatchesProvider } from '../../common/ai/ai-model-catalog';
 
 export const CRITERION_STATUSES = [
   'SATISFIED',
@@ -225,6 +226,8 @@ export interface AgentExecutionResult {
   completionTokens: number;
   estimatedCostUsd: number;
   durationMs: number;
+  attempts?: number; // total API calls for this agent, retries included
+  usedFallback?: boolean; // true when the agent ran on a fallback route
 }
 
 export const startReviewSchema = z.object({
@@ -275,6 +278,8 @@ export const publishDecisionSchema = z.object({
   selectedCommentIds: z.array(z.string().uuid()).optional(),
   expectedHeadCommitSha: z.string().trim().optional().nullable(),
   allowStaleHead: z.boolean().optional(),
+  // Lets the lead approve even when core review agents did not complete (recorded in the decision notes)
+  acceptIncompleteReview: z.boolean().optional(),
   idempotencyKey: z.string().trim().min(8).max(128).optional(),
   notes: z.string().max(5000).optional(),
   // ai_generated_code: optional merge after APPROVE (strategy chosen by lead; branch deletion is opt-in)
@@ -295,6 +300,47 @@ export interface PullRequestMergeResult {
   branchDeleteError?: string | null;
 }
 
+// Multi-model routing: LIGHT and PRIMARY review agents each get a provider+model and an ordered fallback list
+export const REVIEW_TIERS = ['LIGHT', 'PRIMARY'] as const;
+export type ReviewTier = (typeof REVIEW_TIERS)[number];
+
+export const AI_ROUTE_PROVIDERS = ['GEMINI', 'OPENAI', 'ANTHROPIC', 'GROQ', 'OPENAI_COMPATIBLE'] as const;
+
+const providerModelSchema = z.object({
+  provider: z.enum(AI_ROUTE_PROVIDERS),
+  model: z.string().trim().min(2).max(100),
+});
+
+const reviewTierRouteBaseSchema = providerModelSchema.extend({
+  fallbacks: z.array(providerModelSchema).max(3).default([]),
+});
+
+export const reviewRoutingSchema = z
+  .object({
+    LIGHT: reviewTierRouteBaseSchema.optional(),
+    PRIMARY: reviewTierRouteBaseSchema.optional(),
+  })
+  .superRefine((routing, ctx) => {
+    for (const tier of REVIEW_TIERS) {
+      const route = routing[tier];
+      if (!route) continue;
+      const all = [{ provider: route.provider, model: route.model }, ...route.fallbacks];
+      all.forEach((entry, idx) => {
+        if (!modelMatchesProvider(entry.provider, entry.model)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: `${tier}: model "${entry.model}" does not belong to provider ${entry.provider}`,
+            path: [tier, idx === 0 ? 'model' : `fallbacks.${idx - 1}.model`],
+          });
+        }
+      });
+    }
+  })
+  .nullable()
+  .optional();
+
+export type ReviewRoutingConfig = z.infer<typeof reviewRoutingSchema>;
+
 export const updatePolicySchema = z.object({
   repository: z.string().trim().min(1).default('*'),
   reviewDepth: z.enum(['LIGHT', 'STANDARD', 'DEEP']).optional(),
@@ -308,6 +354,7 @@ export const updatePolicySchema = z.object({
   customInstructions: z.string().max(15000).optional().nullable(),
   knowledgeBasePaths: z.array(z.string().trim().min(1)).optional(),
   agentModelOverrides: z.record(z.string()).optional().nullable(),
+  routing: reviewRoutingSchema,
   maxDiffBytes: z.coerce.number().int().min(10000).max(1000000).optional(),
   tokenBudget: z.coerce.number().int().min(4000).max(500000).optional(),
 });
@@ -347,16 +394,5 @@ export function estimateTokens(text: string): number {
 }
 
 export function estimateCostUsd(model: string, promptTokens: number, completionTokens: number): number {
-  const lower = (model || '').toLowerCase();
-  let inPer1M = 0.35;
-  let outPer1M = 1.05;
-  if (lower.includes('pro') || lower.includes('sonnet') || lower.includes('4o') && !lower.includes('mini')) {
-    inPer1M = 2.5;
-    outPer1M = 10.0;
-  } else if (lower.includes('lite') || lower.includes('8b') || lower.includes('haiku') || lower.includes('mini')) {
-    inPer1M = 0.15;
-    outPer1M = 0.6;
-  }
-  const cost = (promptTokens / 1_000_000) * inPer1M + (completionTokens / 1_000_000) * outPer1M;
-  return Number(cost.toFixed(6));
+  return estimateModelCostUsd(model, promptTokens, completionTokens);
 }

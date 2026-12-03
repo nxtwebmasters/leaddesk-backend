@@ -10,6 +10,10 @@ import {
 import { GithubWatchdogService } from './github-watchdog.service';
 import { JiraLinearSyncService } from './jira-linear-sync.service';
 import { SlackTeamsService } from './slack-teams.service';
+import { IntakeIngestService, canIngest } from '../intake/intake-ingest.service';
+import { IntakeStatusSyncService } from '../intake/intake-status-sync.service';
+import { buildConnectorContext, connectorFetch } from '../intake/connectors/connector.utils';
+import { getSourceConnector } from '../intake/connectors';
 
 function revealSecretSafe(raw?: string | null): string | null {
   if (!raw) return null;
@@ -333,7 +337,54 @@ export class IntegrationsService {
       return { ok: true, message: `Verified outbound ${integration.provider} channel webhook!` };
     }
 
+    if (integration.provider === 'CLICKUP') {
+      if (!apiKey) throw new Error('ClickUp API token is required.');
+      const res = await connectorFetch('https://api.clickup.com/api/v2/user', {
+        headers: { Authorization: apiKey, Accept: 'application/json' },
+      });
+      if (!res.ok) throw new Error(`ClickUp authentication failed (HTTP ${res.status})`);
+      const json: any = await res.json();
+      const identity = json.user?.email || json.user?.username;
+      return { ok: true, identity, message: `Connected to ClickUp as ${identity}` };
+    }
+
+    if (integration.provider === 'GENERIC_REST') {
+      const connector = getSourceConnector('GENERIC_REST');
+      if (config.connector?.source?.url && connector) {
+        const items = await connector.pull(buildConnectorContext(integration), null);
+        return { ok: true, message: `Source endpoint reachable; ${items.length} item(s) mapped from the first page` };
+      }
+      return { ok: true, message: 'Integration configuration validated (push mode: send events to the webhook URL)' };
+    }
+
     return { ok: true, message: 'Integration configuration validated' };
+  }
+
+  /**
+   * Inbound auth for push-style intake providers. A secret is mandatory because these routes
+   * create records from request bodies; the integration id alone must never be enough.
+   */
+  private static verifyIntakeWebhookAuth(
+    provider: string,
+    secret: string | null,
+    headers: any,
+    rawBytes: string | Buffer
+  ): void {
+    if (!secret) {
+      throw new Error(`Set a webhook secret on this ${provider} integration before sending events to it.`);
+    }
+    const signature = headers['x-leaddesk-signature'] || (provider === 'CLICKUP' ? headers['x-signature'] : undefined);
+    if (signature) {
+      if (!verifyHmacHex(rawBytes, String(signature), secret)) throw new Error('Invalid webhook signature');
+      return;
+    }
+    const plain = provider === 'GENERIC_REST' ? headers['x-webhook-secret'] : undefined;
+    if (plain) {
+      const a = Buffer.from(String(plain));
+      const b = Buffer.from(secret);
+      if (a.length === b.length && crypto.timingSafeEqual(a, b)) return;
+    }
+    throw new Error('Missing or invalid webhook signature (use X-LeadDesk-Signature or X-Webhook-Secret)');
   }
 
   /**
@@ -348,8 +399,20 @@ export class IntegrationsService {
       result = await GithubWatchdogService.pullSync(integration.id);
     } else if (integration.provider === 'JIRA' || integration.provider === 'LINEAR') {
       result = await JiraLinearSyncService.pullSync(integration.id);
-    } else {
-      throw new Error(`Active pull sync is for GitHub, GitLab, Bitbucket, Jira, or Linear; use Test Connection or Simulate Event for ${integration.provider}.`);
+    } else if (!canIngest(integration)) {
+      throw new Error(`Active pull sync is for GitHub, GitLab, Bitbucket, Jira, Linear, or an intake source; use Test Connection or Simulate Event for ${integration.provider}.`);
+    }
+
+    // Universal intake: opt-in per integration, never blocks the existing sync
+    if (canIngest(integration)) {
+      if (result) {
+        result = {
+          ...result,
+          intake: await IntakeIngestService.pullIntegration(integration).catch((err) => ({ error: err.message })),
+        };
+      } else {
+        result = { intake: await IntakeIngestService.pullIntegration(integration) };
+      }
     }
 
     await prisma.$transaction([
@@ -381,7 +444,8 @@ export class IntegrationsService {
     eventType: string,
     payload: any,
     headers: any = {},
-    rawBody?: Buffer | string
+    rawBody?: Buffer | string,
+    internalTrusted = false
   ): Promise<{ status: string; message: string; data?: any }> {
     const integration = await prisma.integration.findUnique({
       where: { id: integrationId },
@@ -451,6 +515,10 @@ export class IntegrationsService {
       }
     }
 
+    if ((integration.provider === 'GENERIC_REST' || integration.provider === 'CLICKUP') && !internalTrusted) {
+      this.verifyIntakeWebhookAuth(integration.provider, secret, headers, rawBytes);
+    }
+
     const eventLog = await prisma.integrationEvent.create({
       data: {
         orgId: integration.orgId,
@@ -485,6 +553,18 @@ export class IntegrationsService {
             integration.orgId,
             payload
           );
+          if (canIngest(integration)) {
+            const intake = await IntakeIngestService.handleWebhook(integration, payload).catch((err) => ({
+              error: err.message,
+            }));
+            result = { ...result, intake };
+          }
+          await IntakeStatusSyncService.handleTargetWebhook(integration, payload).catch(() => 0);
+          break;
+
+        case 'CLICKUP':
+        case 'GENERIC_REST':
+          result = await IntakeIngestService.handleWebhook(integration, payload);
           break;
 
         case 'LINEAR':
@@ -659,11 +739,32 @@ export class IntegrationsService {
           text: `Prepare architecture review agenda (#${num})`,
         };
         break;
+      case 'GENERIC_REST':
+        eventType = 'intake.item';
+        samplePayload = {
+          id: `sim-${num}`,
+          key: `FB-${num}`,
+          title: `Sample feedback FB-${num}: checkout button unresponsive`,
+          description: 'Created by the LeadDesk intake simulator.',
+          type: 'bug',
+          priority: 'high',
+          status: 'open',
+          reporter: { name: 'Demo Client', email: 'client@example.com' },
+          labels: ['simulated'],
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        break;
     }
 
-    return this.handleInboundEvent(integration.id, eventType, samplePayload, {
-      'x-request-id': `sim_${crypto.randomBytes(6).toString('hex')}`,
-    });
+    return this.handleInboundEvent(
+      integration.id,
+      eventType,
+      samplePayload,
+      { 'x-request-id': `sim_${crypto.randomBytes(6).toString('hex')}` },
+      undefined,
+      true
+    );
   }
 
   /**
@@ -683,12 +784,24 @@ export class IntegrationsService {
     const tenMinsAgo = Date.now() - 10 * 60 * 1000;
     for (const item of enabledOrgs) {
       const cfg = (item.config as any) || {};
-      if (!item.apiKey || cfg.autoSync === false) continue;
-      if (!['GITHUB', 'GITLAB', 'BITBUCKET', 'JIRA', 'LINEAR'].includes(item.provider)) continue;
+      if ((!item.apiKey && item.provider !== 'GENERIC_REST') || cfg.autoSync === false) continue;
+      if (!['GITHUB', 'GITLAB', 'BITBUCKET', 'JIRA', 'LINEAR', 'CLICKUP', 'GENERIC_REST'].includes(item.provider)) continue;
+      // Generic REST only pulls when a source endpoint is configured (push-only integrations are skipped)
+      if (item.provider === 'GENERIC_REST' && !cfg.connector?.source?.url) continue;
       if (item.lastSyncAt && item.lastSyncAt.getTime() > tenMinsAgo) continue;
 
       await this.syncIntegration(item.orgId, item.id).catch((err) => {
         console.warn(`[Scheduled Sync Skipped/Failed] ${item.provider} ${item.id}: ${err.message}`);
+      });
+    }
+
+    // Keep converted tickets' status in step with the target tool (intake links)
+    const linkedTargets = await prisma.integration.findMany({
+      where: { isEnabled: true, intakeLinks: { some: {} } },
+    });
+    for (const target of linkedTargets) {
+      await IntakeStatusSyncService.refreshOpenLinks(target).catch((err) => {
+        console.warn(`[Intake Status Sync Failed] ${target.provider} ${target.id}: ${err.message}`);
       });
     }
   }

@@ -12,10 +12,19 @@ import {
   AgentExecutionResult,
   AgentTestScenarioOutput,
   ReviewAgentName,
+  ReviewRoutingConfig,
   redactSecrets,
 } from './pr-review.types';
 
 const ACTIVE_JOBS = new Set<string>();
+
+// A review without these agents is incomplete and cannot be approved unless explicitly accepted.
+const CORE_REVIEW_AGENTS: ReviewAgentName[] = [
+  'RequirementsReviewAgent',
+  'BusinessLogicReviewAgent',
+  'CodeQualityReviewAgent',
+  'SecurityReviewAgent',
+];
 
 async function runWithConcurrency<T, R>(
   items: T[],
@@ -49,11 +58,13 @@ export class PrReviewOrchestratorService {
     const repoPolicy = await prisma.aiPrReviewPolicy.findUnique({
       where: { orgId_repository: { orgId, repository } },
     });
-    if (repoPolicy) return repoPolicy;
+    if (repoPolicy && repoPolicy.routing) return repoPolicy;
 
     const orgDefault = await prisma.aiPrReviewPolicy.findUnique({
       where: { orgId_repository: { orgId, repository: '*' } },
     });
+    // A repository policy without its own routing inherits the org-wide tier routing
+    if (repoPolicy) return { ...repoPolicy, routing: orgDefault?.routing ?? null };
     if (orgDefault) return orgDefault;
 
     return prisma.aiPrReviewPolicy.create({
@@ -404,6 +415,7 @@ export class PrReviewOrchestratorService {
             reviewDepth: effectiveDepth,
             customInstructions: policy.customInstructions,
             agentModelOverrides: (policy.agentModelOverrides as Record<string, string>) || null,
+            routing: (policy.routing as ReviewRoutingConfig | null) || null,
             priorCriteria: extra.priorCriteria,
             priorFindingsSummary: extra.priorFindingsSummary,
           });
@@ -419,6 +431,8 @@ export class PrReviewOrchestratorService {
               completionTokens: result.completionTokens,
               estimatedCostUsd: result.estimatedCostUsd,
               durationMs: result.durationMs,
+              attempts: result.attempts ?? 1,
+              usedFallback: result.usedFallback ?? false,
               summary: result.assessmentSummary,
               structuredOutput: result as any,
               completedAt: new Date(),
@@ -441,7 +455,8 @@ export class PrReviewOrchestratorService {
       const completedAgents: AgentExecutionResult[] = [];
 
       // Stage 1: Requirements Review Agent (must run before acceptance-criteria verification in Stage 2)
-      const reqResult = await runAndTrackAgent('RequirementsReviewAgent');
+      // A failure here does not stop the review; the agent is recorded as incomplete and blocks approval.
+      const reqResult = await runAndTrackAgent('RequirementsReviewAgent').catch(() => null);
       if (reqResult) completedAgents.push(reqResult);
 
       const extractedCriteria: AgentCriterionOutput[] =
@@ -526,6 +541,15 @@ export class PrReviewOrchestratorService {
       for (const s of stage3Settled) {
         if (s.status === 'fulfilled' && s.value) completedAgents.push(s.value);
       }
+
+      // Core agents that failed (after retries and fallbacks) or were skipped by the token budget
+      const incompleteAgents = CORE_REVIEW_AGENTS.filter(
+        (name) => !completedAgents.some((a) => a.agentName === name)
+      );
+      await prisma.aiPrReviewIteration.update({
+        where: { id: iterationId },
+        data: { incompleteAgents },
+      });
 
       // Stage 4: Automated Test Execution Engine
       await this.updateProgress(sessionId, iterationId, 82, 'Evaluating Automated Test Execution');
@@ -631,6 +655,7 @@ export class PrReviewOrchestratorService {
         findings: allSessionFindings,
         criteria: persistedCriteria,
         testRuns,
+        incompleteAgents,
       });
 
       const counts = FindingsEngineService.summarizeCounts(allSessionFindings);

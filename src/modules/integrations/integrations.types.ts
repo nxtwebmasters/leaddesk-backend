@@ -8,7 +8,11 @@ export const INTEGRATION_PROVIDERS = [
   'LINEAR',
   'SLACK',
   'TEAMS',
+  'CLICKUP',
+  'GENERIC_REST',
 ] as const;
+
+export const INTAKE_ROLES = ['SOURCE', 'TARGET'] as const;
 
 export type IntegrationProvider = (typeof INTEGRATION_PROVIDERS)[number];
 
@@ -28,6 +32,9 @@ export const IntegrationConfigSchema = z.object({
   autoFollowUpOnStall: z.boolean().default(true),
   autoSync: z.boolean().default(true),
   bidirectionalSync: z.boolean().default(true),
+  // Universal intake: opt-in roles for this integration and provider-specific connector settings
+  roles: z.array(z.enum(INTAKE_ROLES)).optional(),
+  connector: z.record(z.any()).optional(),
 });
 
 export const createIntegrationSchema = z.object({
