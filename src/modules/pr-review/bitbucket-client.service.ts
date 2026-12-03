@@ -348,6 +348,90 @@ export class BitbucketClientService {
   }
 
   /**
+   * Lists commits reachable from `includeRef` but not from `excludeRef` (newest first, capped by limit).
+   * Cloud: commits?include&exclude. Server/DC: commits?until&since.
+   */
+  public static async listCommitsBetween(
+    integration: Integration,
+    repository: string,
+    includeRef: string,
+    excludeRef: string,
+    limit = 20
+  ): Promise<Array<{ sha: string; message: string; author: string }>> {
+    const { baseUrl, isCloud, headers } = buildBitbucketAuth(integration);
+    if (isCloud) {
+      const res = await bbFetch(
+        `${baseUrl}/repositories/${repository}/commits?include=${encodeURIComponent(includeRef)}&exclude=${encodeURIComponent(excludeRef)}&pagelen=${limit}`,
+        { headers }
+      );
+      if (!res.ok) throw new Error(`Bitbucket commit compare failed (${res.status}): ${await parseErrorDetail(res)}`);
+      const json: any = await res.json();
+      return (json.values || []).map((c: any) => ({
+        sha: c.hash || '',
+        message: String(c.message || '').trim(),
+        author: c.author?.user?.display_name || c.author?.raw || '',
+      }));
+    }
+
+    const [projectKey, repoSlug] = repository.split('/');
+    const res = await bbFetch(
+      `${baseUrl}/rest/api/1.0/projects/${encodeURIComponent(projectKey)}/repos/${encodeURIComponent(repoSlug)}/commits?until=${encodeURIComponent(includeRef)}&since=${encodeURIComponent(excludeRef)}&limit=${limit}`,
+      { headers }
+    );
+    if (!res.ok) throw new Error(`Bitbucket Server commit compare failed (${res.status}): ${await parseErrorDetail(res)}`);
+    const json: any = await res.json();
+    return (json.values || []).map((c: any) => ({
+      sha: c.id || '',
+      message: String(c.message || '').trim(),
+      author: c.author?.displayName || c.author?.name || '',
+    }));
+  }
+
+  /**
+   * Branch freshness for merge gating. behindBy = commits on the destination missing from the source branch.
+   * hasConflicts is null when the provider cannot answer (Bitbucket Cloud has no conflict flag).
+   */
+  public static async getBranchFreshness(
+    integration: Integration,
+    repository: string,
+    prNumber: number
+  ): Promise<{ behindBy: number | null; hasConflicts: boolean | null }> {
+    const { baseUrl, isCloud, headers } = buildBitbucketAuth(integration);
+
+    if (isCloud) {
+      const res = await bbFetch(`${baseUrl}/repositories/${repository}/pullrequests/${prNumber}`, { headers });
+      if (!res.ok) throw new Error(`Bitbucket PR check failed (${res.status}): ${await parseErrorDetail(res)}`);
+      const pr: any = await res.json();
+      const srcSha = pr.source?.commit?.hash;
+      const dstSha = pr.destination?.commit?.hash;
+      if (!srcSha || !dstSha) return { behindBy: null, hasConflicts: null };
+      const behind = await this.listCommitsBetween(integration, repository, dstSha, srcSha, 100);
+      return { behindBy: behind.length, hasConflicts: null };
+    }
+
+    const [projectKey, repoSlug] = repository.split('/');
+    const prUrl = `${baseUrl}/rest/api/1.0/projects/${encodeURIComponent(projectKey)}/repos/${encodeURIComponent(repoSlug)}/pull-requests/${prNumber}`;
+    const [prRes, mergeRes] = await Promise.all([
+      bbFetch(prUrl, { headers }),
+      bbFetch(`${prUrl}/merge`, { headers }),
+    ]);
+    if (!prRes.ok) throw new Error(`Bitbucket Server PR check failed (${prRes.status}): ${await parseErrorDetail(prRes)}`);
+    const pr: any = await prRes.json();
+    const srcSha = pr.fromRef?.latestCommit;
+    const dstSha = pr.toRef?.latestCommit;
+    let behindBy: number | null = null;
+    if (srcSha && dstSha) {
+      behindBy = (await this.listCommitsBetween(integration, repository, dstSha, srcSha, 100)).length;
+    }
+    let hasConflicts: boolean | null = null;
+    if (mergeRes.ok) {
+      const m: any = await mergeRes.json();
+      hasConflicts = typeof m.conflicted === 'boolean' ? m.conflicted : null;
+    }
+    return { behindBy, hasConflicts };
+  }
+
+  /**
    * Fetches source file content at a specific commit from Bitbucket repository.
    */
   public static async getRepositoryFile(

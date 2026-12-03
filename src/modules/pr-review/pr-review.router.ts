@@ -58,6 +58,7 @@ prReviewRouter.get('/:sessionId/findings', PrReviewController.getFindings);
 prReviewRouter.get('/:sessionId/criteria', PrReviewController.getCriteria);
 prReviewRouter.get('/:sessionId/tests', PrReviewController.getTests);
 prReviewRouter.get('/:sessionId/history', PrReviewController.getHistory);
+prReviewRouter.get('/:sessionId/branch-status', PrReviewController.getBranchStatus);
 
 // Jira correlation
 prReviewRouter.post('/:sessionId/jira', PrReviewController.linkJira);

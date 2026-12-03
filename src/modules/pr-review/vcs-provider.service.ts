@@ -56,6 +56,119 @@ export class VcsProviderService {
     throw new Error(`Unsupported VCS provider: ${integration.provider}`);
   }
 
+  /**
+   * Commits reachable from includeRef but not from excludeRef (newest first, capped by limit).
+   * Used for "new commits since review" and for "how far behind the destination" checks.
+   */
+  public static async listCommitsBetween(
+    integration: Integration,
+    repository: string,
+    includeRef: string,
+    excludeRef: string,
+    limit = 20
+  ): Promise<Array<{ sha: string; message: string; author: string }>> {
+    if (integration.provider === 'BITBUCKET') {
+      return BitbucketClientService.listCommitsBetween(integration, repository, includeRef, excludeRef, limit);
+    }
+    const token = revealSecretSafe(integration.apiKey);
+    if (!token) throw new Error(`${integration.provider} API token is not configured.`);
+    const config = (integration.config as any) || {};
+
+    if (integration.provider === 'GITHUB') {
+      const apiBase = (config.baseApiUrl || 'https://api.github.com').replace(/\/$/, '');
+      // GitHub three-dot compare: commits in `head` that are not in `base`
+      const res = await vcsFetch(`${apiBase}/repos/${repository}/compare/${excludeRef}...${includeRef}`, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/vnd.github+json',
+          'User-Agent': 'LeadDesk-AiReview/1.0',
+        },
+      });
+      if (!res.ok) throw new Error(`GitHub compare failed (${res.status})`);
+      const data: any = await res.json();
+      return (data.commits || []).slice(-limit).reverse().map((c: any) => ({
+        sha: c.sha || '',
+        message: String(c.commit?.message || '').trim(),
+        author: c.commit?.author?.name || c.author?.login || '',
+      }));
+    }
+
+    if (integration.provider === 'GITLAB') {
+      const baseUrl = (config.baseApiUrl || 'https://gitlab.com').replace(/\/$/, '');
+      const res = await vcsFetch(
+        `${baseUrl}/api/v4/projects/${encodeURIComponent(repository)}/repository/compare?from=${encodeURIComponent(excludeRef)}&to=${encodeURIComponent(includeRef)}`,
+        { headers: { 'PRIVATE-TOKEN': token } }
+      );
+      if (!res.ok) throw new Error(`GitLab compare failed (${res.status})`);
+      const data: any = await res.json();
+      return (data.commits || []).slice(0, limit).map((c: any) => ({
+        sha: c.id || '',
+        message: String(c.message || c.title || '').trim(),
+        author: c.author_name || '',
+      }));
+    }
+
+    throw new Error(`Unsupported VCS provider: ${integration.provider}`);
+  }
+
+  /**
+   * Freshness of the PR source branch against its destination, checked live before merging or reviewing.
+   * behindBy/hasConflicts are null when the provider cannot answer.
+   */
+  public static async getBranchFreshness(
+    integration: Integration,
+    repository: string,
+    prNumber: number
+  ): Promise<{ behindBy: number | null; hasConflicts: boolean | null }> {
+    if (integration.provider === 'BITBUCKET') {
+      return BitbucketClientService.getBranchFreshness(integration, repository, prNumber);
+    }
+    const token = revealSecretSafe(integration.apiKey);
+    if (!token) throw new Error(`${integration.provider} API token is not configured.`);
+    const config = (integration.config as any) || {};
+
+    if (integration.provider === 'GITHUB') {
+      const apiBase = (config.baseApiUrl || 'https://api.github.com').replace(/\/$/, '');
+      const headers = {
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/vnd.github+json',
+        'User-Agent': 'LeadDesk-AiReview/1.0',
+      };
+      const prRes = await vcsFetch(`${apiBase}/repos/${repository}/pulls/${prNumber}`, { headers });
+      if (!prRes.ok) throw new Error(`GitHub PR check failed (${prRes.status})`);
+      const pr: any = await prRes.json();
+
+      let behindBy: number | null = null;
+      if (pr.base?.sha && pr.head?.sha) {
+        const cmp = await vcsFetch(`${apiBase}/repos/${repository}/compare/${pr.base.sha}...${pr.head.sha}`, { headers });
+        if (cmp.ok) {
+          const data: any = await cmp.json();
+          behindBy = Number(data.behind_by ?? 0);
+        }
+      }
+      // mergeable is null while GitHub is still computing it; mergeable_state 'dirty' means conflicts
+      const hasConflicts =
+        pr.mergeable_state === 'dirty' || pr.mergeable === false ? true : pr.mergeable === true ? false : null;
+      return { behindBy, hasConflicts };
+    }
+
+    if (integration.provider === 'GITLAB') {
+      const baseUrl = (config.baseApiUrl || 'https://gitlab.com').replace(/\/$/, '');
+      const res = await vcsFetch(
+        `${baseUrl}/api/v4/projects/${encodeURIComponent(repository)}/merge_requests/${prNumber}`,
+        { headers: { 'PRIVATE-TOKEN': token } }
+      );
+      if (!res.ok) throw new Error(`GitLab MR check failed (${res.status})`);
+      const mr: any = await res.json();
+      return {
+        behindBy: typeof mr.diverged_commits_count === 'number' ? mr.diverged_commits_count : null,
+        hasConflicts: typeof mr.has_conflicts === 'boolean' ? mr.has_conflicts : null,
+      };
+    }
+
+    throw new Error(`Unsupported VCS provider: ${integration.provider}`);
+  }
+
   public static async getPullRequestHeadState(
     integration: Integration,
     repository: string,

@@ -132,6 +132,11 @@ export class GithubWatchdogService {
         await PrReviewOrchestratorService.closeOutSessionForClosedPr(record.id, status).catch(() => false);
       }
 
+      await PrReviewOrchestratorService.notifyPrUpdatedAfterReview({
+        prWatchId: record.id,
+        headCommitSha: pr.head?.sha,
+      }).catch(() => false);
+
       if (options?.triggerAiReview && status === 'OPEN' && ['opened', 'synchronize', 'reopened'].includes(action)) {
         PrReviewOrchestratorService.handleBitbucketWebhookTrigger({
           orgId,
@@ -270,6 +275,11 @@ export class GithubWatchdogService {
         await PrReviewOrchestratorService.closeOutSessionForClosedPr(record.id, status).catch(() => false);
       }
 
+      await PrReviewOrchestratorService.notifyPrUpdatedAfterReview({
+        prWatchId: record.id,
+        headCommitSha: mr.last_commit?.id,
+      }).catch(() => false);
+
       if (options?.triggerAiReview && status === 'OPEN' && ['open', 'update', 'reopen'].includes(String(mr.action || '').toLowerCase())) {
         PrReviewOrchestratorService.handleBitbucketWebhookTrigger({
           orgId,
@@ -379,6 +389,18 @@ export class GithubWatchdogService {
 
       if (status === 'MERGED' || status === 'CLOSED') {
         await PrReviewOrchestratorService.closeOutSessionForClosedPr(record.id, status).catch(() => false);
+      }
+
+      await PrReviewOrchestratorService.notifyPrUpdatedAfterReview({
+        prWatchId: record.id,
+        headCommitSha: pr.source?.commit?.hash,
+      }).catch(() => false);
+
+      if (eventType === 'pullrequest:comment_resolved') {
+        await PrReviewOrchestratorService.notifyReviewCommentResolved({
+          prWatchId: record.id,
+          commentId: payload.comment?.id,
+        }).catch(() => false);
       }
 
       if (options?.triggerAiReview && status === 'OPEN') {
@@ -708,6 +730,7 @@ export class GithubWatchdogService {
         work_in_progress: !!mr.draft || !!mr.work_in_progress,
         created_at: mr.created_at,
         updated_at: mr.updated_at,
+        last_commit: { id: mr.sha || mr.last_commit?.id },
       },
     };
   }

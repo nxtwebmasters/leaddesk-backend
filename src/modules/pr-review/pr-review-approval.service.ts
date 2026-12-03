@@ -423,6 +423,24 @@ export class PrReviewApprovalService {
           `Cannot merge: ${blockingFindings} open Critical/High finding(s) remain. Resolve or dismiss them, or approve without merging.`
         );
       }
+
+      // Branch must be up to date with its destination and free of conflicts, verified live
+      const freshness = await VcsProviderService.getBranchFreshness(
+        session.integration,
+        session.repository,
+        session.prNumber
+      );
+      if (freshness.behindBy === null) {
+        throw new Error('Cannot merge: could not verify that the branch is up to date with the destination. Try again shortly.');
+      }
+      if (freshness.behindBy > 0) {
+        throw new Error(
+          `Cannot merge: the source branch is ${freshness.behindBy}${freshness.behindBy >= 100 ? '+' : ''} commit(s) behind the destination. Update the branch on ${session.integration.provider}, then re-run the AI review before approving.`
+        );
+      }
+      if (freshness.hasConflicts === true) {
+        throw new Error('Cannot merge: the branch has merge conflicts with the destination. Resolve them on the provider first.');
+      }
     }
 
     // Determine exact comments to publish

@@ -514,6 +514,29 @@ export class PrReviewController {
     }
   }
 
+  // Live branch freshness (behind destination / conflicts) for the review workspace
+  public static async getBranchStatus(req: Request, res: Response) {
+    try {
+      const orgId = req.orgId || (req.headers['x-org-id'] as string);
+      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing organization context', 400);
+
+      const session = await prisma.aiPrReviewSession.findFirst({
+        where: { id: req.params.sessionId, orgId },
+        include: { integration: true },
+      });
+      if (!session) return sendError(res, 'NOT_FOUND', 'Review session not found', 404);
+
+      const freshness = await VcsProviderService.getBranchFreshness(
+        session.integration,
+        session.repository,
+        session.prNumber
+      );
+      return sendSuccess(res, { ...freshness, checkedAt: new Date().toISOString() });
+    } catch (err: any) {
+      return sendError(res, 'INTERNAL_ERROR', err.message || 'Failed to check branch status', 500);
+    }
+  }
+
   public static async getHistory(req: Request, res: Response) {
     try {
       const orgId = req.orgId || (req.headers['x-org-id'] as string);

@@ -911,6 +911,156 @@ export class PrReviewOrchestratorService {
   }
 
   /**
+   * Resolves who should hear about developer activity on a reviewed PR: the reviewer who published
+   * the review, else the session creator, else an org owner/admin.
+   */
+  private static async resolveReviewerUserId(session: {
+    orgId: string;
+    publishedById: string | null;
+    createdById: string | null;
+  }): Promise<string | null> {
+    if (session.publishedById) return session.publishedById;
+    if (session.createdById) return session.createdById;
+    const owner = await prisma.orgMembership.findFirst({
+      where: { orgId: session.orgId, isActive: true, role: { in: ['OWNER', 'ORG_ADMIN'] } },
+      select: { userId: true },
+    });
+    return owner?.userId || null;
+  }
+
+  /**
+   * Notify-only: when the developer pushes new commits to an OPEN PR whose review was already
+   * published, tell the reviewer to re-review. Does NOT queue a re-review. Idempotent per commit,
+   * because both the webhook and the pull sync can report the same push.
+   */
+  public static async notifyPrUpdatedAfterReview(params: {
+    prWatchId: string;
+    headCommitSha?: string | null;
+  }): Promise<boolean> {
+    const headCommitSha = (params.headCommitSha || '').toLowerCase();
+    if (!headCommitSha) return false;
+
+    const session = await prisma.aiPrReviewSession.findUnique({
+      where: { pullRequestWatchId: params.prWatchId },
+      include: { pullRequestWatch: true, integration: true },
+    });
+    if (!session || session.status !== 'PUBLISHED' || !session.headCommitSha) return false;
+    if (session.pullRequestWatch.status !== 'OPEN') return false;
+
+    // Providers may report abbreviated hashes (e.g. 12 chars), so compare by prefix
+    const reviewedSha = session.headCommitSha.toLowerCase();
+    if (reviewedSha.startsWith(headCommitSha) || headCommitSha.startsWith(reviewedSha)) return false;
+
+    const shortSha = headCommitSha.slice(0, 12);
+    const alreadyReported = await prisma.aiPrReviewAuditLog.findFirst({
+      where: {
+        sessionId: session.id,
+        action: 'PR_UPDATED_AFTER_REVIEW',
+        details: { path: ['shortSha'], equals: shortSha },
+      },
+      select: { id: true },
+    });
+    if (alreadyReported) return false;
+
+    await prisma.aiPrReviewAuditLog.create({
+      data: {
+        orgId: session.orgId,
+        sessionId: session.id,
+        actorId: null,
+        action: 'PR_UPDATED_AFTER_REVIEW',
+        details: {
+          shortSha,
+          reviewedCommitSha: session.headCommitSha,
+          humanDecision: session.humanDecision,
+        },
+      },
+    });
+
+    // Say what changed: the commits pushed since the reviewed head (generic text if the provider can't answer)
+    const newCommits = await VcsProviderService.listCommitsBetween(
+      session.integration,
+      session.repository,
+      headCommitSha,
+      reviewedSha,
+      5
+    ).catch(() => null);
+    const changeSummary = newCommits?.length
+      ? `${newCommits.length} new commit(s): ${newCommits
+          .map((c) => `"${c.message.split('\n')[0].slice(0, 90)}" (${c.author || 'unknown'})`)
+          .join('; ')}.`
+      : `New commits pushed (${shortSha.slice(0, 8)}).`;
+
+    const reviewerId = await this.resolveReviewerUserId(session);
+    if (reviewerId) {
+      const afterChangeRequest = session.humanDecision === 'REQUEST_CHANGES';
+      await NotificationsService.sendToUser(reviewerId, {
+        title: `New commits on reviewed PR: ${session.repository} #${session.prNumber}`,
+        body: `${changeSummary} ${afterChangeRequest ? 'Re-run the AI review to verify the fixes.' : 'Re-run the AI review before approving or merging.'}`,
+        type: 'GENERAL',
+        actionUrl: `/integrations/pr-reviews/${params.prWatchId}`,
+      }).catch(() => { });
+    }
+    return true;
+  }
+
+  /**
+   * Notify-only: the developer marked one of LeadDesk's published review comments as resolved on
+   * the provider. Further resolutions within 10 minutes are logged without another alert.
+   */
+  public static async notifyReviewCommentResolved(params: {
+    prWatchId: string;
+    commentId?: string | number | null;
+  }): Promise<boolean> {
+    if (params.commentId === undefined || params.commentId === null) return false;
+
+    const session = await prisma.aiPrReviewSession.findUnique({
+      where: { pullRequestWatchId: params.prWatchId },
+      include: { pullRequestWatch: true },
+    });
+    if (!session || session.pullRequestWatch.status !== 'OPEN') return false;
+
+    const comment = await prisma.aiPrReviewComment.findFirst({
+      where: { sessionId: session.id, bitbucketCommentId: String(params.commentId) },
+      select: { filePath: true, lineNumber: true, editedBody: true },
+    });
+    if (!comment) return false; // not one of LeadDesk's published comments
+
+    const recentlyNotified = await prisma.aiPrReviewAuditLog.findFirst({
+      where: {
+        sessionId: session.id,
+        action: 'REVIEW_COMMENT_RESOLVED_BY_DEV',
+        createdAt: { gte: new Date(Date.now() - 10 * 60 * 1000) },
+      },
+      select: { id: true },
+    });
+
+    const location = comment.filePath
+      ? `${comment.filePath}${comment.lineNumber ? `:${comment.lineNumber}` : ''}`
+      : null;
+    await prisma.aiPrReviewAuditLog.create({
+      data: {
+        orgId: session.orgId,
+        sessionId: session.id,
+        actorId: null,
+        action: 'REVIEW_COMMENT_RESOLVED_BY_DEV',
+        details: { commentId: String(params.commentId), location },
+      },
+    });
+    if (recentlyNotified) return true;
+
+    const reviewerId = await this.resolveReviewerUserId(session);
+    if (reviewerId) {
+      await NotificationsService.sendToUser(reviewerId, {
+        title: `Review comment resolved: ${session.repository} #${session.prNumber}`,
+        body: `${location ? `On ${location}` : 'On a general comment'}, the developer marked this review comment resolved: "${comment.editedBody.replace(/\s+/g, ' ').slice(0, 200)}"`,
+        type: 'GENERAL',
+        actionUrl: `/integrations/pr-reviews/${params.prWatchId}`,
+      }).catch(() => { });
+    }
+    return true;
+  }
+
+  /**
    * Webhook hook: triggers a new AI review iteration when a PR/MR is opened or updated
    * with a new commit SHA (idempotent per commit SHA).
    */
@@ -941,6 +1091,10 @@ export class PrReviewOrchestratorService {
     const existingSession = await prisma.aiPrReviewSession.findUnique({
       where: { pullRequestWatchId: prWatchId },
     });
+
+    // Reviewer opted for notify-only once a review is published: new commits notify
+    // (see notifyPrUpdatedAfterReview) instead of auto-queuing a re-review.
+    if (existingSession?.status === 'PUBLISHED' && existingSession.currentIterationNumber > 0) return;
 
     if (
       existingSession &&
