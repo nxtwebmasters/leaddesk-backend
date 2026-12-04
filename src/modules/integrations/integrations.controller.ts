@@ -1,6 +1,6 @@
 import { Request, Response } from 'express';
 import { IntegrationsService } from './integrations.service';
-import { createIntegrationSchema, updateIntegrationSchema } from './integrations.types';
+import { createIntegrationSchema, pullRequestIdsSchema, updateIntegrationSchema } from './integrations.types';
 import { sendSuccess, sendError } from '../../common/response';
 
 export class IntegrationsController {
@@ -159,6 +159,7 @@ export class IntegrationsController {
       const provider = req.query.provider as string | undefined;
       const author = req.query.author as string | undefined;
       const search = req.query.search as string | undefined;
+      const archived = req.query.archived === 'true';
       // ai_generated_code: optional page size, clamped to 1..1000 (service default stays 250)
       const rawLimit = Number(req.query.limit);
       const limit = Number.isInteger(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 1000) : undefined;
@@ -171,10 +172,48 @@ export class IntegrationsController {
         author,
         search,
         limit,
+        archived,
       });
       return sendSuccess(res, { pullRequests });
     } catch (err: any) {
       return sendError(res, 'INTERNAL_ERROR', err.message || 'Failed to list pull requests', 500);
+    }
+  }
+
+  /**
+   * Archive pull requests (org-wide) so only PRs that need attention stay in the main list
+   */
+  public static async archivePullRequests(req: Request, res: Response) {
+    try {
+      const orgId = req.headers['x-org-id'] as string;
+      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing x-org-id header', 400);
+
+      const parsed = pullRequestIdsSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return sendError(res, 'VALIDATION_ERROR', parsed.error.errors[0]?.message || 'Invalid pull request ids', 400);
+      }
+
+      const result = await IntegrationsService.archivePullRequests(orgId, req.user?.userId ?? null, parsed.data.ids);
+      return sendSuccess(res, result);
+    } catch (err: any) {
+      return sendError(res, 'INTERNAL_ERROR', err.message || 'Failed to archive pull requests', 500);
+    }
+  }
+
+  public static async restorePullRequests(req: Request, res: Response) {
+    try {
+      const orgId = req.headers['x-org-id'] as string;
+      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing x-org-id header', 400);
+
+      const parsed = pullRequestIdsSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return sendError(res, 'VALIDATION_ERROR', parsed.error.errors[0]?.message || 'Invalid pull request ids', 400);
+      }
+
+      const result = await IntegrationsService.restorePullRequests(orgId, parsed.data.ids);
+      return sendSuccess(res, result);
+    } catch (err: any) {
+      return sendError(res, 'INTERNAL_ERROR', err.message || 'Failed to restore pull requests', 500);
     }
   }
 

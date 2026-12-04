@@ -3,6 +3,7 @@ import bcrypt from 'bcryptjs';
 import dotenv from 'dotenv';
 import { backfillTenants } from './backfill-tenants';
 import { backfillAiProviderDefaults } from './backfill-ai-provider-defaults';
+import { backfillPrFollowUpLinks } from './backfill-pr-followup-links';
 
 dotenv.config();
 
@@ -40,6 +41,7 @@ async function main() {
 
   await backfillTenants(prisma);
   await backfillAiProviderDefaults(prisma);
+  await backfillPrFollowUpLinks(prisma);
 }
 
 main()

@@ -8,12 +8,14 @@ import {
   resolveBitbucketBaseUrl,
 } from './integrations.types';
 import { GithubWatchdogService } from './github-watchdog.service';
+import { PrFollowUpLifecycleService } from './pr-followup-lifecycle.service';
 import { JiraLinearSyncService } from './jira-linear-sync.service';
 import { SlackTeamsService } from './slack-teams.service';
 import { IntakeIngestService, canIngest } from '../intake/intake-ingest.service';
 import { IntakeStatusSyncService } from '../intake/intake-status-sync.service';
 import { buildConnectorContext, connectorFetch } from '../intake/connectors/connector.utils';
 import { getSourceConnector } from '../intake/connectors';
+import { readServerInfo } from '../intake/connectors/jira/jira-client';
 
 function revealSecretSafe(raw?: string | null): string | null {
   if (!raw) return null;
@@ -285,15 +287,20 @@ export class IntegrationsService {
       const authHeader = config.apiEmail
         ? `Basic ${Buffer.from(`${config.apiEmail}:${apiKey}`).toString('base64')}`
         : `Bearer ${apiKey}`;
-      const res = await fetchExternal(`${baseUrl}/rest/api/3/myself`, {
+      // Cloud and Data Center expose different API versions; detect which one this site is
+      const info = await readServerInfo(buildConnectorContext(integration)).catch(() => null);
+      const apiVersion = info?.flavor === 'DATA_CENTER' ? 2 : 3;
+      const res = await fetchExternal(`${baseUrl}/rest/api/${apiVersion}/myself`, {
         headers: { Authorization: authHeader, Accept: 'application/json' },
       }, 'Jira');
       if (!res.ok) throw new Error(`Jira authentication failed (HTTP ${res.status})`);
       const user: any = await res.json();
+      const who = user.displayName || user.emailAddress || user.name;
+      const site = info ? `Jira ${info.flavor === 'DATA_CENTER' ? 'Data Center' : 'Cloud'}${info.version ? ' ' + info.version : ''}` : 'Jira';
       return {
         ok: true,
-        identity: user.displayName || user.emailAddress,
-        message: `Connected to Jira as ${user.displayName || user.emailAddress}`,
+        identity: who,
+        message: `Connected to ${site} as ${who}`,
       };
     }
 
@@ -543,7 +550,11 @@ export class IntegrationsService {
             integration.orgId,
             eventType,
             payload,
-            { triggerAiReview: !String(deliveryId).startsWith('sim_') }
+            {
+              triggerAiReview: !String(deliveryId).startsWith('sim_'),
+              // Real inbound activity brings an archived PR back to the main list
+              restoreArchived: !String(deliveryId).startsWith('sim_'),
+            }
           );
           break;
 
@@ -816,9 +827,11 @@ export class IntegrationsService {
       author?: string;
       search?: string;
       limit?: number;
+      archived?: boolean;
     }
   ) {
-    const where: any = { orgId };
+    // Archived PRs stay out of the default list; archived=true returns only the archive
+    const where: any = { orgId, archivedAt: filter?.archived ? { not: null } : null };
 
     if (filter?.status) where.status = filter.status;
     if (filter?.isStalled !== undefined) where.isStalled = filter.isStalled;
@@ -861,6 +874,33 @@ export class IntegrationsService {
       orderBy: [{ isStalled: 'desc' }, { openedAt: 'desc' }],
       take: filter?.limit ?? 250,
     });
+  }
+
+  /** Moves PRs into the archive (org-wide). Already archived PRs keep their original archive time. */
+  public static async archivePullRequests(orgId: string, userId: string | null, ids: string[]) {
+    // Resolve the targets inside this org first so another org's PR ids can never be touched
+    const targets = await prisma.pullRequestWatch.findMany({
+      where: { orgId, id: { in: ids }, archivedAt: null },
+      select: { id: true },
+    });
+    const targetIds = targets.map((t) => t.id);
+    if (!targetIds.length) return { archived: 0 };
+
+    // isStalled is cleared so that a restored PR that is still overdue is re-flagged by the next SLA scan
+    const result = await prisma.pullRequestWatch.updateMany({
+      where: { orgId, id: { in: targetIds }, archivedAt: null },
+      data: { archivedAt: new Date(), archivedByUserId: userId, isStalled: false },
+    });
+    await PrFollowUpLifecycleService.resolveForPrs(targetIds, 'ARCHIVED').catch(() => undefined);
+    return { archived: result.count };
+  }
+
+  public static async restorePullRequests(orgId: string, ids: string[]) {
+    const result = await prisma.pullRequestWatch.updateMany({
+      where: { orgId, id: { in: ids }, archivedAt: { not: null } },
+      data: { archivedAt: null, archivedByUserId: null },
+    });
+    return { restored: result.count };
   }
 
   public static async getPrWatchdogStats(orgId: string): Promise<PrWatchdogStats> {

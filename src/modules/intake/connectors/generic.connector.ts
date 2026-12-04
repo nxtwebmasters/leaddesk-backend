@@ -119,6 +119,17 @@ export const genericSourceConnector: SourceConnector = {
     const cfg = connectorConfig(ctx);
     return mapItems(extractItems(payload, cfg.webhook?.itemsPath), cfg.webhook?.mapping || CANONICAL_MAPPING);
   },
+
+  attachmentHeaders(ctx, url) {
+    // Only send the tool's credentials to the tool's own host
+    const cfg = connectorConfig(ctx);
+    try {
+      if (!cfg.source?.url || new URL(url).origin !== new URL(cfg.source.url).origin) return {};
+      return authHeaders(ctx, cfg);
+    } catch {
+      return {};
+    }
+  },
 };
 
 function renderTemplate(node: unknown, vars: Record<string, unknown>): unknown {

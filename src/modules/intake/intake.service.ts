@@ -2,7 +2,8 @@ import { Integration, IntakeTriageStatus, Prisma } from '@prisma/client';
 import { prisma } from '../../common/prisma';
 import { AuditService } from '../compliance/audit.service';
 import { getTargetConnector } from './connectors';
-import { ConversionSettings } from './connectors/connector.types';
+import { ConversionSettings, targetCapabilities } from './connectors/connector.types';
+import { IntakeTargetActionsService } from './intake-target-actions.service';
 import { buildConnectorContext } from './connectors/connector.utils';
 import { IntakeIngestService, canConvertTo, canIngest, hasIntakeRole } from './intake-ingest.service';
 import { IntakeStatusSyncService } from './intake-status-sync.service';
@@ -36,6 +37,8 @@ const ITEM_SELECT = {
       targetStatus: true,
       targetProjectKey: true,
       sprintName: true,
+      statusSyncEnabled: true,
+      notifySourceEnabled: true,
       createdAt: true,
       targetIntegration: { select: { id: true, name: true, provider: true } },
     },
@@ -70,6 +73,10 @@ export class IntakeService {
       lastSyncAt: i.lastSyncAt,
       isSource: canIngest(i),
       isTarget: canConvertTo(i),
+      // Which guided steps this target supports (Jira: all of them)
+      capabilities: canConvertTo(i) ? targetCapabilities(getTargetConnector(i.provider)!) : null,
+      // Whether the source tool can be told about converted tickets
+      hasStatusCallback: !!(i.config as any)?.connector?.statusCallback?.url,
     }));
     return withRoles.filter((i) => i.isSource || i.isTarget);
   }
@@ -230,6 +237,11 @@ export class IntakeService {
       profileId?: string;
       settings?: ConversionSettingsInput;
       saveAsProfile?: { name: string; isDefault: boolean };
+      attachments?: Array<{ url: string; mode: 'UPLOAD' | 'LINK' | 'SKIP' }>;
+      comment?: string;
+      relateTo?: { issueKey: string; linkType: string };
+      statusSyncEnabled?: boolean;
+      notifySourceEnabled?: boolean;
     },
     meta: RequestMeta
   ) {
@@ -257,6 +269,16 @@ export class IntakeService {
     }
     const settings: ConversionSettings = { ...profileSettings, ...(input.settings || {}) };
 
+    // Attachment choices: by default every attachment is listed as a link (the original behavior);
+    // the wizard can mark files to upload to the ticket instead, or leave them out
+    const itemAttachments = ((item.attachments as Array<{ name: string; url: string }> | null) || []);
+    const modeByUrl = new Map((input.attachments || []).map((a) => [a.url, a.mode]));
+    const linkedAttachments = itemAttachments.filter((a) => (modeByUrl.get(a.url) ?? 'LINK') === 'LINK');
+    const uploadUrls = itemAttachments.filter((a) => modeByUrl.get(a.url) === 'UPLOAD').map((a) => a.url);
+    if (uploadUrls.length && !connector.addAttachments) {
+      throw new Error('This ticket tool cannot receive uploaded attachments. Choose "link only" instead.');
+    }
+
     // Claim the item so a double click cannot create two tickets
     const previousStatus = item.triageStatus;
     if (previousStatus !== 'CONVERTED') {
@@ -282,7 +304,7 @@ export class IntakeService {
           reporterName: item.reporterName,
           reporterEmail: item.reporterEmail,
           labels: item.labels,
-          attachments: (item.attachments as Array<{ name: string; url: string }> | null) || [],
+          attachments: linkedAttachments,
           sourceName: item.integration.name,
         },
         settings,
@@ -308,6 +330,8 @@ export class IntakeService {
           sprintId: created.sprintId ?? null,
           sprintName: created.sprintName ?? null,
           createdById: meta.userId || null,
+          ...(input.statusSyncEnabled !== undefined ? { statusSyncEnabled: input.statusSyncEnabled } : {}),
+          ...(input.notifySourceEnabled !== undefined ? { notifySourceEnabled: input.notifySourceEnabled } : {}),
         },
       });
     } catch (err: any) {
@@ -322,6 +346,19 @@ export class IntakeService {
         settings: settings as ConversionSettingsInput,
       }).catch((err) => created.warnings.push(`Ticket created, but the profile was not saved: ${err.message}`));
     }
+
+    // Steps the lead accepted in the wizard; each reports on its own and never undoes the ticket
+    const steps =
+      uploadUrls.length || input.comment || input.relateTo
+        ? await IntakeTargetActionsService.runPostCreateSteps({
+            t: { integration: target, connector, ctx: buildConnectorContext(target) },
+            ticketKey: created.key,
+            sourceItem: { integrationId: item.integrationId, attachments: itemAttachments },
+            uploadUrls,
+            comment: input.comment,
+            relateTo: input.relateTo,
+          })
+        : [];
 
     await AuditService.log({
       orgId,
@@ -338,11 +375,13 @@ export class IntakeService {
         targetKey: created.key,
         projectKey: link.targetProjectKey,
         sprint: created.sprintName,
+        steps: steps.map((s) => `${s.step}:${s.status}`),
+        fieldsSet: Object.keys(settings.fields || {}),
       },
     }).catch(() => undefined);
 
     await IntakeStatusSyncService.notifyConverted(link.id);
 
-    return { link, item: await this.getItem(orgId, item.id), warnings: created.warnings };
+    return { link, item: await this.getItem(orgId, item.id), warnings: created.warnings, steps };
   }
 }

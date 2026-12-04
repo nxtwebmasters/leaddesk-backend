@@ -2,12 +2,21 @@ import { Request, Response } from 'express';
 import { sendError, sendSuccess } from '../../common/response';
 import { IntakeService } from './intake.service';
 import { IntakeStatusSyncService } from './intake-status-sync.service';
+import { IntakeTargetActionsService } from './intake-target-actions.service';
 import {
   convertItemSchema,
   createProfileSchema,
+  duplicateCheckSchema,
+  linkAttachmentsSchema,
+  linkCommentSchema,
+  linkExistingSchema,
+  linkSyncSchema,
+  linkTransitionSchema,
   listItemsQuerySchema,
   syncSourceSchema,
+  targetFieldsQuerySchema,
   targetOptionsQuerySchema,
+  targetUsersQuerySchema,
   updateProfileSchema,
 } from './intake.types';
 
@@ -107,6 +116,122 @@ export class IntakeController {
       if (!parsed.success) return invalid(res, parsed.error);
       const { kind, ...params } = parsed.data;
       return sendSuccess(res, { options: await IntakeService.listTargetOptions(orgOf(req), req.params.id, kind, params) });
+    } catch (err: any) {
+      return fail(res, err);
+    }
+  }
+
+  // ---------- Guided conversion: read-only lookups ----------
+
+  public static async listTargetFields(req: Request, res: Response) {
+    try {
+      const parsed = targetFieldsQuerySchema.safeParse(req.query);
+      if (!parsed.success) return invalid(res, parsed.error);
+      return sendSuccess(res, { fields: await IntakeTargetActionsService.listFields(orgOf(req), req.params.id, parsed.data) });
+    } catch (err: any) {
+      return fail(res, err);
+    }
+  }
+
+  public static async searchTargetUsers(req: Request, res: Response) {
+    try {
+      const parsed = targetUsersQuerySchema.safeParse(req.query);
+      if (!parsed.success) return invalid(res, parsed.error);
+      const users = await IntakeTargetActionsService.searchUsers(orgOf(req), req.params.id, {
+        projectKey: parsed.data.projectKey,
+        query: parsed.data.q,
+      });
+      return sendSuccess(res, { users });
+    } catch (err: any) {
+      return fail(res, err);
+    }
+  }
+
+  public static async listTargetLinkTypes(req: Request, res: Response) {
+    try {
+      return sendSuccess(res, { linkTypes: await IntakeTargetActionsService.listLinkTypes(orgOf(req), req.params.id) });
+    } catch (err: any) {
+      return fail(res, err);
+    }
+  }
+
+  public static async checkDuplicates(req: Request, res: Response) {
+    try {
+      const parsed = duplicateCheckSchema.safeParse(req.body);
+      if (!parsed.success) return invalid(res, parsed.error);
+      return sendSuccess(res, {
+        candidates: await IntakeTargetActionsService.checkDuplicates(orgOf(req), req.params.id, parsed.data),
+      });
+    } catch (err: any) {
+      return fail(res, err);
+    }
+  }
+
+  // ---------- Guided conversion: writes (each one explicit and audited) ----------
+
+  public static async linkExisting(req: Request, res: Response) {
+    try {
+      const parsed = linkExistingSchema.safeParse(req.body);
+      if (!parsed.success) return invalid(res, parsed.error);
+      const orgId = orgOf(req);
+      const { link, steps } = await IntakeTargetActionsService.linkExisting(orgId, req.params.id, parsed.data, metaOf(req));
+      return sendSuccess(res, { link, steps, item: await IntakeService.getItem(orgId, req.params.id) }, undefined, 201);
+    } catch (err: any) {
+      return fail(res, err);
+    }
+  }
+
+  public static async listLinkComments(req: Request, res: Response) {
+    try {
+      return sendSuccess(res, { comments: await IntakeTargetActionsService.listLinkComments(orgOf(req), req.params.id) });
+    } catch (err: any) {
+      return fail(res, err);
+    }
+  }
+
+  public static async addLinkComment(req: Request, res: Response) {
+    try {
+      const parsed = linkCommentSchema.safeParse(req.body);
+      if (!parsed.success) return invalid(res, parsed.error);
+      return sendSuccess(res, await IntakeTargetActionsService.addLinkComment(orgOf(req), req.params.id, parsed.data.text, metaOf(req)), undefined, 201);
+    } catch (err: any) {
+      return fail(res, err);
+    }
+  }
+
+  public static async listLinkTransitions(req: Request, res: Response) {
+    try {
+      return sendSuccess(res, { transitions: await IntakeTargetActionsService.listLinkTransitions(orgOf(req), req.params.id) });
+    } catch (err: any) {
+      return fail(res, err);
+    }
+  }
+
+  public static async transitionLink(req: Request, res: Response) {
+    try {
+      const parsed = linkTransitionSchema.safeParse(req.body);
+      if (!parsed.success) return invalid(res, parsed.error);
+      return sendSuccess(res, await IntakeTargetActionsService.transitionLink(orgOf(req), req.params.id, parsed.data, metaOf(req)));
+    } catch (err: any) {
+      return fail(res, err);
+    }
+  }
+
+  public static async uploadLinkAttachments(req: Request, res: Response) {
+    try {
+      const parsed = linkAttachmentsSchema.safeParse(req.body);
+      if (!parsed.success) return invalid(res, parsed.error);
+      return sendSuccess(res, await IntakeTargetActionsService.uploadLinkAttachments(orgOf(req), req.params.id, parsed.data.urls, metaOf(req)));
+    } catch (err: any) {
+      return fail(res, err);
+    }
+  }
+
+  public static async setLinkSync(req: Request, res: Response) {
+    try {
+      const parsed = linkSyncSchema.safeParse(req.body);
+      if (!parsed.success) return invalid(res, parsed.error);
+      return sendSuccess(res, await IntakeTargetActionsService.setLinkSync(orgOf(req), req.params.id, parsed.data, metaOf(req)));
     } catch (err: any) {
       return fail(res, err);
     }

@@ -109,4 +109,6 @@ export interface SendNotificationPayload {
   urgent?: boolean;
   forceChannels?: NotificationTestChannel[];
   data?: Record<string, any>;
+  /** Links an in-app alert to a PR so it can be marked read when the PR is acted on */
+  pullRequestWatchId?: string;
 }

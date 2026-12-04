@@ -301,7 +301,11 @@ model FollowUp {
   meetingId       String?        @db.Uuid
   meeting         Meeting?       @relation(fields: [meetingId], references: [id], onDelete: SetNull)
 
+  // Set on auto-created PR review SLA follow-ups so they can be closed when the PR is acted on
+  pullRequestWatchId String?     @db.Uuid
+
   @@index([userId, status, nextFollowUpAt])
+  @@index([pullRequestWatchId])
   @@map("follow_ups")
 }
 
@@ -549,10 +553,14 @@ model AppNotification {
   actionUrl String?
   createdAt DateTime @default(now())
 
+  // Set on PR review SLA alerts so they can be marked read when the PR is acted on
+  pullRequestWatchId String? @db.Uuid
+
   userId    String   @db.Uuid
   user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId, isRead, createdAt])
+  @@index([pullRequestWatchId])
   @@map("app_notifications")
 }
 
@@ -958,6 +966,8 @@ model PullRequestWatch {
   isStalled            Boolean             @default(false)
   slaBreachedAt        DateTime?
   lastActivityAt       DateTime            @default(now())
+  archivedAt           DateTime?           // set when a lead archives the PR; cleared on restore or new activity
+  archivedByUserId     String?             @db.Uuid
   createdAt            DateTime            @default(now())
   updatedAt            DateTime            @updatedAt
 
@@ -972,6 +982,7 @@ model PullRequestWatch {
   @@unique([integrationId, repository, prNumber])
   @@index([orgId, status, isStalled])
   @@index([orgId, openedAt])
+  @@index([orgId, archivedAt])
   @@map("pull_request_watches")
 }
 
@@ -1044,6 +1055,8 @@ model IntakeLink {
   targetProjectKey    String?
   sprintId            String?
   sprintName          String?
+  statusSyncEnabled   Boolean     @default(true)  // lead can reject keeping the ticket status in sync
+  notifySourceEnabled Boolean     @default(true)  // lead can reject telling the source tool about the ticket
   lastSyncedAt        DateTime    @default(now())
   createdAt           DateTime    @default(now())
 

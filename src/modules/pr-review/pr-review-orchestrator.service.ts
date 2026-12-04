@@ -1,6 +1,7 @@
 import { AiReviewSessionStatus, Integration, PullRequestWatch } from '@prisma/client';
 import { prisma } from '../../common/prisma';
 import { NotificationsService } from '../notifications/notifications.service';
+import { PrFollowUpLifecycleService } from '../integrations/pr-followup-lifecycle.service';
 import { AiReviewAgentsService } from './ai-review-agents.service';
 import { ContextIntelligenceService } from './context-intelligence.service';
 import { evaluateReviewDecision } from './decision-engine.service';
@@ -932,6 +933,7 @@ export class PrReviewOrchestratorService {
       },
     });
     await this.closeOutSessionForClosedPr(watch.id, next);
+    await PrFollowUpLifecycleService.resolveForPr(watch.id, next).catch(() => 0);
     return next;
   }
 

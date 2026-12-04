@@ -12,6 +12,7 @@ type LinkWithRefs = {
   targetStatus: string | null;
   targetProjectKey: string | null;
   sprintName: string | null;
+  notifySourceEnabled: boolean;
   intakeItem: { externalId: string; externalKey: string | null; integration: Integration };
 };
 
@@ -23,6 +24,8 @@ export class IntakeStatusSyncService {
    * Sent only when the source integration defines connector.statusCallback.url. Best effort.
    */
   public static async notifySource(link: LinkWithRefs, event: 'converted' | 'status_changed'): Promise<void> {
+    // The lead can reject telling the source tool about this ticket
+    if (!link.notifySourceEnabled) return;
     const source = link.intakeItem.integration;
     const callback = (source.config as any)?.connector?.statusCallback as
       | { url?: string; headers?: Record<string, string> }
@@ -68,6 +71,7 @@ export class IntakeStatusSyncService {
         targetStatus: true,
         targetProjectKey: true,
         sprintName: true,
+        notifySourceEnabled: true,
         intakeItem: { select: { externalId: true, externalKey: true, integration: true } },
       },
     });
@@ -109,7 +113,7 @@ export class IntakeStatusSyncService {
     const status = payload?.issue?.fields?.status?.name;
     if (!key || !status) return 0;
     const links = await prisma.intakeLink.findMany({
-      where: { targetIntegrationId: integration.id, targetKey: String(key) },
+      where: { targetIntegrationId: integration.id, targetKey: String(key), statusSyncEnabled: true },
       select: { id: true },
     });
     let changed = 0;
@@ -123,7 +127,7 @@ export class IntakeStatusSyncService {
     if (!connector || !canConvertTo(integration)) return 0;
     const ctx = buildConnectorContext(integration);
     const links = await prisma.intakeLink.findMany({
-      where: { targetIntegrationId: integration.id },
+      where: { targetIntegrationId: integration.id, statusSyncEnabled: true },
       orderBy: { lastSyncedAt: 'asc' },
       take: REFRESH_BATCH,
       select: { id: true, targetKey: true },

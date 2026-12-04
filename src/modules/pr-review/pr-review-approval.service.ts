@@ -3,6 +3,7 @@ import { prisma } from '../../common/prisma';
 import { AuditService } from '../compliance/audit.service';
 import { PrReviewOrchestratorService } from './pr-review-orchestrator.service';
 import { VcsProviderService } from './vcs-provider.service';
+import { PrFollowUpLifecycleService } from '../integrations/pr-followup-lifecycle.service';
 import {
   FindingSeverityType,
   FindingStatusType,
@@ -606,6 +607,9 @@ export class PrReviewApprovalService {
       }),
     ]);
 
+    // A published review answers the SLA breach: close its follow-up and mark the alert read
+    await PrFollowUpLifecycleService.resolveForPr(session.pullRequestWatchId, 'REVIEWED').catch(() => 0);
+
     await AuditService.log({
       orgId: params.orgId,
       userId: params.userId,
@@ -721,6 +725,7 @@ export class PrReviewApprovalService {
           where: { id: session.pullRequestWatchId },
           data: { status: 'MERGED', mergedAt: now, lastActivityAt: now, isStalled: false },
         });
+        await PrFollowUpLifecycleService.resolveForPr(session.pullRequestWatchId, 'MERGED').catch(() => 0);
       }
       await prisma.aiPrReviewAuditLog.create({
         data: {

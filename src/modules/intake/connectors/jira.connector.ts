@@ -8,41 +8,11 @@ import {
   TargetOption,
   TargetOptionKind,
 } from './connector.types';
-import { coerceItemType, coercePriority, connectorFetch, extractPlainText, toDateOrNull } from './connector.utils';
-
-function jiraBaseUrl(ctx: ConnectorContext): string {
-  const baseUrl = String(ctx.config.baseApiUrl || '').replace(/\/$/, '');
-  if (!baseUrl) throw new Error('Jira Base Site URL is required (e.g. https://company.atlassian.net).');
-  return baseUrl;
-}
-
-function jiraHeaders(ctx: ConnectorContext, json = false): Record<string, string> {
-  if (!ctx.apiKey) throw new Error('Jira API token is not configured on this integration.');
-  const auth = ctx.config.apiEmail
-    ? `Basic ${Buffer.from(`${ctx.config.apiEmail}:${ctx.apiKey}`).toString('base64')}`
-    : `Bearer ${ctx.apiKey}`;
-  return { Authorization: auth, Accept: 'application/json', ...(json ? { 'Content-Type': 'application/json' } : {}) };
-}
-
-async function jiraError(res: Response, action: string): Promise<Error> {
-  let detail = `HTTP ${res.status}`;
-  try {
-    const text = await res.text();
-    try {
-      const json = JSON.parse(text);
-      const parts = [
-        ...(json.errorMessages || []),
-        ...Object.entries(json.errors || {}).map(([k, v]) => `${k}: ${v}`),
-      ];
-      detail = parts.length ? parts.join('; ') : text.slice(0, 300);
-    } catch {
-      detail = text.slice(0, 300) || detail;
-    }
-  } catch {
-    // keep default detail
-  }
-  return new Error(`Jira ${action} failed (${res.status}): ${detail}`);
-}
+import { coerceItemType, coercePriority, extractPlainText, toDateOrNull } from './connector.utils';
+import { jiraBaseUrl, jiraError, jiraHeaders, openJiraSession } from './jira/jira-client';
+import { FieldDescriptor } from './jira/jira-fields';
+import { toRichText, userRef } from './jira/jira-flavor';
+import { buildFieldPayload, fetchCreateFields, fetchIssueStatus, jiraOperations } from './jira/jira-operations';
 
 export function mapJiraIssueToItem(issue: any, baseUrl: string): NormalizedIntakeItem | null {
   if (!issue?.key || !issue?.id) return null;
@@ -81,20 +51,20 @@ const SEARCH_FIELDS = 'summary,description,status,priority,reporter,issuetype,la
 
 export const jiraSourceConnector: SourceConnector = {
   async pull(ctx, since) {
-    const baseUrl = jiraBaseUrl(ctx);
-    const headers = jiraHeaders(ctx);
+    const jira = await openJiraSession(ctx);
+    const baseUrl = jira.base;
+    const headers = jira.headers();
     const baseJql = ctx.config.jqlFilter || 'statusCategory != Done ORDER BY updated DESC';
     const jql = withUpdatedSince(baseJql, since);
+    const query = `jql=${encodeURIComponent(jql)}&maxResults=50&fields=${SEARCH_FIELDS}`;
 
-    let res = await connectorFetch(
-      `${baseUrl}/rest/api/3/search/jql?jql=${encodeURIComponent(jql)}&maxResults=50&fields=${SEARCH_FIELDS}`,
-      { headers }
-    );
-    if (res.status === 404 || res.status === 410) {
-      res = await connectorFetch(
-        `${baseUrl}/rest/api/3/search?jql=${encodeURIComponent(jql)}&maxResults=50&fields=${SEARCH_FIELDS}`,
-        { headers }
-      );
+    // Cloud has the newer search/jql endpoint; Data Center only has the classic search
+    let res =
+      jira.flavor === 'CLOUD'
+        ? await jira.fetch(jira.api(`/search/jql?${query}`), { headers })
+        : await jira.fetch(jira.api(`/search?${query}`), { headers });
+    if (jira.flavor === 'CLOUD' && (res.status === 404 || res.status === 410)) {
+      res = await jira.fetch(jira.api(`/search?${query}`), { headers });
     }
     if (!res.ok) throw await jiraError(res, 'issue search');
     const json: any = await res.json();
@@ -108,23 +78,16 @@ export const jiraSourceConnector: SourceConnector = {
     const item = payload?.issue ? mapJiraIssueToItem(payload.issue, baseUrl) : null;
     return item ? [item] : [];
   },
-};
 
-function toAdf(text: string) {
-  const lines = text
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean)
-    .slice(0, 400);
-  return {
-    type: 'doc',
-    version: 1,
-    content: (lines.length ? lines : ['(no description)']).map((line) => ({
-      type: 'paragraph',
-      content: [{ type: 'text', text: line.slice(0, 2000) }],
-    })),
-  };
-}
+  attachmentHeaders(ctx, url) {
+    // Only send the Jira credentials to the Jira site itself
+    try {
+      return new URL(url).origin === new URL(jiraBaseUrl(ctx)).origin ? jiraHeaders(ctx) : {};
+    } catch {
+      return {};
+    }
+  },
+};
 
 const DEFAULT_PRIORITY_NAMES: Record<string, string> = {
   URGENT: 'Highest',
@@ -139,19 +102,24 @@ function sanitizeLabel(label: string): string {
 
 export const jiraTargetConnector: TargetConnector = {
   async listOptions(ctx, kind: TargetOptionKind, params): Promise<TargetOption[]> {
-    const baseUrl = jiraBaseUrl(ctx);
-    const headers = jiraHeaders(ctx);
+    const jira = await openJiraSession(ctx);
+    const headers = jira.headers();
 
     if (kind === 'projects') {
-      const res = await connectorFetch(`${baseUrl}/rest/api/3/project/search?maxResults=100&orderBy=name`, { headers });
+      // Cloud pages through project/search; Data Center returns every visible project as a plain array
+      const res = await jira.fetch(
+        jira.flavor === 'CLOUD' ? jira.api('/project/search?maxResults=100&orderBy=name') : jira.api('/project'),
+        { headers }
+      );
       if (!res.ok) throw await jiraError(res, 'project lookup');
       const json: any = await res.json();
-      return (json.values || []).map((p: any) => ({ id: p.key, name: `${p.name} (${p.key})` }));
+      const projects: any[] = Array.isArray(json) ? json : json.values || [];
+      return projects.map((p: any) => ({ id: p.key, name: `${p.name} (${p.key})` }));
     }
 
     if (kind === 'issueTypes') {
       if (!params.projectKey) throw new Error('projectKey is required to list issue types.');
-      const res = await connectorFetch(`${baseUrl}/rest/api/3/project/${encodeURIComponent(params.projectKey)}`, { headers });
+      const res = await jira.fetch(jira.api(`/project/${encodeURIComponent(params.projectKey)}`), { headers });
       if (!res.ok) throw await jiraError(res, 'issue type lookup');
       const json: any = await res.json();
       return (json.issueTypes || [])
@@ -161,8 +129,8 @@ export const jiraTargetConnector: TargetConnector = {
 
     if (kind === 'boards') {
       if (!params.projectKey) throw new Error('projectKey is required to list boards.');
-      const res = await connectorFetch(
-        `${baseUrl}/rest/agile/1.0/board?projectKeyOrId=${encodeURIComponent(params.projectKey)}&maxResults=50`,
+      const res = await jira.fetch(
+        jira.agile(`/board?projectKeyOrId=${encodeURIComponent(params.projectKey)}&maxResults=50`),
         { headers }
       );
       if (!res.ok) throw await jiraError(res, 'board lookup');
@@ -172,8 +140,8 @@ export const jiraTargetConnector: TargetConnector = {
 
     // sprints
     if (!params.boardId) throw new Error('boardId is required to list sprints.');
-    const res = await connectorFetch(
-      `${baseUrl}/rest/agile/1.0/board/${encodeURIComponent(params.boardId)}/sprint?state=active,future&maxResults=50`,
+    const res = await jira.fetch(
+      jira.agile(`/board/${encodeURIComponent(params.boardId)}/sprint?state=active,future&maxResults=50`),
       { headers }
     );
     if (res.status === 400) return []; // Kanban boards have no sprints
@@ -183,8 +151,9 @@ export const jiraTargetConnector: TargetConnector = {
   },
 
   async createItem(ctx, req: ConvertRequest): Promise<ConvertResult> {
-    const baseUrl = jiraBaseUrl(ctx);
-    const headers = jiraHeaders(ctx, true);
+    const jira = await openJiraSession(ctx);
+    const baseUrl = jira.base;
+    const headers = jira.headers(true);
     const { item, settings } = req;
     const warnings: string[] = [];
 
@@ -204,22 +173,36 @@ export const jiraTargetConnector: TargetConnector = {
       ...(item.attachments || []).map((a) => `Attachment: ${a.name} - ${a.url}`),
     ];
 
+    // Values entered in the wizard's "Ticket fields" step, checked against the project's create screen
+    const extraRequired: Record<string, unknown> = {};
+    const extraOptional: Record<string, unknown> = {};
+    if (settings.fields && Object.keys(settings.fields).length) {
+      const descs: FieldDescriptor[] = await fetchCreateFields(jira, settings.projectKey, issueType);
+      const built = buildFieldPayload(jira, descs, settings.fields);
+      for (const [id, value] of Object.entries(built.values)) {
+        (descs.find((d) => d.id === id)?.required ? extraRequired : extraOptional)[id] = value;
+      }
+      for (const id of built.unknown) warnings.push(`Jira's create screen has no "${id}" field, so it was left out.`);
+    }
+
     const labels = Array.from(new Set([...(settings.labels || []), ...(item.labels || [])].map(sanitizeLabel).filter(Boolean)));
     const optionalFields: Record<string, unknown> = {
       priority: { name: priorityName },
       ...(labels.length ? { labels } : {}),
       ...(settings.components?.length ? { components: settings.components.map((name) => ({ name })) } : {}),
-      ...(settings.assigneeAccountId ? { assignee: { accountId: settings.assigneeAccountId } } : {}),
+      ...(settings.assigneeAccountId ? { assignee: userRef(jira.flavor, settings.assigneeAccountId) } : {}),
+      ...extraOptional,
     };
     const requiredFields = {
       project: { key: settings.projectKey },
       summary: item.title.slice(0, 255),
       issuetype: { name: issueType },
-      description: toAdf(bodyLines.join('\n').slice(0, 30000)),
+      description: toRichText(jira.flavor, bodyLines.join('\n').slice(0, 30000)),
+      ...extraRequired,
     };
 
     const post = (extra: Record<string, unknown>) =>
-      connectorFetch(`${baseUrl}/rest/api/3/issue`, {
+      jira.fetch(jira.api('/issue'), {
         method: 'POST',
         headers,
         body: JSON.stringify({ fields: { ...requiredFields, ...extra } }),
@@ -245,7 +228,7 @@ export const jiraTargetConnector: TargetConnector = {
 
     // Back-link to the source item (non-fatal)
     if (req.sourceLink) {
-      const linkRes = await connectorFetch(`${baseUrl}/rest/api/3/issue/${encodeURIComponent(key)}/remotelink`, {
+      const linkRes = await jira.fetch(jira.api(`/issue/${encodeURIComponent(key)}/remotelink`), {
         method: 'POST',
         headers,
         body: JSON.stringify({ object: { url: req.sourceLink, title: `${item.sourceName}${item.externalKey ? ` ${item.externalKey}` : ''}` } }),
@@ -267,7 +250,7 @@ export const jiraTargetConnector: TargetConnector = {
               : `No ${mode === 'ACTIVE' ? 'active' : 'upcoming'} sprint was found, so the ticket was created in the backlog.`
           );
         } else {
-          const addRes = await connectorFetch(`${baseUrl}/rest/agile/1.0/sprint/${encodeURIComponent(sprint.id)}/issue`, {
+          const addRes = await jira.fetch(jira.agile(`/sprint/${encodeURIComponent(sprint.id)}/issue`), {
             method: 'POST',
             headers,
             body: JSON.stringify({ issues: [key] }),
@@ -293,14 +276,10 @@ export const jiraTargetConnector: TargetConnector = {
   },
 
   async getItemStatus(ctx, key) {
-    const baseUrl = jiraBaseUrl(ctx);
-    const res = await connectorFetch(`${baseUrl}/rest/api/3/issue/${encodeURIComponent(key)}?fields=status`, {
-      headers: jiraHeaders(ctx),
-    });
-    if (!res.ok) throw await jiraError(res, 'status lookup');
-    const json: any = await res.json();
-    return json.fields?.status?.name || null;
+    return fetchIssueStatus(await openJiraSession(ctx), key);
   },
+
+  ...jiraOperations,
 };
 
 async function resolveSprint(
@@ -312,9 +291,10 @@ async function resolveSprint(
 ): Promise<{ id: string; name: string } | null> {
   if (mode === 'PICK') {
     if (!sprintId) return null;
-    const res = await connectorFetch(`${jiraBaseUrl(ctx)}/rest/agile/1.0/sprint/${encodeURIComponent(sprintId)}`, {
-      headers: jiraHeaders(ctx),
-    }).catch(() => null);
+    const jira = await openJiraSession(ctx);
+    const res = await jira
+      .fetch(jira.agile(`/sprint/${encodeURIComponent(sprintId)}`), { headers: jira.headers() })
+      .catch(() => null);
     const json: any = res && res.ok ? await res.json().catch(() => null) : null;
     return { id: sprintId, name: json?.name || `Sprint ${sprintId}` };
   }

@@ -753,6 +753,7 @@ export class NotificationsService {
         body: payload.body,
         type: eventType,
         actionUrl: payload.actionUrl || null,
+        pullRequestWatchId: payload.pullRequestWatchId || null,
         userId,
       },
     });

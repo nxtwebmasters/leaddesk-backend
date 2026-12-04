@@ -114,6 +114,31 @@ LeadDesk sends `POST` with:
 
 Jira connections are opt-in for intake, so the existing Jira task sync is unaffected.
 
+### Guided conversion to Jira (Cloud and Data Center)
+
+Converting an item opens a step-by-step wizard. A lead accepts or skips each step, and **nothing is sent to Jira until the Review step is confirmed**. Duplicate detection only shows candidates; the lead decides.
+
+| Step | What it does | If skipped |
+| --- | --- | --- |
+| Destination | Target site, saved profile, project, issue type, extra labels. | Required. |
+| Duplicates | Read-only search for similar tickets (text similarity, plus any ticket that mentions the item's key). For each candidate the lead picks **Link to this issue instead**, **Not a duplicate**, or **Create new and relate it** (with an issue link type). | No duplicate check; a new ticket is created. |
+| Ticket fields | Fields from the project and issue type create screen: required fields must be filled; standard fields (priority, assignee, components, versions, due date, parent or epic, and similar) and custom fields of supported types. Unsupported types are shown as "complete in Jira". | Only the defaults are sent. Not possible while required fields are empty. |
+| Sprint | Backlog, active, next or a chosen sprint. | Backlog. |
+| Attachments | Per file: upload to the ticket, link only (default), or leave out. | Files are listed as links in the description, as before. |
+| Comment | Editable text posted on the ticket. | No comment. |
+| Status sync | Two switches: keep the ticket status in sync in LeadDesk, and notify the source tool (the status callback above). | Both off for this ticket. |
+| Review | Summary of every choice. Creating the ticket happens here. | Not skippable. |
+
+After creation the result shows each optional step (attachments, issue link, comment) with its own outcome and a Retry for the ones that failed. A failed optional step never undoes the ticket.
+
+Choosing **Link to this issue instead** creates no ticket. LeadDesk links the item to the existing issue, optionally adds a link back to the original item, and optionally posts the comment.
+
+On a converted item, **Manage** opens a panel to refresh the status, read and add comments, move the ticket through its workflow (including screens that ask for fields such as a resolution), upload attachments, and change the sync switches. Several items can be converted at once from the list; shared settings apply to all, duplicate decisions are per item, and tickets are created one at a time after a final review.
+
+**Cloud and Data Center.** LeadDesk detects which one a site is from `serverInfo`, caches the result for an hour, and adapts the API version, text format, user references and search endpoints. In the connection settings, *Jira deployment* can force `Cloud` or `Data Center / Server` if detection is wrong; *Test* reports the detected flavor and version. Data Center uses a personal access token with no account email; Cloud uses email plus API token.
+
+Every write is recorded in the audit log (`INTAKE_ITEM_CONVERTED`, `INTAKE_ITEM_LINKED`, `INTAKE_LINK_COMMENT_ADDED`, `INTAKE_LINK_TRANSITIONED`, `INTAKE_LINK_ATTACHMENTS_UPLOADED`, and sync setting changes). Attachment downloads send the source tool's credentials only to that tool's own host, and only for files stored on the intake item.
+
 ## 6. Generic target example
 
 ```json

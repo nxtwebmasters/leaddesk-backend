@@ -28,6 +28,8 @@ export const IntegrationConfigSchema = z.object({
   webhookUrl: z.string().trim().url('Invalid webhook URL').optional().or(z.literal('')),
   apiEmail: z.string().trim().optional(),
   jqlFilter: z.string().trim().optional(),
+  // Jira deployment: AUTO detects Cloud vs Data Center from the site
+  jiraDeployment: z.enum(['AUTO', 'CLOUD', 'DATA_CENTER']).optional(),
   linearTeamKey: z.string().trim().optional(),
   autoFollowUpOnStall: z.boolean().default(true),
   autoSync: z.boolean().default(true),
@@ -61,6 +63,11 @@ export const updateIntegrationSchema = z.object({
 
 export type UpdateIntegrationInput = z.infer<typeof updateIntegrationSchema>;
 
+// Archive / restore a batch of tracked pull requests
+export const pullRequestIdsSchema = z.object({
+  ids: z.array(z.string().uuid()).min(1, 'Select at least one pull request').max(200, 'Select at most 200 pull requests at a time'),
+});
+
 export interface PrWatchdogStats {
   totalTracked: number;
   openCount: number;
@@ -68,6 +75,7 @@ export interface PrWatchdogStats {
   mergedCount: number;
   avgReviewLatencyMinutes: number;
   slaBreachRatePercent: number;
+  archivedCount: number;
   repositories: Array<{
     repository: string;
     openPrs: number;

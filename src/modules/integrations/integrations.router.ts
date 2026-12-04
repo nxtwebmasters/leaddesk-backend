@@ -19,6 +19,8 @@ integrationsRouter.use(authenticateJwt, requirePermission('integrations:manage')
 // PR Watchdog & Health
 integrationsRouter.get('/pr-watchdog', IntegrationsController.getPrWatchdogStats);
 integrationsRouter.get('/pull-requests', IntegrationsController.listPullRequests);
+integrationsRouter.post('/pull-requests/archive', IntegrationsController.archivePullRequests);
+integrationsRouter.post('/pull-requests/restore', IntegrationsController.restorePullRequests);
 integrationsRouter.post('/pr-watchdog/scan', IntegrationsController.triggerPrScan);
 
 // Event Mesh Logs

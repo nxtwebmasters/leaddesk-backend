@@ -6,6 +6,7 @@ import { SlackTeamsService } from './slack-teams.service';
 import { PrWatchdogStats, resolveBitbucketBaseUrl } from './integrations.types';
 import { PrReviewOrchestratorService } from '../pr-review/pr-review-orchestrator.service';
 import { SolutionKnowledgeService } from '../pr-review/solution-knowledge.service';
+import { PrFollowUpLifecycleService } from './pr-followup-lifecycle.service';
 
 function revealSecretSafe(raw?: string | null): string | null {
   if (!raw) return null;
@@ -53,7 +54,7 @@ export class GithubWatchdogService {
     orgId: string,
     eventType: string,
     payload: any,
-    options?: { triggerAiReview?: boolean }
+    options?: { triggerAiReview?: boolean; restoreArchived?: boolean }
   ): Promise<{ handled: boolean; message: string; prRecord?: any }> {
     const integration = await prisma.integration.findUnique({
       where: { id: integrationId },
@@ -65,6 +66,13 @@ export class GithubWatchdogService {
 
     const config = (integration.config as any) || {};
     const slaHours = config.prSlaHours || 24;
+
+    // New activity on a live PR brings it back from the archive. Only real inbound webhooks opt in;
+    // pull syncs and reconciliation replay events and must not undo a lead's archiving.
+    const restoreArchivedData = (status: string) =>
+      options?.restoreArchived && (status === 'OPEN' || status === 'DRAFT')
+        ? { archivedAt: null, archivedByUserId: null }
+        : {};
 
     // 1. GitHub Pull Request Event
     if (eventType === 'pull_request') {
@@ -125,8 +133,14 @@ export class GithubWatchdogService {
           mergedAt,
           isStalled: status === 'OPEN' ? undefined : false,
           lastActivityAt: new Date(),
+          ...restoreArchivedData(status),
         },
       });
+
+      await PrFollowUpLifecycleService.syncWithPr(
+        record,
+        options?.restoreArchived ? `pull_request:${action}` : null
+      ).catch(() => undefined);
 
       if (status === 'MERGED' || status === 'CLOSED') {
         await PrReviewOrchestratorService.closeOutSessionForClosedPr(record.id, status).catch(() => false);
@@ -214,8 +228,14 @@ export class GithubWatchdogService {
           reviewLatencyMinutes: watchRecord.reviewLatencyMinutes ?? latencyMinutes,
           isStalled: false,
           lastActivityAt: reviewSubmittedAt,
+          ...restoreArchivedData(watchRecord.status),
         },
       });
+
+      await PrFollowUpLifecycleService.syncWithPr(
+        updated,
+        options?.restoreArchived ? `pull_request_review:${reviewState}` : null
+      ).catch(() => undefined);
 
       return {
         handled: true,
@@ -268,8 +288,14 @@ export class GithubWatchdogService {
           mergedAt: mr.state === 'merged' ? closedAt : null,
           isStalled: status === 'OPEN' ? undefined : false,
           lastActivityAt: new Date(),
+          ...restoreArchivedData(status),
         },
       });
+
+      await PrFollowUpLifecycleService.syncWithPr(
+        record,
+        options?.restoreArchived ? `merge_request:${String(mr.action || 'update').toLowerCase()}` : null
+      ).catch(() => undefined);
 
       if (status === 'MERGED' || status === 'CLOSED') {
         await PrReviewOrchestratorService.closeOutSessionForClosedPr(record.id, status).catch(() => false);
@@ -384,8 +410,14 @@ export class GithubWatchdogService {
           reviewState,
           isStalled: isReviewEvent || status !== 'OPEN' ? false : undefined,
           lastActivityAt: now,
+          ...restoreArchivedData(status),
         },
       });
+
+      await PrFollowUpLifecycleService.syncWithPr(
+        record,
+        options?.restoreArchived ? eventType : null
+      ).catch(() => undefined);
 
       if (status === 'MERGED' || status === 'CLOSED') {
         await PrReviewOrchestratorService.closeOutSessionForClosedPr(record.id, status).catch(() => false);
@@ -452,11 +484,12 @@ export class GithubWatchdogService {
       const slaHours = config.prSlaHours || 24;
       const slaThreshold = new Date(Date.now() - slaHours * 60 * 60 * 1000);
 
-      // Find open PRs older than SLA threshold with no review
+      // Find open PRs older than SLA threshold with no review (archived PRs are intentionally silenced)
       const candidatePrs = await prisma.pullRequestWatch.findMany({
         where: {
           integrationId: integration.id,
           status: 'OPEN',
+          archivedAt: null,
           firstReviewAt: null,
           openedAt: { lt: slaThreshold },
         },
@@ -485,9 +518,15 @@ export class GithubWatchdogService {
             const overdueHours = Math.round((Date.now() - pr.openedAt.getTime()) / (1000 * 60 * 60));
             const primaryAdmin = admins[0];
 
-            if (primaryAdmin) {
+            const hasOpenFollowUp = await prisma.followUp.findFirst({
+              where: { pullRequestWatchId: pr.id, status: { in: ['OPEN', 'WAITING'] } },
+              select: { id: true },
+            });
+
+            if (primaryAdmin && !hasOpenFollowUp) {
               await prisma.followUp.create({
                 data: {
+                  pullRequestWatchId: pr.id,
                   contactName: `@${pr.authorUsername}`,
                   subject: `Review Bottleneck: PR #${pr.prNumber} in ${pr.repository} (${overdueHours}h overdue)`,
                   context: `Pull Request "${pr.title}" has breached the ${slaHours}-hour review SLA.\nPR URL: ${pr.prUrl}\nAuthor: @${pr.authorUsername}\nRequested Reviewers: ${pr.requestedReviewers.join(', ') || 'None assigned'}`,
@@ -506,6 +545,7 @@ export class GithubWatchdogService {
                   type: 'GENERAL',
                   actionUrl: '/integrations',
                   urgent: true,
+                  pullRequestWatchId: pr.id,
                 })
               ),
               SlackTeamsService.broadcastToOrgChannels(orgId, {
@@ -519,6 +559,9 @@ export class GithubWatchdogService {
         }
       }
     }
+
+    // Close follow-ups whose PR was reviewed, merged, closed or archived since they were raised
+    await PrFollowUpLifecycleService.sweepOrg(orgId).catch(() => 0);
 
     return {
       scanned: totalScanned,
@@ -807,9 +850,13 @@ export class GithubWatchdogService {
       take: 200,
     });
 
+    // Open and stalled counters follow the main PR list, so archived PRs are left out of them
+    const activePrs = prs.filter((p) => !p.archivedAt);
+    const archivedCount = await prisma.pullRequestWatch.count({ where: { orgId, archivedAt: { not: null } } });
+
     const totalTracked = prs.length;
-    const openCount = prs.filter((p) => p.status === 'OPEN').length;
-    const stalledCount = prs.filter((p) => p.isStalled && p.status === 'OPEN').length;
+    const openCount = activePrs.filter((p) => p.status === 'OPEN').length;
+    const stalledCount = activePrs.filter((p) => p.isStalled && p.status === 'OPEN').length;
     const mergedCount = prs.filter((p) => p.status === 'MERGED').length;
 
     const latencyValues = prs
@@ -836,8 +883,8 @@ export class GithubWatchdogService {
         repoMap.set(pr.repository, { open: 0, stalled: 0, latencies: [] });
       }
       const entry = repoMap.get(pr.repository)!;
-      if (pr.status === 'OPEN') entry.open++;
-      if (pr.isStalled && pr.status === 'OPEN') entry.stalled++;
+      if (pr.status === 'OPEN' && !pr.archivedAt) entry.open++;
+      if (pr.isStalled && pr.status === 'OPEN' && !pr.archivedAt) entry.stalled++;
       if (pr.reviewLatencyMinutes) entry.latencies.push(pr.reviewLatencyMinutes);
     }
 
@@ -858,6 +905,7 @@ export class GithubWatchdogService {
       mergedCount,
       avgReviewLatencyMinutes,
       slaBreachRatePercent,
+      archivedCount,
       repositories,
     };
   }
