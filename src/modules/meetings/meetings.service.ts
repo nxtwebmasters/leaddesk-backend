@@ -3,6 +3,7 @@ import { prisma } from '../../common/prisma';
 import { EmailService } from '../email/email.service';
 import { AiDecompositionService } from '../inbox/ai-decomposition.service';
 import { VectorMemoryService } from '../ai-decision/vector-memory.service';
+import { orgFilter } from '../../common/utils/org-scope';
 import {
   CreateMeetingInput,
   UpdateMeetingInput,
@@ -16,9 +17,10 @@ import {
 } from './meetings.types';
 
 export class MeetingsService {
-  public static async findMeetings(userId: string, filters: MeetingFilters) {
+  public static async findMeetings(userId: string, filters: MeetingFilters, orgId?: string) {
     const where: Prisma.MeetingWhereInput = {
       userId,
+      ...orgFilter(orgId),
     };
 
     if (filters.status) {
@@ -73,9 +75,9 @@ export class MeetingsService {
     };
   }
 
-  public static async getMeetingById(userId: string, meetingId: string) {
+  public static async getMeetingById(userId: string, meetingId: string, orgId?: string) {
     const meeting = await prisma.meeting.findFirst({
-      where: { id: meetingId, userId },
+      where: { id: meetingId, userId, ...orgFilter(orgId) },
       include: {
         actions: {
           orderBy: { createdAt: 'asc' },
@@ -97,10 +99,11 @@ export class MeetingsService {
     return meeting;
   }
 
-  public static async createMeeting(userId: string, data: CreateMeetingInput) {
+  public static async createMeeting(userId: string, data: CreateMeetingInput, orgId?: string) {
     const meeting = await prisma.meeting.create({
       data: {
         userId,
+        orgId: orgId ?? null,
         title: data.title,
         description: data.description,
         status: data.status,
@@ -120,9 +123,9 @@ export class MeetingsService {
     return meeting;
   }
 
-  public static async updateMeeting(userId: string, meetingId: string, data: UpdateMeetingInput) {
+  public static async updateMeeting(userId: string, meetingId: string, data: UpdateMeetingInput, orgId?: string, targetOrgId?: string) {
     const existing = await prisma.meeting.findFirst({
-      where: { id: meetingId, userId },
+      where: { id: meetingId, userId, ...orgFilter(orgId) },
     });
 
     if (!existing) {
@@ -132,6 +135,7 @@ export class MeetingsService {
     const updated = await prisma.meeting.update({
       where: { id: meetingId },
       data: {
+        orgId: targetOrgId !== undefined ? targetOrgId : existing.orgId,
         title: data.title ?? undefined,
         description: data.description !== undefined ? data.description : undefined,
         status: data.status ?? undefined,
@@ -151,9 +155,9 @@ export class MeetingsService {
     return updated;
   }
 
-  public static async deleteMeeting(userId: string, meetingId: string) {
+  public static async deleteMeeting(userId: string, meetingId: string, orgId?: string) {
     const existing = await prisma.meeting.findFirst({
-      where: { id: meetingId, userId },
+      where: { id: meetingId, userId, ...orgFilter(orgId) },
     });
 
     if (!existing) {
@@ -289,6 +293,7 @@ export class MeetingsService {
       const createdTask = await tx.task.create({
         data: {
           userId,
+          orgId: meeting.orgId ?? null,
           title: action.title,
           description: `Action item from meeting: "${meeting.title}"\nAssigned owner: ${action.ownerName || 'Self'}`,
           type: isDelegated ? TaskType.DELEGATED : TaskType.TASK,
@@ -539,13 +544,15 @@ export class MeetingsService {
   // Global Decisions Log Across All Meetings
   // ----------------------------------------------------
 
-  public static async findDecisions(userId: string, filters: DecisionFilters) {
-    const where: Prisma.DecisionWhereInput = {
-      OR: [
-        { userId },
-        { meeting: { userId } },
-      ],
-    };
+  public static async findDecisions(userId: string, filters: DecisionFilters, orgId?: string) {
+    const where: Prisma.DecisionWhereInput = orgId
+      ? { meeting: { userId, orgId } }
+      : {
+          OR: [
+            { userId },
+            { meeting: { userId } },
+          ],
+        };
 
     if (filters.search) {
       where.AND = [
@@ -650,6 +657,7 @@ export class MeetingsService {
       meeting = await prisma.meeting.create({
         data: {
           userId,
+          orgId: orgId ?? null,
           title: input.title,
           description: `Captured automatically via ${input.sourceSystem || 'BROWSER_EXT'}`,
           status,

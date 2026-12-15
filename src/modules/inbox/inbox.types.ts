@@ -19,6 +19,7 @@ export const createInboxItemSchema = z.object({
   type: InboxItemTypeEnum.default('NOTE'),
   source: z.string().default('WEB'),
   idempotencyKey: z.string().optional(),
+  orgId: z.string().uuid().optional().nullable(),
 });
 
 export const updateInboxItemSchema = z.object({

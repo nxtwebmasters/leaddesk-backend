@@ -1,6 +1,7 @@
 import { Request, Response } from 'express';
 import { sendSuccess, sendError } from '../../common/response';
 import { ContactsService } from './contacts.service';
+import { extractRequestOrgId, resolveVerifiedOrgId } from '../../common/utils/org-scope';
 import {
   CreateContactInputSchema,
   UpdateContactInputSchema,
@@ -11,13 +12,14 @@ export class ContactsController {
   public static async getContacts(req: Request, res: Response) {
     try {
       const userId = req.user!.userId;
+      const orgId = extractRequestOrgId(req);
       const parsedFilters = ContactFiltersSchema.safeParse(req.query);
 
       if (!parsedFilters.success) {
         return sendError(res, 'VALIDATION_ERROR', 'Invalid query parameters', 400, parsedFilters.error.format());
       }
 
-      const result = await ContactsService.findContacts(userId, parsedFilters.data);
+      const result = await ContactsService.findContacts(userId, parsedFilters.data, orgId);
       return sendSuccess(res, result);
     } catch (error) {
       console.error('Error fetching contacts:', error);
@@ -28,9 +30,10 @@ export class ContactsController {
   public static async getContactById(req: Request, res: Response) {
     try {
       const userId = req.user!.userId;
+      const orgId = extractRequestOrgId(req);
       const { id } = req.params;
 
-      const contact = await ContactsService.getContactById(userId, id);
+      const contact = await ContactsService.getContactById(userId, id, orgId);
       if (!contact) {
         return sendError(res, 'NOT_FOUND', 'Contact not found', 404);
       }
@@ -51,7 +54,14 @@ export class ContactsController {
         return sendError(res, 'VALIDATION_ERROR', 'Invalid contact payload', 400, parsed.error.format());
       }
 
-      const contact = await ContactsService.createContact(userId, parsed.data);
+      let orgId: string | undefined;
+      try {
+        orgId = await resolveVerifiedOrgId(userId, req, parsed.data.orgId);
+      } catch (err: any) {
+        return sendError(res, 'FORBIDDEN', err.message, 403);
+      }
+
+      const contact = await ContactsService.createContact(userId, parsed.data, orgId);
       return sendSuccess(res, contact, undefined, 201);
     } catch (error) {
       console.error('Error creating contact:', error);
@@ -62,6 +72,7 @@ export class ContactsController {
   public static async updateContact(req: Request, res: Response) {
     try {
       const userId = req.user!.userId;
+      const activeOrgId = extractRequestOrgId(req);
       const { id } = req.params;
       const parsed = UpdateContactInputSchema.safeParse(req.body);
 
@@ -69,7 +80,16 @@ export class ContactsController {
         return sendError(res, 'VALIDATION_ERROR', 'Invalid update payload', 400, parsed.error.format());
       }
 
-      const updated = await ContactsService.updateContact(userId, id, parsed.data);
+      let targetOrgId: string | undefined;
+      if (parsed.data.orgId) {
+        try {
+          targetOrgId = await resolveVerifiedOrgId(userId, req, parsed.data.orgId);
+        } catch (err: any) {
+          return sendError(res, 'FORBIDDEN', err.message, 403);
+        }
+      }
+
+      const updated = await ContactsService.updateContact(userId, id, parsed.data, activeOrgId, targetOrgId);
       if (!updated) {
         return sendError(res, 'NOT_FOUND', 'Contact not found or unauthorized', 404);
       }
@@ -84,9 +104,10 @@ export class ContactsController {
   public static async deleteContact(req: Request, res: Response) {
     try {
       const userId = req.user!.userId;
+      const orgId = extractRequestOrgId(req);
       const { id } = req.params;
 
-      const deleted = await ContactsService.deleteContact(userId, id);
+      const deleted = await ContactsService.deleteContact(userId, id, orgId);
       if (!deleted) {
         return sendError(res, 'NOT_FOUND', 'Contact not found or unauthorized', 404);
       }
@@ -101,9 +122,10 @@ export class ContactsController {
   public static async getContactDossier(req: Request, res: Response) {
     try {
       const userId = req.user!.userId;
+      const orgId = extractRequestOrgId(req);
       const { id } = req.params;
 
-      const dossier = await ContactsService.getContactDossier(userId, id);
+      const dossier = await ContactsService.getContactDossier(userId, id, orgId);
       if (!dossier) {
         return sendError(res, 'NOT_FOUND', 'Contact not found or unauthorized', 404);
       }

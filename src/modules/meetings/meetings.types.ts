@@ -11,6 +11,7 @@ export const CreateMeetingInputSchema = z.object({
   meetingUrl: z.string().url('Invalid URL format').optional().nullable().or(z.literal('')),
   participants: z.any().optional().nullable(),
   notesMarkdown: z.string().optional().nullable(),
+  orgId: z.string().uuid().optional().nullable(),
 });
 
 export type CreateMeetingInput = z.infer<typeof CreateMeetingInputSchema>;

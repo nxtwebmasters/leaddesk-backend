@@ -16,6 +16,7 @@ import { IntakeStatusSyncService } from '../intake/intake-status-sync.service';
 import { buildConnectorContext, connectorFetch } from '../intake/connectors/connector.utils';
 import { getSourceConnector } from '../intake/connectors';
 import { readServerInfo } from '../intake/connectors/jira/jira-client';
+import { testOpsToolConnection } from '../intake/connectors/opstool.connector';
 
 function revealSecretSafe(raw?: string | null): string | null {
   if (!raw) return null;
@@ -139,7 +140,8 @@ export class IntegrationsService {
     orgId: string,
     id: string,
     input: UpdateIntegrationInput,
-    hostUrl = 'http://localhost:4000'
+    hostUrl = 'http://localhost:4000',
+    targetOrgId?: string
   ) {
     const existing = await prisma.integration.findFirst({ where: { id, orgId } });
     if (!existing) throw new Error('Integration not found');
@@ -153,6 +155,7 @@ export class IntegrationsService {
     const updated = await prisma.integration.update({
       where: { id },
       data: {
+        orgId: targetOrgId ?? existing.orgId,
         name: input.name ?? existing.name,
         isEnabled: input.isEnabled ?? existing.isEnabled,
         webhookSecret: input.webhookSecret !== undefined ? input.webhookSecret : existing.webhookSecret,
@@ -302,6 +305,10 @@ export class IntegrationsService {
         identity: who,
         message: `Connected to ${site} as ${who}`,
       };
+    }
+
+    if (integration.provider === 'OPSTOOL') {
+      return testOpsToolConnection(buildConnectorContext(integration));
     }
 
     if (integration.provider === 'LINEAR') {

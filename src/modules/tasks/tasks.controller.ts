@@ -10,6 +10,7 @@ import {
 } from './tasks.types';
 import { TasksService } from './tasks.service';
 import { sendSuccess, sendError } from '../../common/response';
+import { extractRequestOrgId, resolveVerifiedOrgId } from '../../common/utils/org-scope';
 
 export class TasksController {
   public static async create(req: Request, res: Response) {
@@ -20,27 +21,36 @@ export class TasksController {
       return sendError(res, 'VALIDATION_ERROR', 'Invalid task payload.', 400, parseResult.error.errors);
     }
 
-    const task = await TasksService.create(userId, parseResult.data);
+    let orgId: string | undefined;
+    try {
+      orgId = await resolveVerifiedOrgId(userId, req, parseResult.data.orgId);
+    } catch (err: any) {
+      return sendError(res, 'FORBIDDEN', err.message, 403);
+    }
+
+    const task = await TasksService.create(userId, parseResult.data, orgId);
     return sendSuccess(res, { task }, undefined, 201);
   }
 
   public static async list(req: Request, res: Response) {
     const userId = req.user!.userId;
+    const orgId = extractRequestOrgId(req);
     const parseResult = taskQuerySchema.safeParse(req.query);
 
     if (!parseResult.success) {
       return sendError(res, 'VALIDATION_ERROR', 'Invalid query parameters.', 400, parseResult.error.errors);
     }
 
-    const tasks = await TasksService.list(userId, parseResult.data);
+    const tasks = await TasksService.list(userId, parseResult.data, orgId);
     return sendSuccess(res, { tasks });
   }
 
   public static async getById(req: Request, res: Response) {
     const userId = req.user!.userId;
+    const orgId = extractRequestOrgId(req);
     const { id } = req.params;
 
-    const task = await TasksService.getById(userId, id);
+    const task = await TasksService.getById(userId, id, orgId);
     if (!task) {
       return sendError(res, 'NOT_FOUND', 'Task not found.', 404);
     }
@@ -50,6 +60,7 @@ export class TasksController {
 
   public static async update(req: Request, res: Response) {
     const userId = req.user!.userId;
+    const activeOrgId = extractRequestOrgId(req);
     const { id } = req.params;
 
     const parseResult = updateTaskSchema.safeParse(req.body);
@@ -57,7 +68,16 @@ export class TasksController {
       return sendError(res, 'VALIDATION_ERROR', 'Invalid update payload.', 400, parseResult.error.errors);
     }
 
-    const updated = await TasksService.update(userId, id, parseResult.data);
+    let targetOrgId: string | undefined;
+    if (parseResult.data.orgId) {
+      try {
+        targetOrgId = await resolveVerifiedOrgId(userId, req, parseResult.data.orgId);
+      } catch (err: any) {
+        return sendError(res, 'FORBIDDEN', err.message, 403);
+      }
+    }
+
+    const updated = await TasksService.update(userId, id, parseResult.data, activeOrgId, targetOrgId);
     if (!updated) {
       return sendError(res, 'NOT_FOUND', 'Task not found.', 404);
     }
@@ -67,20 +87,22 @@ export class TasksController {
 
   public static async bulkUpdateStatus(req: Request, res: Response) {
     const userId = req.user!.userId;
+    const orgId = extractRequestOrgId(req);
     const parseResult = bulkUpdateTaskStatusSchema.safeParse(req.body);
     if (!parseResult.success) {
       return sendError(res, 'VALIDATION_ERROR', 'Invalid bulk status payload.', 400, parseResult.error.errors);
     }
 
-    const result = await TasksService.bulkUpdateStatus(userId, parseResult.data.taskIds, parseResult.data.status);
+    const result = await TasksService.bulkUpdateStatus(userId, parseResult.data.taskIds, parseResult.data.status, orgId);
     return sendSuccess(res, result);
   }
 
   public static async syncToExternal(req: Request, res: Response) {
     const userId = req.user!.userId;
+    const orgId = extractRequestOrgId(req);
     const { id } = req.params;
 
-    const result = await TasksService.syncToExternal(userId, id);
+    const result = await TasksService.syncToExternal(userId, id, orgId);
     if (!result.found) {
       return sendError(res, 'NOT_FOUND', 'Task not found.', 404);
     }
@@ -93,6 +115,7 @@ export class TasksController {
 
   public static async updateStatus(req: Request, res: Response) {
     const userId = req.user!.userId;
+    const orgId = extractRequestOrgId(req);
     const { id } = req.params;
 
     const parseResult = updateTaskStatusSchema.safeParse(req.body);
@@ -100,7 +123,7 @@ export class TasksController {
       return sendError(res, 'VALIDATION_ERROR', 'Invalid status payload.', 400, parseResult.error.errors);
     }
 
-    const updated = await TasksService.updateStatus(userId, id, parseResult.data.status);
+    const updated = await TasksService.updateStatus(userId, id, parseResult.data.status, orgId);
     if (!updated) {
       return sendError(res, 'NOT_FOUND', 'Task not found.', 404);
     }
@@ -110,9 +133,10 @@ export class TasksController {
 
   public static async delete(req: Request, res: Response) {
     const userId = req.user!.userId;
+    const orgId = extractRequestOrgId(req);
     const { id } = req.params;
 
-    const deleted = await TasksService.delete(userId, id);
+    const deleted = await TasksService.delete(userId, id, orgId);
     if (!deleted) {
       return sendError(res, 'NOT_FOUND', 'Task not found.', 404);
     }
@@ -123,6 +147,7 @@ export class TasksController {
   // Subtasks
   public static async addSubtask(req: Request, res: Response) {
     const userId = req.user!.userId;
+    const orgId = extractRequestOrgId(req);
     const { id: taskId } = req.params;
 
     const parseResult = createSubtaskSchema.safeParse(req.body);
@@ -130,7 +155,7 @@ export class TasksController {
       return sendError(res, 'VALIDATION_ERROR', 'Invalid subtask payload.', 400, parseResult.error.errors);
     }
 
-    const subtask = await TasksService.addSubtask(userId, taskId, parseResult.data.title);
+    const subtask = await TasksService.addSubtask(userId, taskId, parseResult.data.title, orgId);
     if (!subtask) {
       return sendError(res, 'NOT_FOUND', 'Parent task not found.', 404);
     }
@@ -140,6 +165,7 @@ export class TasksController {
 
   public static async updateSubtask(req: Request, res: Response) {
     const userId = req.user!.userId;
+    const orgId = extractRequestOrgId(req);
     const { id: taskId, subtaskId } = req.params;
 
     const parseResult = updateSubtaskSchema.safeParse(req.body);
@@ -147,7 +173,7 @@ export class TasksController {
       return sendError(res, 'VALIDATION_ERROR', 'Invalid subtask update.', 400, parseResult.error.errors);
     }
 
-    const subtask = await TasksService.updateSubtask(userId, taskId, subtaskId, parseResult.data);
+    const subtask = await TasksService.updateSubtask(userId, taskId, subtaskId, parseResult.data, orgId);
     if (!subtask) {
       return sendError(res, 'NOT_FOUND', 'Subtask or task not found.', 404);
     }
@@ -157,9 +183,10 @@ export class TasksController {
 
   public static async deleteSubtask(req: Request, res: Response) {
     const userId = req.user!.userId;
+    const orgId = extractRequestOrgId(req);
     const { id: taskId, subtaskId } = req.params;
 
-    const deleted = await TasksService.deleteSubtask(userId, taskId, subtaskId);
+    const deleted = await TasksService.deleteSubtask(userId, taskId, subtaskId, orgId);
     if (!deleted) {
       return sendError(res, 'NOT_FOUND', 'Subtask or task not found.', 404);
     }

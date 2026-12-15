@@ -4,6 +4,7 @@ import dotenv from 'dotenv';
 import { backfillTenants } from './backfill-tenants';
 import { backfillAiProviderDefaults } from './backfill-ai-provider-defaults';
 import { backfillPrFollowUpLinks } from './backfill-pr-followup-links';
+import { backfillOrgSegregation } from './backfill-org-segregation';
 
 dotenv.config();
 
@@ -42,6 +43,7 @@ async function main() {
   await backfillTenants(prisma);
   await backfillAiProviderDefaults(prisma);
   await backfillPrFollowUpLinks(prisma);
+  await backfillOrgSegregation(prisma);
 }
 
 main()

@@ -3,12 +3,14 @@ import { getTimezoneDayBounds } from '../../common/timezone';
 import { EmailService } from '../email/email.service';
 import { CreateFollowUpInput, UpdateFollowUpInput, FollowUpQueryInput } from './followups.types';
 import { Prisma, Priority, TaskStatus, TaskType } from '@prisma/client';
+import { orgFilter } from '../../common/utils/org-scope';
 
 export class FollowUpsService {
-  public static async create(userId: string, data: CreateFollowUpInput) {
+  public static async create(userId: string, data: CreateFollowUpInput, orgId?: string) {
     return prisma.followUp.create({
       data: {
         userId,
+        orgId: orgId ?? null,
         contactName: data.contactName,
         organization: data.organization,
         subject: data.subject,
@@ -27,9 +29,10 @@ export class FollowUpsService {
     });
   }
 
-  public static async list(userId: string, query: FollowUpQueryInput) {
+  public static async list(userId: string, query: FollowUpQueryInput, orgId?: string) {
     const where: Prisma.FollowUpWhereInput = {
       userId,
+      ...orgFilter(orgId),
     };
 
     const user = await prisma.user.findUnique({
@@ -73,9 +76,9 @@ export class FollowUpsService {
     });
   }
 
-  public static async getById(userId: string, id: string) {
+  public static async getById(userId: string, id: string, orgId?: string) {
     return prisma.followUp.findFirst({
-      where: { id, userId },
+      where: { id, userId, ...orgFilter(orgId) },
       include: {
         task: true,
         meeting: true,
@@ -83,9 +86,9 @@ export class FollowUpsService {
     });
   }
 
-  public static async update(userId: string, id: string, data: UpdateFollowUpInput) {
+  public static async update(userId: string, id: string, data: UpdateFollowUpInput, orgId?: string, targetOrgId?: string) {
     const existing = await prisma.followUp.findFirst({
-      where: { id, userId },
+      where: { id, userId, ...orgFilter(orgId) },
     });
 
     if (!existing) {
@@ -95,6 +98,7 @@ export class FollowUpsService {
     return prisma.followUp.update({
       where: { id },
       data: {
+        orgId: targetOrgId !== undefined ? targetOrgId : existing.orgId,
         contactName: data.contactName ?? existing.contactName,
         organization: data.organization !== undefined ? data.organization : existing.organization,
         subject: data.subject ?? existing.subject,
@@ -109,9 +113,9 @@ export class FollowUpsService {
     });
   }
 
-  public static async snooze(userId: string, id: string, days = 1, customDate?: string) {
+  public static async snooze(userId: string, id: string, days = 1, customDate?: string, orgId?: string) {
     const existing = await prisma.followUp.findFirst({
-      where: { id, userId },
+      where: { id, userId, ...orgFilter(orgId) },
     });
 
     if (!existing) {
@@ -135,9 +139,9 @@ export class FollowUpsService {
     });
   }
 
-  public static async complete(userId: string, id: string, resolutionNotes?: string) {
+  public static async complete(userId: string, id: string, resolutionNotes?: string, orgId?: string) {
     const existing = await prisma.followUp.findFirst({
-      where: { id, userId },
+      where: { id, userId, ...orgFilter(orgId) },
     });
 
     if (!existing) {
@@ -158,9 +162,9 @@ export class FollowUpsService {
     });
   }
 
-  public static async delete(userId: string, id: string) {
+  public static async delete(userId: string, id: string, orgId?: string) {
     const existing = await prisma.followUp.findFirst({
-      where: { id, userId },
+      where: { id, userId, ...orgFilter(orgId) },
     });
 
     if (!existing) {
@@ -174,9 +178,9 @@ export class FollowUpsService {
     return true;
   }
 
-  public static async convertToTask(userId: string, id: string) {
+  public static async convertToTask(userId: string, id: string, orgId?: string) {
     const followUp = await prisma.followUp.findFirst({
-      where: { id, userId },
+      where: { id, userId, ...orgFilter(orgId) },
       include: { contact: true, task: true },
     });
 
@@ -192,6 +196,7 @@ export class FollowUpsService {
       const task = await tx.task.create({
         data: {
           userId,
+          orgId: followUp.orgId ?? orgId ?? null,
           title: `Follow up: ${followUp.subject}`,
           description: [
             followUp.context ? `Context: ${followUp.context}` : null,
@@ -228,10 +233,11 @@ export class FollowUpsService {
   public static async sendNudgeEmail(
     userId: string,
     id: string,
-    options: { toEmail?: string; customMessage?: string }
+    options: { toEmail?: string; customMessage?: string },
+    scopedOrgId?: string
   ) {
     const followUp = await prisma.followUp.findFirst({
-      where: { id, userId },
+      where: { id, userId, ...orgFilter(scopedOrgId) },
       include: { contact: true },
     });
 

@@ -1,6 +1,7 @@
 import { Request, Response } from 'express';
 import { sendSuccess, sendError } from '../../common/response';
 import { MeetingsService } from './meetings.service';
+import { extractRequestOrgId, resolveVerifiedOrgId } from '../../common/utils/org-scope';
 import {
   CreateMeetingInputSchema,
   UpdateMeetingInputSchema,
@@ -18,13 +19,14 @@ export class MeetingsController {
   public static async getMeetings(req: Request, res: Response) {
     try {
       const userId = req.user!.userId;
+      const orgId = extractRequestOrgId(req);
       const parsedFilters = MeetingFiltersSchema.safeParse(req.query);
 
       if (!parsedFilters.success) {
         return sendError(res, 'VALIDATION_ERROR', 'Invalid query parameters', 400, parsedFilters.error.format());
       }
 
-      const result = await MeetingsService.findMeetings(userId, parsedFilters.data);
+      const result = await MeetingsService.findMeetings(userId, parsedFilters.data, orgId);
       return sendSuccess(res, result);
     } catch (error) {
       console.error('Error fetching meetings:', error);
@@ -35,9 +37,10 @@ export class MeetingsController {
   public static async getMeetingById(req: Request, res: Response) {
     try {
       const userId = req.user!.userId;
+      const orgId = extractRequestOrgId(req);
       const { id } = req.params;
 
-      const meeting = await MeetingsService.getMeetingById(userId, id);
+      const meeting = await MeetingsService.getMeetingById(userId, id, orgId);
       if (!meeting) {
         return sendError(res, 'NOT_FOUND', 'Meeting not found', 404);
       }
@@ -58,7 +61,14 @@ export class MeetingsController {
         return sendError(res, 'VALIDATION_ERROR', 'Invalid meeting payload', 400, parsed.error.format());
       }
 
-      const meeting = await MeetingsService.createMeeting(userId, parsed.data);
+      let orgId: string | undefined;
+      try {
+        orgId = await resolveVerifiedOrgId(userId, req, parsed.data.orgId);
+      } catch (err: any) {
+        return sendError(res, 'FORBIDDEN', err.message, 403);
+      }
+
+      const meeting = await MeetingsService.createMeeting(userId, parsed.data, orgId);
       return sendSuccess(res, meeting, undefined, 201);
     } catch (error) {
       console.error('Error creating meeting:', error);
@@ -69,6 +79,7 @@ export class MeetingsController {
   public static async updateMeeting(req: Request, res: Response) {
     try {
       const userId = req.user!.userId;
+      const activeOrgId = extractRequestOrgId(req);
       const { id } = req.params;
       const parsed = UpdateMeetingInputSchema.safeParse(req.body);
 
@@ -76,7 +87,16 @@ export class MeetingsController {
         return sendError(res, 'VALIDATION_ERROR', 'Invalid update payload', 400, parsed.error.format());
       }
 
-      const updated = await MeetingsService.updateMeeting(userId, id, parsed.data);
+      let targetOrgId: string | undefined;
+      if (parsed.data.orgId) {
+        try {
+          targetOrgId = await resolveVerifiedOrgId(userId, req, parsed.data.orgId);
+        } catch (err: any) {
+          return sendError(res, 'FORBIDDEN', err.message, 403);
+        }
+      }
+
+      const updated = await MeetingsService.updateMeeting(userId, id, parsed.data, activeOrgId, targetOrgId);
       if (!updated) {
         return sendError(res, 'NOT_FOUND', 'Meeting not found or unauthorized', 404);
       }
@@ -91,9 +111,10 @@ export class MeetingsController {
   public static async deleteMeeting(req: Request, res: Response) {
     try {
       const userId = req.user!.userId;
+      const orgId = extractRequestOrgId(req);
       const { id } = req.params;
 
-      const deleted = await MeetingsService.deleteMeeting(userId, id);
+      const deleted = await MeetingsService.deleteMeeting(userId, id, orgId);
       if (!deleted) {
         return sendError(res, 'NOT_FOUND', 'Meeting not found or unauthorized', 404);
       }
@@ -300,13 +321,14 @@ export class MeetingsController {
   public static async getDecisions(req: Request, res: Response) {
     try {
       const userId = req.user!.userId;
+      const orgId = extractRequestOrgId(req);
       const parsedFilters = DecisionFiltersSchema.safeParse(req.query);
 
       if (!parsedFilters.success) {
         return sendError(res, 'VALIDATION_ERROR', 'Invalid query parameters', 400, parsedFilters.error.format());
       }
 
-      const result = await MeetingsService.findDecisions(userId, parsedFilters.data);
+      const result = await MeetingsService.findDecisions(userId, parsedFilters.data, orgId);
       return sendSuccess(res, result);
     } catch (error) {
       console.error('Error fetching decisions log:', error);

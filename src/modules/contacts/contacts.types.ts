@@ -9,6 +9,7 @@ export const CreateContactInputSchema = z.object({
   handle: z.string().max(50).optional().nullable(),
   notes: z.string().max(5000).optional().nullable(),
   avatarUrl: z.string().url('Invalid URL format').optional().nullable().or(z.literal('')),
+  orgId: z.string().uuid().optional().nullable(),
 });
 
 export type CreateContactInput = z.infer<typeof CreateContactInputSchema>;

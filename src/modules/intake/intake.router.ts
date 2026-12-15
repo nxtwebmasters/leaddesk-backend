@@ -19,6 +19,7 @@ intakeRouter.get('/targets/:id/link-types', IntakeController.listTargetLinkTypes
 // Intake items
 intakeRouter.get('/items', IntakeController.listItems);
 intakeRouter.get('/items/:id', IntakeController.getItem);
+intakeRouter.get('/items/:id/attachments/:index', IntakeController.getItemAttachment);
 intakeRouter.post('/items/:id/ignore', IntakeController.ignoreItem);
 intakeRouter.post('/items/:id/restore', IntakeController.restoreItem);
 intakeRouter.post('/items/:id/convert', IntakeController.convertItem);

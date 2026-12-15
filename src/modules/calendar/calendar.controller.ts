@@ -8,18 +8,20 @@ import {
   RescheduleEventInputSchema,
 } from './calendar.types';
 import { TokenService } from '../auth/token.service';
+import { extractRequestOrgId, resolveVerifiedOrgId } from '../../common/utils/org-scope';
 
 export class CalendarController {
   public static async getEvents(req: Request, res: Response) {
     try {
       const userId = req.user!.userId;
+      const orgId = extractRequestOrgId(req);
       const parsed = CalendarEventsQuerySchema.safeParse(req.query);
 
       if (!parsed.success) {
         return sendError(res, 'VALIDATION_ERROR', 'Invalid calendar query', 400, parsed.error.format());
       }
 
-      const events = await CalendarService.getEvents(userId, parsed.data);
+      const events = await CalendarService.getEvents(userId, parsed.data, orgId);
       return sendSuccess(res, { events, count: events.length });
     } catch (error) {
       console.error('Error fetching calendar events:', error);
@@ -30,13 +32,14 @@ export class CalendarController {
   public static async rescheduleEvent(req: Request, res: Response) {
     try {
       const userId = req.user!.userId;
+      const orgId = extractRequestOrgId(req);
       const parsed = RescheduleEventInputSchema.safeParse(req.body);
 
       if (!parsed.success) {
         return sendError(res, 'VALIDATION_ERROR', 'Invalid reschedule payload', 400, parsed.error.format());
       }
 
-      const updated = await CalendarService.rescheduleEvent(userId, parsed.data);
+      const updated = await CalendarService.rescheduleEvent(userId, parsed.data, orgId);
       if (!updated) {
         return sendError(res, 'NOT_FOUND', 'Event or entity not found', 404);
       }
@@ -108,11 +111,18 @@ export class CalendarController {
 
   public static async createEvent(req: Request, res: Response) {
     try {
+      const userId = req.user!.userId;
       const parsed = CreateCalendarEventSchema.safeParse(req.body);
       if (!parsed.success) {
         return sendError(res, 'VALIDATION_ERROR', parsed.error.errors[0]?.message || 'Invalid event input', 400);
       }
-      const created = await CalendarService.createPersonalEvent(req.user!.userId, parsed.data);
+      let orgId: string | undefined;
+      try {
+        orgId = await resolveVerifiedOrgId(userId, req, parsed.data.orgId);
+      } catch (err: any) {
+        return sendError(res, 'FORBIDDEN', err.message, 403);
+      }
+      const created = await CalendarService.createPersonalEvent(userId, parsed.data, orgId);
       return sendSuccess(res, { event: created }, undefined, 201);
     } catch (error: any) {
       return sendError(res, 'INTERNAL_ERROR', error.message || 'Failed to create calendar event', 500);
@@ -121,7 +131,8 @@ export class CalendarController {
 
   public static async deleteEvent(req: Request, res: Response) {
     try {
-      const ok = await CalendarService.deletePersonalEvent(req.user!.userId, req.params.id);
+      const orgId = extractRequestOrgId(req);
+      const ok = await CalendarService.deletePersonalEvent(req.user!.userId, req.params.id, orgId);
       if (!ok) return sendError(res, 'NOT_FOUND', 'Calendar event not found', 404);
       return sendSuccess(res, { deleted: true });
     } catch (error: any) {
@@ -135,7 +146,8 @@ export class CalendarController {
       if (!parsed.success) {
         return sendError(res, 'VALIDATION_ERROR', parsed.error.errors[0]?.message || 'Invalid ICS URL', 400);
       }
-      const result = await CalendarService.importExternalIcsFeed(req.user!.userId, parsed.data.icsUrl);
+      const orgId = extractRequestOrgId(req);
+      const result = await CalendarService.importExternalIcsFeed(req.user!.userId, parsed.data.icsUrl, orgId);
       return sendSuccess(res, result);
     } catch (error: any) {
       return sendError(res, 'BAD_REQUEST', error.message || 'Failed to import external ICS feed', 400);

@@ -11,6 +11,7 @@ import { InboxService } from './inbox.service';
 import { AiDecompositionService } from './ai-decomposition.service';
 import { sendSuccess, sendError } from '../../common/response';
 import { InboxItemStatus } from '@prisma/client';
+import { extractRequestOrgId, resolveVerifiedOrgId } from '../../common/utils/org-scope';
 
 export class InboxController {
   public static async create(req: Request, res: Response) {
@@ -21,23 +22,32 @@ export class InboxController {
       return sendError(res, 'VALIDATION_ERROR', 'Invalid capture payload.', 400, parseResult.error.errors);
     }
 
-    const item = await InboxService.create(userId, parseResult.data);
+    let orgId: string | undefined;
+    try {
+      orgId = await resolveVerifiedOrgId(userId, req, parseResult.data.orgId);
+    } catch (err: any) {
+      return sendError(res, 'FORBIDDEN', err.message, 403);
+    }
+
+    const item = await InboxService.create(userId, parseResult.data, orgId);
     return sendSuccess(res, { item }, undefined, 201);
   }
 
   public static async list(req: Request, res: Response) {
     const userId = req.user!.userId;
+    const orgId = extractRequestOrgId(req);
     const statusQuery = req.query.status as InboxItemStatus | undefined;
 
-    const items = await InboxService.list(userId, statusQuery);
+    const items = await InboxService.list(userId, statusQuery, orgId);
     return sendSuccess(res, { items });
   }
 
   public static async getById(req: Request, res: Response) {
     const userId = req.user!.userId;
+    const orgId = extractRequestOrgId(req);
     const { id } = req.params;
 
-    const item = await InboxService.getById(userId, id);
+    const item = await InboxService.getById(userId, id, orgId);
     if (!item) {
       return sendError(res, 'NOT_FOUND', 'Inbox item not found.', 404);
     }
@@ -47,6 +57,7 @@ export class InboxController {
 
   public static async update(req: Request, res: Response) {
     const userId = req.user!.userId;
+    const orgId = extractRequestOrgId(req);
     const { id } = req.params;
 
     const parseResult = updateInboxItemSchema.safeParse(req.body);
@@ -54,7 +65,7 @@ export class InboxController {
       return sendError(res, 'VALIDATION_ERROR', 'Invalid update data.', 400, parseResult.error.errors);
     }
 
-    const updated = await InboxService.update(userId, id, parseResult.data);
+    const updated = await InboxService.update(userId, id, parseResult.data, orgId);
     if (!updated) {
       return sendError(res, 'NOT_FOUND', 'Inbox item not found.', 404);
     }
@@ -64,9 +75,10 @@ export class InboxController {
 
   public static async dismiss(req: Request, res: Response) {
     const userId = req.user!.userId;
+    const orgId = extractRequestOrgId(req);
     const { id } = req.params;
 
-    const dismissed = await InboxService.dismiss(userId, id);
+    const dismissed = await InboxService.dismiss(userId, id, orgId);
     if (!dismissed) {
       return sendError(res, 'NOT_FOUND', 'Inbox item not found.', 404);
     }
@@ -76,6 +88,7 @@ export class InboxController {
 
   public static async convert(req: Request, res: Response) {
     const userId = req.user!.userId;
+    const orgId = extractRequestOrgId(req);
     const { id } = req.params;
 
     const parseResult = convertInboxSchema.safeParse(req.body);
@@ -84,7 +97,7 @@ export class InboxController {
     }
 
     try {
-      const result = await InboxService.convert(userId, id, parseResult.data);
+      const result = await InboxService.convert(userId, id, parseResult.data, orgId);
       if (!result.success) {
         return sendError(res, result.code || 'BAD_REQUEST', result.message || 'Conversion failed.', 400);
       }
@@ -98,13 +111,14 @@ export class InboxController {
 
   public static async sync(req: Request, res: Response) {
     const userId = req.user!.userId;
+    const orgId = extractRequestOrgId(req);
     const parseResult = syncInboxSchema.safeParse(req.body);
 
     if (!parseResult.success) {
       return sendError(res, 'VALIDATION_ERROR', 'Invalid sync payload.', 400, parseResult.error.errors);
     }
 
-    const items = await InboxService.sync(userId, parseResult.data.items);
+    const items = await InboxService.sync(userId, parseResult.data.items, orgId);
     return sendSuccess(res, { syncedCount: items.length, items });
   }
 
@@ -143,7 +157,8 @@ export class InboxController {
       }
 
       const userId = req.user!.userId;
-      const result = await InboxService.batchCreate(userId, parseResult.data);
+      const orgId = extractRequestOrgId(req);
+      const result = await InboxService.batchCreate(userId, parseResult.data, orgId);
       return sendSuccess(res, result, undefined, 201);
     } catch (error: any) {
       console.error('Error in batch creation:', error);

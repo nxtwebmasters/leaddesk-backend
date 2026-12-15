@@ -24,6 +24,7 @@ export const createTaskSchema = z.object({
   assigneeEmail: z.string().email().optional().nullable(),
   sourceUrl: z.string().url().optional().nullable(),
   sourceSystem: z.string().optional().nullable(),
+  orgId: z.string().uuid().optional().nullable(),
 });
 
 export const updateTaskSchema = createTaskSchema.partial();

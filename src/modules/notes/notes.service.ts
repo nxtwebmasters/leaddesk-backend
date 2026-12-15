@@ -1,6 +1,7 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '../../common/prisma';
 import { CreateNoteInput, UpdateNoteInput, NoteFilters } from './notes.types';
+import { orgFilter } from '../../common/utils/org-scope';
 
 export class NotesService {
   private static async getOrCreateTagIds(tagNames: string[]): Promise<string[]> {
@@ -29,9 +30,10 @@ export class NotesService {
     return tagIds;
   }
 
-  public static async findNotes(userId: string, filters: NoteFilters) {
+  public static async findNotes(userId: string, filters: NoteFilters, orgId?: string) {
     const where: Prisma.NoteWhereInput = {
       userId,
+      ...orgFilter(orgId),
     };
 
     if (filters.isPinned !== undefined) {
@@ -85,9 +87,9 @@ export class NotesService {
     };
   }
 
-  public static async getNoteById(userId: string, noteId: string) {
+  public static async getNoteById(userId: string, noteId: string, orgId?: string) {
     const note = await prisma.note.findFirst({
-      where: { id: noteId, userId },
+      where: { id: noteId, userId, ...orgFilter(orgId) },
       include: {
         tags: {
           include: {
@@ -107,12 +109,13 @@ export class NotesService {
     };
   }
 
-  public static async createNote(userId: string, data: CreateNoteInput) {
+  public static async createNote(userId: string, data: CreateNoteInput, orgId?: string) {
     const tagIds = await this.getOrCreateTagIds(data.tags || []);
 
     const note = await prisma.note.create({
       data: {
         userId,
+        orgId: orgId ?? null,
         title: data.title,
         content: data.content,
         isPinned: data.isPinned || false,
@@ -136,9 +139,9 @@ export class NotesService {
     };
   }
 
-  public static async updateNote(userId: string, noteId: string, data: UpdateNoteInput) {
+  public static async updateNote(userId: string, noteId: string, data: UpdateNoteInput, orgId?: string, targetOrgId?: string) {
     const existing = await prisma.note.findFirst({
-      where: { id: noteId, userId },
+      where: { id: noteId, userId, ...orgFilter(orgId) },
     });
 
     if (!existing) {
@@ -169,6 +172,7 @@ export class NotesService {
       const updated = await tx.note.update({
         where: { id: noteId },
         data: {
+          orgId: targetOrgId !== undefined ? targetOrgId : existing.orgId,
           title: data.title ?? undefined,
           content: data.content ?? undefined,
           isPinned: data.isPinned !== undefined ? data.isPinned : undefined,
@@ -192,9 +196,9 @@ export class NotesService {
     };
   }
 
-  public static async deleteNote(userId: string, noteId: string) {
+  public static async deleteNote(userId: string, noteId: string, orgId?: string) {
     const existing = await prisma.note.findFirst({
-      where: { id: noteId, userId },
+      where: { id: noteId, userId, ...orgFilter(orgId) },
     });
 
     if (!existing) {
@@ -208,7 +212,7 @@ export class NotesService {
     return true;
   }
 
-  public static async getTags(userId: string) {
+  public static async getTags(userId: string, orgId?: string) {
     // Return all tags associated with user's notes and their frequency
     const tags = await prisma.tag.findMany({
       where: {
@@ -216,6 +220,7 @@ export class NotesService {
           some: {
             note: {
               userId,
+              ...orgFilter(orgId),
             },
           },
         },
@@ -225,7 +230,7 @@ export class NotesService {
           select: {
             notes: {
               where: {
-                note: { userId },
+                note: { userId, ...orgFilter(orgId) },
               },
             },
           },

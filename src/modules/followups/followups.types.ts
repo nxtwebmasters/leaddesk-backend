@@ -11,6 +11,7 @@ export const createFollowUpSchema = z.object({
   nextFollowUpAt: z.string().datetime('Valid next follow-up ISO date required'),
   taskId: z.string().uuid().optional().nullable(),
   meetingId: z.string().uuid().optional().nullable(),
+  orgId: z.string().uuid().optional().nullable(),
 });
 
 export const updateFollowUpSchema = createFollowUpSchema.partial().extend({

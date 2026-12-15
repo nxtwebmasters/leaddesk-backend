@@ -1,9 +1,10 @@
 import { TaskStatus, TaskType, FollowUpStatus, InboxItemStatus } from '@prisma/client';
 import { prisma } from '../../common/prisma';
 import { getTimezoneDayBounds } from '../../common/timezone';
+import { orgFilter } from '../../common/utils/org-scope';
 
 export class DashboardService {
-  public static async getMetrics(userId: string) {
+  public static async getMetrics(userId: string, orgId?: string) {
     const user = await prisma.user.findUnique({
       where: { id: userId },
       select: {
@@ -15,7 +16,8 @@ export class DashboardService {
       },
     });
     const { startOfDay, endOfDay, now } = getTimezoneDayBounds(user?.timezone || 'UTC');
-    const orgIds = user?.orgMemberships.map((m) => m.orgId) || [];
+    const orgIds = orgId ? [orgId] : user?.orgMemberships.map((m) => m.orgId) || [];
+    const scoped = orgFilter(orgId);
 
     const activeTaskStatuses: TaskStatus[] = [
       TaskStatus.INBOX,
@@ -43,6 +45,7 @@ export class DashboardService {
       prisma.inboxItem.count({
         where: {
           userId,
+          ...scoped,
           status: InboxItemStatus.NEW,
         },
       }),
@@ -51,6 +54,7 @@ export class DashboardService {
       prisma.task.findMany({
         where: {
           userId,
+          ...scoped,
           status: { in: activeTaskStatuses },
           dueAt: { lt: now },
         },
@@ -71,6 +75,7 @@ export class DashboardService {
       prisma.task.count({
         where: {
           userId,
+          ...scoped,
           status: { in: activeTaskStatuses },
           dueAt: { gte: startOfDay, lte: endOfDay },
         },
@@ -80,6 +85,7 @@ export class DashboardService {
       prisma.task.count({
         where: {
           userId,
+          ...scoped,
           completedAt: { gte: startOfDay, lte: endOfDay },
         },
       }),
@@ -88,6 +94,7 @@ export class DashboardService {
       prisma.task.findMany({
         where: {
           userId,
+          ...scoped,
           status: TaskStatus.WAITING,
         },
         orderBy: { updatedAt: 'desc' },
@@ -106,6 +113,7 @@ export class DashboardService {
       prisma.followUp.findMany({
         where: {
           userId,
+          ...scoped,
           status: { in: activeFollowUpStatuses },
           nextFollowUpAt: { lte: endOfDay },
         },
@@ -124,6 +132,7 @@ export class DashboardService {
       prisma.meeting.findMany({
         where: {
           userId,
+          ...scoped,
           startedAt: { gte: startOfDay, lte: endOfDay },
         },
         orderBy: { startedAt: 'asc' },
@@ -144,7 +153,7 @@ export class DashboardService {
       // 8. 5 Most recent decisions
       prisma.decision.findMany({
         where: {
-          meeting: { userId },
+          meeting: { userId, ...scoped },
         },
         orderBy: { decidedAt: 'desc' },
         take: 5,
@@ -160,6 +169,7 @@ export class DashboardService {
       prisma.task.count({
         where: {
           userId,
+          ...scoped,
           status: { in: activeTaskStatuses },
           dueAt: { lt: now },
         },
@@ -167,6 +177,7 @@ export class DashboardService {
       prisma.task.count({
         where: {
           userId,
+          ...scoped,
           type: TaskType.DELEGATED,
           status: { in: activeTaskStatuses },
           dueAt: { lt: now },
@@ -175,6 +186,7 @@ export class DashboardService {
       prisma.followUp.count({
         where: {
           userId,
+          ...scoped,
           status: { in: activeFollowUpStatuses },
           nextFollowUpAt: { lt: startOfDay },
         },
@@ -235,7 +247,8 @@ export class DashboardService {
     };
   }
 
-  public static async getMyDay(userId: string, targetDateStr?: string) {
+  public static async getMyDay(userId: string, targetDateStr?: string, orgId?: string) {
+    const scoped = orgFilter(orgId);
     const user = await prisma.user.findUnique({
       where: { id: userId },
       select: { timezone: true },
@@ -254,6 +267,7 @@ export class DashboardService {
     const topPriorities = await prisma.task.findMany({
       where: {
         userId,
+        ...scoped,
         status: { in: activeTaskStatuses },
         OR: [
           { dueAt: { gte: startOfDay, lte: endOfDay } },
@@ -278,6 +292,7 @@ export class DashboardService {
     const meetings = await prisma.meeting.findMany({
       where: {
         userId,
+        ...scoped,
         startedAt: { gte: startOfDay, lte: endOfDay },
       },
       orderBy: { startedAt: 'asc' },
@@ -296,6 +311,7 @@ export class DashboardService {
     const tasksDue = await prisma.task.findMany({
       where: {
         userId,
+        ...scoped,
         dueAt: { gte: startOfDay, lte: endOfDay },
       },
       orderBy: { dueAt: 'asc' },
@@ -313,6 +329,7 @@ export class DashboardService {
     const followupsDue = await prisma.followUp.findMany({
       where: {
         userId,
+        ...scoped,
         nextFollowUpAt: { gte: startOfDay, lte: endOfDay },
       },
       orderBy: { nextFollowUpAt: 'asc' },

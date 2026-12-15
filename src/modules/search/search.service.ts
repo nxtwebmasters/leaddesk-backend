@@ -1,4 +1,5 @@
 import { prisma } from '../../common/prisma';
+import { orgFilter } from '../../common/utils/org-scope';
 import {
   SearchResultItem,
   SearchResponse,
@@ -27,7 +28,7 @@ export class SearchService {
     return snippet;
   }
 
-  static async searchAll(userId: string, query: string, limit = 20): Promise<SearchResponse> {
+  static async searchAll(userId: string, query: string, limit = 20, orgId?: string): Promise<SearchResponse> {
     const q = query.trim();
     if (!q) {
       return {
@@ -46,6 +47,7 @@ export class SearchService {
     }
 
     const perCategoryLimit = Math.min(8, limit);
+    const scoped = orgFilter(orgId);
 
     // Parallel searches across all 6 core entities
     const [tasks, contacts, followUps, meetings, notes, decisions] = await Promise.all([
@@ -53,6 +55,7 @@ export class SearchService {
       prisma.task.findMany({
         where: {
           userId,
+          ...scoped,
           status: { not: 'CANCELLED' },
           OR: [
             { title: { contains: q, mode: 'insensitive' } },
@@ -68,6 +71,7 @@ export class SearchService {
       prisma.contact.findMany({
         where: {
           userId,
+          ...scoped,
           OR: [
             { name: { contains: q, mode: 'insensitive' } },
             { role: { contains: q, mode: 'insensitive' } },
@@ -84,6 +88,7 @@ export class SearchService {
       prisma.followUp.findMany({
         where: {
           userId,
+          ...scoped,
           status: { not: 'CANCELLED' },
           OR: [
             { subject: { contains: q, mode: 'insensitive' } },
@@ -100,6 +105,7 @@ export class SearchService {
       prisma.meeting.findMany({
         where: {
           userId,
+          ...scoped,
           OR: [
             { title: { contains: q, mode: 'insensitive' } },
             { description: { contains: q, mode: 'insensitive' } },
@@ -115,6 +121,7 @@ export class SearchService {
       prisma.note.findMany({
         where: {
           userId,
+          ...scoped,
           OR: [
             { title: { contains: q, mode: 'insensitive' } },
             { content: { contains: q, mode: 'insensitive' } },
@@ -126,20 +133,28 @@ export class SearchService {
 
       // 6. Decisions
       prisma.decision.findMany({
-        where: {
-          OR: [
-            { userId },
-            { meeting: { userId } },
-          ],
-          AND: [
-            {
+        where: orgId
+          ? {
+              meeting: { userId, orgId },
               OR: [
                 { title: { contains: q, mode: 'insensitive' } },
                 { description: { contains: q, mode: 'insensitive' } },
               ],
+            }
+          : {
+              OR: [
+                { userId },
+                { meeting: { userId } },
+              ],
+              AND: [
+                {
+                  OR: [
+                    { title: { contains: q, mode: 'insensitive' } },
+                    { description: { contains: q, mode: 'insensitive' } },
+                  ],
+                },
+              ],
             },
-          ],
-        },
         include: {
           meeting: {
             select: { title: true },

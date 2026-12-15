@@ -4,6 +4,7 @@ import { TaskStatus, Prisma } from '@prisma/client';
 import { EmailService } from '../email/email.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { JiraLinearSyncService } from '../integrations/jira-linear-sync.service';
+import { orgFilter } from '../../common/utils/org-scope';
 
 async function dispatchTaskAssignmentNotice(
   assignerUserId: string,
@@ -55,10 +56,11 @@ async function dispatchTaskAssignmentNotice(
 }
 
 export class TasksService {
-  public static async create(userId: string, data: CreateTaskInput) {
+  public static async create(userId: string, data: CreateTaskInput, orgId?: string) {
     const created = await prisma.task.create({
       data: {
         userId,
+        orgId: orgId ?? null,
         title: data.title,
         description: data.description,
         priority: data.priority,
@@ -82,9 +84,10 @@ export class TasksService {
     return created;
   }
 
-  public static async list(userId: string, query: TaskQueryInput) {
+  public static async list(userId: string, query: TaskQueryInput, orgId?: string) {
     const where: Prisma.TaskWhereInput = {
       userId,
+      ...orgFilter(orgId),
       archivedAt: null,
     };
 
@@ -133,9 +136,9 @@ export class TasksService {
     });
   }
 
-  public static async getById(userId: string, id: string) {
+  public static async getById(userId: string, id: string, orgId?: string) {
     return prisma.task.findFirst({
-      where: { id, userId },
+      where: { id, userId, ...orgFilter(orgId) },
       include: {
         subtasks: {
           orderBy: { sortOrder: 'asc' },
@@ -148,9 +151,9 @@ export class TasksService {
     });
   }
 
-  public static async update(userId: string, id: string, data: UpdateTaskInput) {
+  public static async update(userId: string, id: string, data: UpdateTaskInput, orgId?: string, targetOrgId?: string) {
     const existing = await prisma.task.findFirst({
-      where: { id, userId },
+      where: { id, userId, ...orgFilter(orgId) },
     });
 
     if (!existing) {
@@ -160,6 +163,7 @@ export class TasksService {
     const updated = await prisma.task.update({
       where: { id },
       data: {
+        orgId: targetOrgId !== undefined ? targetOrgId : existing.orgId,
         title: data.title ?? existing.title,
         description: data.description !== undefined ? data.description : existing.description,
         priority: data.priority ?? existing.priority,
@@ -200,9 +204,9 @@ export class TasksService {
     return updated;
   }
 
-  public static async updateStatus(userId: string, id: string, status: TaskStatus) {
+  public static async updateStatus(userId: string, id: string, status: TaskStatus, orgId?: string) {
     const existing = await prisma.task.findFirst({
-      where: { id, userId },
+      where: { id, userId, ...orgFilter(orgId) },
     });
 
     if (!existing) {
@@ -231,11 +235,12 @@ export class TasksService {
     return updated;
   }
 
-  public static async bulkUpdateStatus(userId: string, taskIds: string[], status: TaskStatus) {
+  public static async bulkUpdateStatus(userId: string, taskIds: string[], status: TaskStatus, orgId?: string) {
     const matchingTasks = await prisma.task.findMany({
       where: {
         id: { in: taskIds },
         userId,
+        ...orgFilter(orgId),
       },
       select: { id: true, status: true, externalKey: true, sourceSystem: true },
     });
@@ -249,6 +254,7 @@ export class TasksService {
       where: {
         id: { in: ids },
         userId,
+        ...orgFilter(orgId),
       },
       data: {
         status,
@@ -267,16 +273,16 @@ export class TasksService {
     }
 
     const updatedTasks = await prisma.task.findMany({
-      where: { id: { in: ids }, userId },
+      where: { id: { in: ids }, userId, ...orgFilter(orgId) },
       include: { subtasks: true },
     });
 
     return { updatedCount: updatedTasks.length, tasks: updatedTasks };
   }
 
-  public static async syncToExternal(userId: string, id: string) {
+  public static async syncToExternal(userId: string, id: string, orgId?: string) {
     const existing = await prisma.task.findFirst({
-      where: { id, userId },
+      where: { id, userId, ...orgFilter(orgId) },
     });
 
     if (!existing) {
@@ -301,9 +307,9 @@ export class TasksService {
     };
   }
 
-  public static async delete(userId: string, id: string) {
+  public static async delete(userId: string, id: string, orgId?: string) {
     const existing = await prisma.task.findFirst({
-      where: { id, userId },
+      where: { id, userId, ...orgFilter(orgId) },
     });
 
     if (!existing) {
@@ -318,9 +324,9 @@ export class TasksService {
   }
 
   // Subtask Management
-  public static async addSubtask(userId: string, taskId: string, title: string) {
+  public static async addSubtask(userId: string, taskId: string, title: string, orgId?: string) {
     const task = await prisma.task.findFirst({
-      where: { id: taskId, userId },
+      where: { id: taskId, userId, ...orgFilter(orgId) },
     });
 
     if (!task) {
@@ -342,10 +348,11 @@ export class TasksService {
     userId: string,
     taskId: string,
     subtaskId: string,
-    data: { title?: string; isCompleted?: boolean }
+    data: { title?: string; isCompleted?: boolean },
+    orgId?: string
   ) {
     const task = await prisma.task.findFirst({
-      where: { id: taskId, userId },
+      where: { id: taskId, userId, ...orgFilter(orgId) },
     });
 
     if (!task) {
@@ -358,9 +365,9 @@ export class TasksService {
     });
   }
 
-  public static async deleteSubtask(userId: string, taskId: string, subtaskId: string) {
+  public static async deleteSubtask(userId: string, taskId: string, subtaskId: string, orgId?: string) {
     const task = await prisma.task.findFirst({
-      where: { id: taskId, userId },
+      where: { id: taskId, userId, ...orgFilter(orgId) },
     });
 
     if (!task) {

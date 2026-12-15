@@ -1,11 +1,13 @@
 import { Prisma, TaskStatus, FollowUpStatus } from '@prisma/client';
 import { prisma } from '../../common/prisma';
 import { CreateContactInput, UpdateContactInput, ContactFilters } from './contacts.types';
+import { orgFilter } from '../../common/utils/org-scope';
 
 export class ContactsService {
-  public static async findContacts(userId: string, filters: ContactFilters) {
+  public static async findContacts(userId: string, filters: ContactFilters, orgId?: string) {
     const where: Prisma.ContactWhereInput = {
       userId,
+      ...orgFilter(orgId),
     };
 
     if (filters.role) {
@@ -61,9 +63,9 @@ export class ContactsService {
     };
   }
 
-  public static async getContactById(userId: string, contactId: string) {
+  public static async getContactById(userId: string, contactId: string, orgId?: string) {
     const contact = await prisma.contact.findFirst({
-      where: { id: contactId, userId },
+      where: { id: contactId, userId, ...orgFilter(orgId) },
       include: {
         _count: {
           select: {
@@ -77,10 +79,11 @@ export class ContactsService {
     return contact;
   }
 
-  public static async createContact(userId: string, data: CreateContactInput) {
+  public static async createContact(userId: string, data: CreateContactInput, orgId?: string) {
     const contact = await prisma.contact.create({
       data: {
         userId,
+        orgId: orgId ?? null,
         name: data.name,
         role: data.role || null,
         organization: data.organization || null,
@@ -103,9 +106,9 @@ export class ContactsService {
     return contact;
   }
 
-  public static async updateContact(userId: string, contactId: string, data: UpdateContactInput) {
+  public static async updateContact(userId: string, contactId: string, data: UpdateContactInput, orgId?: string, targetOrgId?: string) {
     const existing = await prisma.contact.findFirst({
-      where: { id: contactId, userId },
+      where: { id: contactId, userId, ...orgFilter(orgId) },
     });
 
     if (!existing) {
@@ -115,6 +118,7 @@ export class ContactsService {
     const updated = await prisma.contact.update({
       where: { id: contactId },
       data: {
+        orgId: targetOrgId !== undefined ? targetOrgId : existing.orgId,
         name: data.name ?? undefined,
         role: data.role !== undefined ? data.role : undefined,
         organization: data.organization !== undefined ? data.organization : undefined,
@@ -137,9 +141,9 @@ export class ContactsService {
     return updated;
   }
 
-  public static async deleteContact(userId: string, contactId: string) {
+  public static async deleteContact(userId: string, contactId: string, orgId?: string) {
     const existing = await prisma.contact.findFirst({
-      where: { id: contactId, userId },
+      where: { id: contactId, userId, ...orgFilter(orgId) },
     });
 
     if (!existing) {
@@ -153,9 +157,9 @@ export class ContactsService {
     return true;
   }
 
-  public static async getContactDossier(userId: string, contactId: string) {
+  public static async getContactDossier(userId: string, contactId: string, orgId?: string) {
     const contact = await prisma.contact.findFirst({
-      where: { id: contactId, userId },
+      where: { id: contactId, userId, ...orgFilter(orgId) },
     });
 
     if (!contact) {
@@ -167,6 +171,7 @@ export class ContactsService {
       prisma.task.findMany({
         where: {
           userId,
+          ...orgFilter(orgId),
           OR: [
             { contactId },
             { assigneeName: { equals: contact.name, mode: 'insensitive' } },
@@ -187,6 +192,7 @@ export class ContactsService {
       prisma.task.count({
         where: {
           userId,
+          ...orgFilter(orgId),
           OR: [
             { contactId },
             { assigneeName: { equals: contact.name, mode: 'insensitive' } },
@@ -201,6 +207,7 @@ export class ContactsService {
       prisma.followUp.findMany({
         where: {
           userId,
+          ...orgFilter(orgId),
           OR: [
             { contactId },
             { contactName: { equals: contact.name, mode: 'insensitive' } },
@@ -220,6 +227,7 @@ export class ContactsService {
       prisma.followUp.count({
         where: {
           userId,
+          ...orgFilter(orgId),
           OR: [
             { contactId },
             { contactName: { equals: contact.name, mode: 'insensitive' } },
@@ -233,6 +241,7 @@ export class ContactsService {
     const relatedMeetings = await prisma.meeting.findMany({
       where: {
         userId,
+        ...orgFilter(orgId),
         OR: [
           { title: { contains: contact.name, mode: 'insensitive' } },
           { notesMarkdown: { contains: contact.name, mode: 'insensitive' } },

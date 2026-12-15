@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import { prisma } from '../../common/prisma';
+import { orgFilter } from '../../common/utils/org-scope';
 import {
   CalendarEventsQuery,
   CreateCalendarEventInput,
@@ -45,7 +46,7 @@ function unescapeIcsText(val: string): string {
 }
 
 export class CalendarService {
-  public static async getEvents(userId: string, query: CalendarEventsQuery): Promise<UnifiedCalendarEvent[]> {
+  public static async getEvents(userId: string, query: CalendarEventsQuery, orgId?: string): Promise<UnifiedCalendarEvent[]> {
     const now = new Date();
     const from = query.from || new Date(now.getFullYear(), now.getMonth() - 1, 1);
     const to = query.to || new Date(now.getFullYear(), now.getMonth() + 2, 0, 23, 59, 59, 999);
@@ -61,6 +62,7 @@ export class CalendarService {
         ? prisma.meeting.findMany({
             where: {
               userId,
+              ...orgFilter(orgId),
               startedAt: { gte: from, lte: to },
             },
             orderBy: { startedAt: 'asc' },
@@ -70,6 +72,7 @@ export class CalendarService {
         ? prisma.task.findMany({
             where: {
               userId,
+              ...orgFilter(orgId),
               dueAt: { gte: from, lte: to },
             },
             orderBy: { dueAt: 'asc' },
@@ -79,6 +82,7 @@ export class CalendarService {
         ? prisma.followUp.findMany({
             where: {
               userId,
+              ...orgFilter(orgId),
               nextFollowUpAt: { gte: from, lte: to },
             },
             orderBy: { nextFollowUpAt: 'asc' },
@@ -87,6 +91,7 @@ export class CalendarService {
       prisma.calendarEvent.findMany({
         where: {
           userId,
+          ...orgFilter(orgId),
           startAt: { gte: from, lte: to },
         },
         orderBy: { startAt: 'asc' },
@@ -155,11 +160,11 @@ export class CalendarService {
     return events;
   }
 
-  public static async rescheduleEvent(userId: string, input: RescheduleEventInput) {
+  public static async rescheduleEvent(userId: string, input: RescheduleEventInput, orgId?: string) {
     const { entityType, entityId, newDate } = input;
 
     if (entityType === 'TASK') {
-      const task = await prisma.task.findFirst({ where: { id: entityId, userId } });
+      const task = await prisma.task.findFirst({ where: { id: entityId, userId, ...orgFilter(orgId) } });
       if (!task) return null;
       return prisma.task.update({
         where: { id: entityId },
@@ -168,7 +173,7 @@ export class CalendarService {
     }
 
     if (entityType === 'FOLLOW_UP') {
-      const followUp = await prisma.followUp.findFirst({ where: { id: entityId, userId } });
+      const followUp = await prisma.followUp.findFirst({ where: { id: entityId, userId, ...orgFilter(orgId) } });
       if (!followUp) return null;
       return prisma.followUp.update({
         where: { id: entityId },
@@ -177,7 +182,7 @@ export class CalendarService {
     }
 
     if (entityType === 'MEETING') {
-      const meeting = await prisma.meeting.findFirst({ where: { id: entityId, userId } });
+      const meeting = await prisma.meeting.findFirst({ where: { id: entityId, userId, ...orgFilter(orgId) } });
       if (!meeting) return null;
 
       let newEndedAt = meeting.endedAt;
@@ -196,7 +201,7 @@ export class CalendarService {
     }
 
     if (entityType === 'PERSONAL') {
-      const ev = await prisma.calendarEvent.findFirst({ where: { id: entityId, userId } });
+      const ev = await prisma.calendarEvent.findFirst({ where: { id: entityId, userId, ...orgFilter(orgId) } });
       if (!ev) return null;
       let newEndAt = ev.endAt;
       if (ev.endAt && ev.startAt) {
@@ -212,10 +217,11 @@ export class CalendarService {
     return null;
   }
 
-  public static async createPersonalEvent(userId: string, input: CreateCalendarEventInput) {
+  public static async createPersonalEvent(userId: string, input: CreateCalendarEventInput, orgId?: string) {
     return prisma.calendarEvent.create({
       data: {
         userId,
+        orgId: orgId ?? null,
         title: input.title,
         description: input.description || null,
         eventType: input.eventType,
@@ -228,8 +234,8 @@ export class CalendarService {
     });
   }
 
-  public static async deletePersonalEvent(userId: string, eventId: string): Promise<boolean> {
-    const existing = await prisma.calendarEvent.findFirst({ where: { id: eventId, userId } });
+  public static async deletePersonalEvent(userId: string, eventId: string, orgId?: string): Promise<boolean> {
+    const existing = await prisma.calendarEvent.findFirst({ where: { id: eventId, userId, ...orgFilter(orgId) } });
     if (!existing) return false;
     await prisma.calendarEvent.delete({ where: { id: eventId } });
     return true;
@@ -271,7 +277,7 @@ export class CalendarService {
     return user.id;
   }
 
-  public static async importExternalIcsFeed(userId: string, icsUrlInput?: string): Promise<{
+  public static async importExternalIcsFeed(userId: string, icsUrlInput?: string, orgId?: string): Promise<{
     importedCount: number;
     icsUrl: string;
   }> {
@@ -340,6 +346,7 @@ export class CalendarService {
         },
         create: {
           userId,
+          orgId: orgId ?? null,
           title: summary.slice(0, 180),
           description: description || null,
           eventType: 'MEETING',

@@ -116,7 +116,7 @@ export class IntakeService {
   }
 
   public static async getItem(orgId: string, id: string) {
-    const item = await prisma.intakeItem.findFirst({ where: { id, orgId }, select: ITEM_SELECT });
+    const item = await prisma.intakeItem.findFirst({ where: { id, orgId }, select: { ...ITEM_SELECT, raw: true } });
     if (!item) throw new Error('Intake item not found');
     return item;
   }

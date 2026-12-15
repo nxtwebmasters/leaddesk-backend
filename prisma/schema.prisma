@@ -213,8 +213,10 @@ model InboxItem {
 
   userId              String          @db.Uuid
   user                User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  orgId               String?         @db.Uuid
 
   @@index([userId, status, capturedAt])
+  @@index([userId, orgId])
   @@map("inbox_items")
 }
 
@@ -246,6 +248,7 @@ model Task {
 
   userId         String          @db.Uuid
   user           User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  orgId          String?         @db.Uuid
 
   subtasks       Subtask[]
   followUps      FollowUp[]
@@ -257,6 +260,7 @@ model Task {
   @@index([userId, status, dueAt])
   @@index([userId, priority])
   @@index([userId, updatedAt])
+  @@index([userId, orgId])
   @@map("tasks")
 }
 
@@ -303,8 +307,10 @@ model FollowUp {
 
   // Set on auto-created PR review SLA follow-ups so they can be closed when the PR is acted on
   pullRequestWatchId String?     @db.Uuid
+  orgId              String?     @db.Uuid
 
   @@index([userId, status, nextFollowUpAt])
+  @@index([userId, orgId])
   @@index([pullRequestWatchId])
   @@map("follow_ups")
 }
@@ -330,6 +336,7 @@ model Meeting {
 
   userId         String          @db.Uuid
   user           User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  orgId          String?         @db.Uuid
 
   actions        MeetingAction[]
   decisions      Decision[]
@@ -338,6 +345,7 @@ model Meeting {
   attachments    Attachment[]
 
   @@index([userId, startedAt])
+  @@index([userId, orgId])
   @@map("meetings")
 }
 
@@ -392,11 +400,13 @@ model Note {
 
   userId      String       @db.Uuid
   user        User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  orgId       String?      @db.Uuid
 
   tags        NoteTag[]
   attachments Attachment[]
 
   @@index([userId, updatedAt])
+  @@index([userId, orgId])
   @@map("notes")
 }
 
@@ -449,9 +459,11 @@ model CalendarEvent {
 
   userId       String            @db.Uuid
   user         User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  orgId        String?           @db.Uuid
 
   @@unique([userId, externalUid])
   @@index([userId, startAt])
+  @@index([userId, orgId])
   @@map("calendar_events")
 }
 
@@ -471,8 +483,10 @@ model Reminder {
 
   meetingId String?        @db.Uuid
   meeting   Meeting?       @relation(fields: [meetingId], references: [id], onDelete: Cascade)
+  orgId     String?        @db.Uuid
 
   @@index([userId, status, remindAt])
+  @@index([userId, orgId])
   @@map("reminders")
 }
 
@@ -515,11 +529,13 @@ model Contact {
 
   userId       String     @db.Uuid
   user         User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  orgId        String?    @db.Uuid
 
   tasks        Task[]     @relation("ContactTasks")
   followUps    FollowUp[] @relation("ContactFollowUps")
 
   @@index([userId, name])
+  @@index([userId, orgId])
   @@map("contacts")
 }
 
@@ -892,6 +908,7 @@ enum IntegrationProvider {
   TEAMS
   CLICKUP
   GENERIC_REST
+  OPSTOOL
 }
 
 enum IntakeTriageStatus {

@@ -1,4 +1,5 @@
 import { prisma } from '../../common/prisma';
+import { orgFilter } from '../../common/utils/org-scope';
 import {
   WeeklyDigestData,
   DigestMetrics,
@@ -36,9 +37,11 @@ export class ReportsService {
   static async generateWeeklyDigest(
     userId: string,
     startDateStr?: string,
-    endDateStr?: string
+    endDateStr?: string,
+    orgId?: string
   ): Promise<WeeklyDigestData> {
     const { start, end } = this.getWeekRange(startDateStr, endDateStr);
+    const scoped = orgFilter(orgId);
 
     // Next week window for upcoming items
     const nextWeekStart = new Date(end.getTime() + 1);
@@ -58,6 +61,7 @@ export class ReportsService {
       prisma.task.findMany({
         where: {
           userId,
+          ...scoped,
           status: 'COMPLETED',
           updatedAt: { gte: start, lte: end },
         },
@@ -66,10 +70,15 @@ export class ReportsService {
 
       // 2. Decisions logged in range
       prisma.decision.findMany({
-        where: {
-          OR: [{ userId }, { meeting: { userId } }],
-          decidedAt: { gte: start, lte: end },
-        },
+        where: orgId
+          ? {
+              meeting: { userId, orgId },
+              decidedAt: { gte: start, lte: end },
+            }
+          : {
+              OR: [{ userId }, { meeting: { userId } }],
+              decidedAt: { gte: start, lte: end },
+            },
         include: {
           meeting: { select: { title: true } },
         },
@@ -80,6 +89,7 @@ export class ReportsService {
       prisma.meeting.findMany({
         where: {
           userId,
+          ...scoped,
           startedAt: { gte: start, lte: end },
         },
         include: {
@@ -93,6 +103,7 @@ export class ReportsService {
       prisma.followUp.findMany({
         where: {
           userId,
+          ...scoped,
           status: { in: ['OPEN', 'WAITING'] },
         },
         orderBy: { nextFollowUpAt: 'asc' },
@@ -103,6 +114,7 @@ export class ReportsService {
       prisma.task.findMany({
         where: {
           userId,
+          ...scoped,
           status: { in: ['INBOX', 'PLANNED', 'IN_PROGRESS', 'WAITING'] },
           dueAt: { gte: start, lte: nextWeekEnd },
         },
@@ -114,6 +126,7 @@ export class ReportsService {
       prisma.task.count({
         where: {
           userId,
+          ...scoped,
           status: { in: ['INBOX', 'PLANNED', 'IN_PROGRESS', 'WAITING'] },
           priority: { in: ['HIGH', 'URGENT'] },
         },

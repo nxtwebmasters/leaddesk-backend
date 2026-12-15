@@ -1,4 +1,6 @@
+import fs from 'fs';
 import { Request, Response } from 'express';
+import { IntakeAttachmentsService } from './intake-attachments.service';
 import { sendError, sendSuccess } from '../../common/response';
 import { IntakeService } from './intake.service';
 import { IntakeStatusSyncService } from './intake-status-sync.service';
@@ -232,6 +234,21 @@ export class IntakeController {
       const parsed = linkSyncSchema.safeParse(req.body);
       if (!parsed.success) return invalid(res, parsed.error);
       return sendSuccess(res, await IntakeTargetActionsService.setLinkSync(orgOf(req), req.params.id, parsed.data, metaOf(req)));
+    } catch (err: any) {
+      return fail(res, err);
+    }
+  }
+
+  public static async getItemAttachment(req: Request, res: Response) {
+    try {
+      const index = Number(req.params.index);
+      const file = await IntakeAttachmentsService.getOrFetchAttachment(orgOf(req), req.params.id, index);
+      const safeName = file.name.replace(/["\r\n]/g, '_');
+      res.setHeader('Content-Type', file.contentType);
+      res.setHeader('Content-Length', String(file.sizeBytes));
+      res.setHeader('Content-Disposition', `inline; filename="${safeName}"`);
+      res.setHeader('Cache-Control', 'private, max-age=3600');
+      fs.createReadStream(file.filePath).pipe(res);
     } catch (err: any) {
       return fail(res, err);
     }

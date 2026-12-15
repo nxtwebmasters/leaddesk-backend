@@ -2,6 +2,7 @@ import { Request, Response } from 'express';
 import { IntegrationsService } from './integrations.service';
 import { createIntegrationSchema, pullRequestIdsSchema, updateIntegrationSchema } from './integrations.types';
 import { sendSuccess, sendError } from '../../common/response';
+import { resolveVerifiedOrgId } from '../../common/utils/org-scope';
 
 export class IntegrationsController {
   /**
@@ -42,13 +43,23 @@ export class IntegrationsController {
    */
   public static async createIntegration(req: Request, res: Response) {
     try {
-      const orgId = req.headers['x-org-id'] as string;
-      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing x-org-id header', 400);
-
       const parsed = createIntegrationSchema.safeParse(req.body);
       if (!parsed.success) {
         return sendError(res, 'VALIDATION_ERROR', parsed.error.errors[0]?.message || 'Invalid input', 400);
       }
+
+      const userId = req.user?.userId;
+      let orgId: string | undefined;
+      if (userId) {
+        try {
+          orgId = await resolveVerifiedOrgId(userId, req, parsed.data.orgId);
+        } catch (err: any) {
+          return sendError(res, 'FORBIDDEN', err.message, 403);
+        }
+      } else {
+        orgId = req.headers['x-org-id'] as string;
+      }
+      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing organization context (x-org-id)', 400);
 
       const hostUrl = `${req.protocol}://${req.get('host')}`;
       const created = await IntegrationsService.createIntegration(orgId, parsed.data, hostUrl);
@@ -72,8 +83,17 @@ export class IntegrationsController {
         return sendError(res, 'VALIDATION_ERROR', parsed.error.errors[0]?.message || 'Invalid input', 400);
       }
 
+      let targetOrgId: string | undefined;
+      if (parsed.data.orgId && req.user?.userId) {
+        try {
+          targetOrgId = await resolveVerifiedOrgId(req.user.userId, req, parsed.data.orgId);
+        } catch (err: any) {
+          return sendError(res, 'FORBIDDEN', err.message, 403);
+        }
+      }
+
       const hostUrl = `${req.protocol}://${req.get('host')}`;
-      const updated = await IntegrationsService.updateIntegration(orgId, id, parsed.data, hostUrl);
+      const updated = await IntegrationsService.updateIntegration(orgId, id, parsed.data, hostUrl, targetOrgId);
       return sendSuccess(res, updated);
     } catch (err: any) {
       return sendError(res, 'BAD_REQUEST', err.message || 'Failed to update integration', 400);

@@ -24,6 +24,7 @@ export const CreateCalendarEventSchema = z.object({
   endAt: z.coerce.date().optional().nullable(),
   allDay: z.boolean().default(false),
   sourceUrl: z.string().trim().optional().nullable(),
+  orgId: z.string().uuid().optional().nullable(),
 });
 
 export type CreateCalendarEventInput = z.infer<typeof CreateCalendarEventSchema>;

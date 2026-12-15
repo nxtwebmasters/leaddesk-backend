@@ -3,11 +3,12 @@ import { prisma } from '../../common/prisma';
 import { NormalizedIntakeItem } from './connectors/connector.types';
 import { buildConnectorContext } from './connectors/connector.utils';
 import { getSourceConnector, getTargetConnector } from './connectors';
+import { IntakeAttachmentsService } from './intake-attachments.service';
 
 export type IntakeRole = 'SOURCE' | 'TARGET';
 
 // Providers that exist only for intake are active without an explicit roles setting.
-const INTAKE_ONLY_PROVIDERS: IntegrationProvider[] = ['CLICKUP', 'GENERIC_REST'];
+const INTAKE_ONLY_PROVIDERS: IntegrationProvider[] = ['CLICKUP', 'GENERIC_REST', 'OPSTOOL'];
 
 export interface IngestResult {
   fetched: number;
@@ -68,11 +69,18 @@ export class IntakeIngestService {
       if (existing) {
         await prisma.intakeItem.update({ where: { id: existing.id }, data });
         updated++;
+        if (item.attachments?.length) {
+          await IntakeAttachmentsService.cacheItemAttachments(integration, existing.id, item.attachments);
+        }
       } else {
-        await prisma.intakeItem.create({
+        const createdItem = await prisma.intakeItem.create({
           data: { ...data, externalId: item.externalId, orgId: integration.orgId, integrationId: integration.id },
+          select: { id: true },
         });
         created++;
+        if (item.attachments?.length) {
+          await IntakeAttachmentsService.cacheItemAttachments(integration, createdItem.id, item.attachments);
+        }
       }
     }
     return { fetched: items.length, created, updated };

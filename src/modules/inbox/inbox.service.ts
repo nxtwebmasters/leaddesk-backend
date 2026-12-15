@@ -1,9 +1,10 @@
 import { prisma } from '../../common/prisma';
 import { CreateInboxInput, UpdateInboxInput, ConvertInboxInput, BatchCreateInput } from './inbox.types';
 import { InboxItemStatus } from '@prisma/client';
+import { orgFilter } from '../../common/utils/org-scope';
 
 export class InboxService {
-  public static async create(userId: string, data: CreateInboxInput) {
+  public static async create(userId: string, data: CreateInboxInput, orgId?: string) {
     if (data.idempotencyKey) {
       const existing = await prisma.inboxItem.findUnique({
         where: { idempotencyKey: data.idempotencyKey },
@@ -16,6 +17,7 @@ export class InboxService {
     return prisma.inboxItem.create({
       data: {
         userId,
+        orgId: orgId ?? null,
         content: data.content,
         type: data.type,
         source: data.source || 'WEB',
@@ -24,10 +26,11 @@ export class InboxService {
     });
   }
 
-  public static async list(userId: string, status?: InboxItemStatus) {
+  public static async list(userId: string, status?: InboxItemStatus, orgId?: string) {
     return prisma.inboxItem.findMany({
       where: {
         userId,
+        ...orgFilter(orgId),
         ...(status ? { status } : { status: 'NEW' }),
       },
       orderBy: {
@@ -36,15 +39,15 @@ export class InboxService {
     });
   }
 
-  public static async getById(userId: string, id: string) {
+  public static async getById(userId: string, id: string, orgId?: string) {
     return prisma.inboxItem.findFirst({
-      where: { id, userId },
+      where: { id, userId, ...orgFilter(orgId) },
     });
   }
 
-  public static async update(userId: string, id: string, data: UpdateInboxInput) {
+  public static async update(userId: string, id: string, data: UpdateInboxInput, orgId?: string) {
     const existing = await prisma.inboxItem.findFirst({
-      where: { id, userId },
+      where: { id, userId, ...orgFilter(orgId) },
     });
 
     if (!existing) {
@@ -60,9 +63,9 @@ export class InboxService {
     });
   }
 
-  public static async dismiss(userId: string, id: string) {
+  public static async dismiss(userId: string, id: string, orgId?: string) {
     const existing = await prisma.inboxItem.findFirst({
-      where: { id, userId },
+      where: { id, userId, ...orgFilter(orgId) },
     });
 
     if (!existing) {
@@ -78,9 +81,9 @@ export class InboxService {
     });
   }
 
-  public static async convert(userId: string, id: string, input: ConvertInboxInput) {
+  public static async convert(userId: string, id: string, input: ConvertInboxInput, orgId?: string) {
     const item = await prisma.inboxItem.findFirst({
-      where: { id, userId },
+      where: { id, userId, ...orgFilter(orgId) },
     });
 
     if (!item) {
@@ -92,6 +95,7 @@ export class InboxService {
     }
 
     const { targetType, taskData, noteData, followUpData } = input;
+    const effectiveOrgId = item.orgId ?? orgId ?? null;
 
     return prisma.$transaction(async (tx) => {
       let createdEntity: unknown = null;
@@ -105,6 +109,7 @@ export class InboxService {
         const task = await tx.task.create({
           data: {
             userId,
+            orgId: effectiveOrgId,
             title: taskData.title,
             description: taskData.description || item.content,
             priority: taskData.priority || 'MEDIUM',
@@ -126,6 +131,7 @@ export class InboxService {
         const note = await tx.note.create({
           data: {
             userId,
+            orgId: effectiveOrgId,
             title: noteData.title,
             content: noteData.content || item.content,
           },
@@ -162,6 +168,7 @@ export class InboxService {
         const followUp = await tx.followUp.create({
           data: {
             userId,
+            orgId: effectiveOrgId,
             contactName: followUpData.contactName,
             organization: followUpData.organization,
             subject: followUpData.subject,
@@ -197,16 +204,16 @@ export class InboxService {
     });
   }
 
-  public static async sync(userId: string, items: CreateInboxInput[]) {
+  public static async sync(userId: string, items: CreateInboxInput[], orgId?: string) {
     const results = [];
     for (const item of items) {
-      const created = await this.create(userId, item);
+      const created = await this.create(userId, item, orgId);
       results.push(created);
     }
     return results;
   }
 
-  public static async batchCreate(userId: string, input: BatchCreateInput) {
+  public static async batchCreate(userId: string, input: BatchCreateInput, orgId?: string) {
     return prisma.$transaction(async (tx) => {
       const createdTasks = [];
       const createdFollowUps = [];
@@ -218,6 +225,7 @@ export class InboxService {
         const task = await tx.task.create({
           data: {
             userId,
+            orgId: orgId ?? null,
             title: t.title,
             description: t.description || null,
             priority: t.priority,
@@ -235,6 +243,7 @@ export class InboxService {
         const followUp = await tx.followUp.create({
           data: {
             userId,
+            orgId: orgId ?? null,
             contactName: f.contactName,
             subject: f.subject,
             context: f.context || null,
@@ -264,6 +273,7 @@ export class InboxService {
         const note = await tx.note.create({
           data: {
             userId,
+            orgId: orgId ?? null,
             title: n.title,
             content: n.content,
           },

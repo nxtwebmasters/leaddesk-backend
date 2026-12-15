@@ -6,6 +6,7 @@ export const CreateNoteInputSchema = z.object({
   isPinned: z.boolean().optional().default(false),
   sourceUrl: z.string().url('Invalid source URL format').optional().nullable().or(z.literal('')),
   tags: z.array(z.string().min(1).max(50)).optional().default([]),
+  orgId: z.string().uuid().optional().nullable(),
 });
 
 export type CreateNoteInput = z.infer<typeof CreateNoteInputSchema>;
@@ -16,6 +17,7 @@ export const UpdateNoteInputSchema = z.object({
   isPinned: z.boolean().optional(),
   sourceUrl: z.string().url('Invalid source URL format').optional().nullable().or(z.literal('')),
   tags: z.array(z.string().min(1).max(50)).optional(),
+  orgId: z.string().uuid().optional().nullable(),
 });
 
 export type UpdateNoteInput = z.infer<typeof UpdateNoteInputSchema>;

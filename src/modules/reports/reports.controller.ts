@@ -5,6 +5,7 @@ import { WeeklyDigestQuerySchema } from './reports.types';
 import { EmailService } from '../email/email.service';
 import { prisma } from '../../common/prisma';
 import { sendSuccess, sendError } from '../../common/response';
+import { extractRequestOrgId } from '../../common/utils/org-scope';
 
 const EmailDigestBodySchema = z.object({
   recipients: z.array(z.string().trim().email()).optional(),
@@ -26,9 +27,10 @@ export class ReportsController {
       }
 
       const userId = (req as any).user.userId || (req as any).user.id;
+      const orgId = extractRequestOrgId(req);
       const { startDate, endDate } = parsed.data;
 
-      const digest = await ReportsService.generateWeeklyDigest(userId, startDate, endDate);
+      const digest = await ReportsService.generateWeeklyDigest(userId, startDate, endDate, orgId);
       return sendSuccess(res, digest);
     } catch (error: any) {
       console.error('ReportsController.getWeeklyDigest error:', error);
@@ -65,10 +67,12 @@ export class ReportsController {
         return sendError(res, 'VALIDATION_ERROR', 'At least one recipient email is required', 400);
       }
 
+      const orgId = extractRequestOrgId(req);
       const digest = await ReportsService.generateWeeklyDigest(
         userId,
         parsed.data.startDate,
-        parsed.data.endDate
+        parsed.data.endDate,
+        orgId
       );
 
       const emailResult = await EmailService.sendWeeklyDigestEmail({

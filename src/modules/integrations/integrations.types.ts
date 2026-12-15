@@ -10,6 +10,7 @@ export const INTEGRATION_PROVIDERS = [
   'TEAMS',
   'CLICKUP',
   'GENERIC_REST',
+  'OPSTOOL',
 ] as const;
 
 export const INTAKE_ROLES = ['SOURCE', 'TARGET'] as const;
@@ -45,6 +46,7 @@ export const createIntegrationSchema = z.object({
   webhookSecret: z.string().trim().optional().nullable(),
   apiKey: z.string().trim().optional().nullable(),
   externalOrg: z.string().trim().optional().nullable(),
+  orgId: z.string().uuid().optional().nullable(),
   workspaceId: z.string().uuid().optional().nullable(),
   config: IntegrationConfigSchema.partial().optional(),
 });
@@ -57,6 +59,7 @@ export const updateIntegrationSchema = z.object({
   webhookSecret: z.string().trim().optional().nullable(),
   apiKey: z.string().trim().optional().nullable(),
   externalOrg: z.string().trim().optional().nullable(),
+  orgId: z.string().uuid().optional().nullable(),
   workspaceId: z.string().uuid().optional().nullable(),
   config: IntegrationConfigSchema.partial().optional(),
 });
