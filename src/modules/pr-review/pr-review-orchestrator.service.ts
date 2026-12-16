@@ -1144,6 +1144,361 @@ export class PrReviewOrchestratorService {
   }
 
   /**
+   * Manually executes a single specialized review agent on an existing iteration,
+   * bypassing the automatic iteration token budget and re-evaluating merge readiness.
+   */
+  public static async runSingleAgent(params: {
+    orgId: string;
+    userId: string;
+    sessionId: string;
+    agentName: string;
+    iterationId?: string;
+  }) {
+    const { orgId, userId, sessionId, agentName, iterationId } = params;
+
+    const agentDefs = AiReviewAgentsService.getAgentDefinitions();
+    const matchedDef = agentDefs.find((d) => d.name === agentName);
+    if (!matchedDef) {
+      throw new Error(`Unknown review agent: ${agentName}`);
+    }
+    const validatedAgentName = matchedDef.name as ReviewAgentName;
+
+    const session = await prisma.aiPrReviewSession.findFirst({
+      where: { id: sessionId, orgId },
+      include: {
+        pullRequestWatch: true,
+        integration: true,
+      },
+    });
+    if (!session) {
+      const err: any = new Error('PR review session not found');
+      err.statusCode = 404;
+      throw err;
+    }
+
+    const iteration = iterationId
+      ? await prisma.aiPrReviewIteration.findFirst({
+          where: { id: iterationId, sessionId },
+          include: {
+            agentExecutions: true,
+            criteria: true,
+            testRuns: true,
+          },
+        })
+      : await prisma.aiPrReviewIteration.findFirst({
+          where: { sessionId },
+          orderBy: { iterationNumber: 'desc' },
+          include: {
+            agentExecutions: true,
+            criteria: true,
+            testRuns: true,
+          },
+        });
+
+    if (!iteration) {
+      const err: any = new Error('Review iteration not found');
+      err.statusCode = 404;
+      throw err;
+    }
+
+    if (iteration.status === 'RUNNING' || iteration.status === 'QUEUED') {
+      const err: any = new Error('Cannot run an individual agent while the full review iteration is still running.');
+      err.statusCode = 409;
+      throw err;
+    }
+
+    const existingExec = iteration.agentExecutions.find((e) => e.agentName === validatedAgentName);
+    if (existingExec?.status === 'RUNNING') {
+      const err: any = new Error(`${validatedAgentName} is already running.`);
+      err.statusCode = 409;
+      throw err;
+    }
+
+    const policy = await this.getEffectivePolicy(orgId, session.pullRequestWatch.repository);
+    const effectiveDepth = policy.reviewDepth || 'STANDARD';
+
+    // Ensure execution row exists and mark RUNNING
+    await prisma.aiPrReviewAgentExecution.upsert({
+      where: { iterationId_agentName: { iterationId: iteration.id, agentName: validatedAgentName } },
+      create: {
+        iterationId: iteration.id,
+        agentName: validatedAgentName,
+        stageOrder: matchedDef.stageOrder,
+        status: 'RUNNING',
+        startedAt: new Date(),
+      },
+      update: {
+        status: 'RUNNING',
+        startedAt: new Date(),
+        errorMessage: null,
+        completedAt: null,
+      },
+    });
+
+    let result: AgentExecutionResult;
+    let context: Awaited<ReturnType<typeof ContextIntelligenceService.buildContext>>['context'];
+    try {
+      const built = await ContextIntelligenceService.buildContext({
+        orgId,
+        integration: session.integration,
+        prWatch: session.pullRequestWatch,
+        explicitJiraKeys: session.linkedJiraKeys || [],
+        maxDiffBytes: policy.maxDiffBytes,
+        forceRefresh: false,
+      });
+      context = built.context;
+
+      const priorCriteria: AgentCriterionOutput[] = iteration.criteria.map((c) => ({
+        jiraIssueKey: c.jiraIssueKey || undefined,
+        criterionKey: c.criterionKey,
+        title: c.title,
+        description: c.description,
+        status: c.status as AgentCriterionOutput['status'],
+        isMandatory: c.isMandatory,
+        evidenceSummary: c.evidenceSummary || '',
+        reasoning: c.reasoning || '',
+        mappedFiles: Array.isArray(c.mappedFiles) ? (c.mappedFiles as string[]) : [],
+      }));
+
+      const priorFindingsSummary = iteration.agentExecutions
+        .filter((e) => e.status === 'COMPLETED' && e.agentName !== validatedAgentName && e.summary)
+        .map((e) => `${e.agentName}: ${e.summary}`)
+        .join('\n');
+
+      // Intentionally bypasses policy.tokenBudget because the user explicitly triggered this agent
+      result = await AiReviewAgentsService.runAgent({
+        orgId,
+        agentName: validatedAgentName,
+        context,
+        reviewDepth: effectiveDepth,
+        customInstructions: policy.customInstructions,
+        agentModelOverrides: (policy.agentModelOverrides as Record<string, string>) || null,
+        routing: (policy.routing as ReviewRoutingConfig | null) || null,
+        priorCriteria: matchedDef.stageOrder >= 2 ? priorCriteria : undefined,
+        priorFindingsSummary: matchedDef.stageOrder >= 3 ? priorFindingsSummary : undefined,
+      });
+
+      await prisma.aiPrReviewAgentExecution.update({
+        where: { iterationId_agentName: { iterationId: iteration.id, agentName: validatedAgentName } },
+        data: {
+          status: 'COMPLETED',
+          provider: result.provider || null,
+          model: result.model || null,
+          promptTokens: result.promptTokens,
+          completionTokens: result.completionTokens,
+          estimatedCostUsd: result.estimatedCostUsd,
+          durationMs: result.durationMs,
+          attempts: result.attempts ?? 1,
+          usedFallback: result.usedFallback ?? false,
+          summary: result.assessmentSummary,
+          structuredOutput: result as any,
+          errorMessage: null,
+          completedAt: new Date(),
+        },
+      });
+    } catch (err: any) {
+      await prisma.aiPrReviewAgentExecution.update({
+        where: { iterationId_agentName: { iterationId: iteration.id, agentName: validatedAgentName } },
+        data: {
+          status: 'FAILED',
+          errorMessage: err?.message || 'Agent execution failed',
+          completedAt: new Date(),
+        },
+      });
+      throw err;
+    }
+
+    // Refresh criteria if RequirementsReviewAgent was re-run with extracted criteria
+    let currentCriteria = iteration.criteria;
+    if (validatedAgentName === 'RequirementsReviewAgent' && result.criteria && result.criteria.length > 0) {
+      await prisma.aiPrReviewCriterion.deleteMany({ where: { iterationId: iteration.id } });
+      const refreshed = [];
+      for (const c of result.criteria) {
+        refreshed.push(
+          await prisma.aiPrReviewCriterion.create({
+            data: {
+              sessionId,
+              iterationId: iteration.id,
+              jiraIssueKey: c.jiraIssueKey || null,
+              criterionKey: c.criterionKey,
+              title: c.title,
+              description: c.description,
+              status: c.status,
+              isMandatory: c.isMandatory,
+              evidenceSummary: c.evidenceSummary || null,
+              reasoning: c.reasoning || null,
+              mappedFiles: c.mappedFiles || [],
+            },
+          })
+        );
+      }
+      currentCriteria = refreshed;
+    }
+
+    // Reload all agent executions for this iteration to reconcile findings and recompute totals
+    const allExecutions = await prisma.aiPrReviewAgentExecution.findMany({
+      where: { iterationId: iteration.id },
+      orderBy: [{ stageOrder: 'asc' }, { agentName: 'asc' }],
+    });
+
+    const completedAgentResults: AgentExecutionResult[] = allExecutions
+      .filter((e) => e.status === 'COMPLETED' && e.structuredOutput)
+      .map((e) => e.structuredOutput as unknown as AgentExecutionResult);
+
+    const { findings: currentFindings, stats: findingStats } =
+      await FindingsEngineService.reconcileAndPersistFindings({
+        orgId,
+        sessionId,
+        iterationId: iteration.id,
+        iterationNumber: iteration.iterationNumber,
+        changedFilesInIteration: context.bitbucket.changedFiles,
+        rawDiff: context.bitbucket.rawDiff,
+        agentResults: completedAgentResults,
+      });
+
+    // Create proposed comments for newly detected findings not already commented on
+    const existingCommentsForFinding = new Set(
+      (
+        await prisma.aiPrReviewComment.findMany({
+          where: {
+            sessionId,
+            findingId: { not: null },
+            OR: [{ isPublished: true }, { iterationId: iteration.id }],
+          },
+          select: { findingId: true },
+        })
+      )
+        .map((c) => c.findingId)
+        .filter(Boolean)
+    );
+
+    for (const f of currentFindings) {
+      if (!['OPEN', 'REOPENED'].includes(f.status)) continue;
+      if (existingCommentsForFinding.has(f.id)) continue;
+      const body =
+        f.suggestedComment ||
+        `**[${f.severity}] ${f.title}**\n\n${f.description}${f.recommendedCorrection ? `\n\n**Suggested fix:** ${f.recommendedCorrection}` : ''}`;
+
+      await prisma.aiPrReviewComment.create({
+        data: {
+          sessionId,
+          iterationId: iteration.id,
+          findingId: f.id,
+          commentType: f.filePath ? 'INLINE' : 'GENERAL',
+          filePath: f.filePath || null,
+          lineNumber: f.lineStart || null,
+          originalBody: body,
+          editedBody: body,
+          isSelected: ['CRITICAL', 'HIGH', 'MEDIUM'].includes(f.severity),
+          isCustom: false,
+          isPublished: false,
+        },
+      });
+    }
+
+    const allSessionFindings = await prisma.aiPrReviewFinding.findMany({
+      where: { sessionId },
+    });
+
+    const completedNames = new Set(
+      allExecutions.filter((e) => e.status === 'COMPLETED').map((e) => e.agentName)
+    );
+    const incompleteAgents = CORE_REVIEW_AGENTS.filter((name) => !completedNames.has(name));
+
+    const decisionEval = evaluateReviewDecision({
+      policy: {
+        requireJiraIssue: policy.requireJiraIssue,
+        blockApprovalOnCritical: policy.blockApprovalOnCritical,
+        blockApprovalOnHigh: policy.blockApprovalOnHigh,
+        blockApprovalOnUnsatisfiedCriteria: policy.blockApprovalOnUnsatisfiedCriteria,
+        blockApprovalOnFailedTests: policy.blockApprovalOnFailedTests,
+      },
+      hasJiraContext: iteration.hasJiraContext,
+      findings: allSessionFindings,
+      criteria: currentCriteria,
+      testRuns: iteration.testRuns,
+      incompleteAgents,
+    });
+
+    const prevAssessments = (iteration.assessmentsJson as Record<string, any>) || {};
+    const agentMap = new Map(completedAgentResults.map((a) => [a.agentName, a]));
+    const updatedAssessments = {
+      ...prevAssessments,
+      requirements: agentMap.get('RequirementsReviewAgent')?.assessmentSummary ?? prevAssessments.requirements ?? null,
+      functional: agentMap.get('FunctionalReviewAgent')?.assessmentSummary ?? prevAssessments.functional ?? null,
+      businessLogic: agentMap.get('BusinessLogicReviewAgent')?.assessmentSummary ?? prevAssessments.businessLogic ?? null,
+      codeQuality: agentMap.get('CodeQualityReviewAgent')?.assessmentSummary ?? prevAssessments.codeQuality ?? null,
+      architecture: agentMap.get('ArchitectureReviewAgent')?.assessmentSummary ?? prevAssessments.architecture ?? null,
+      security: agentMap.get('SecurityReviewAgent')?.assessmentSummary ?? prevAssessments.security ?? null,
+      database: agentMap.get('DatabaseReviewAgent')?.assessmentSummary ?? prevAssessments.database ?? null,
+      apiContract: agentMap.get('ApiContractReviewAgent')?.assessmentSummary ?? prevAssessments.apiContract ?? null,
+      qaTesting: agentMap.get('QaTestingAgent')?.assessmentSummary ?? prevAssessments.qaTesting ?? null,
+      regression: {
+        summary: agentMap.get('RegressionAnalysisAgent')?.assessmentSummary ?? prevAssessments.regression?.summary ?? null,
+        impactedAreas: agentMap.get('RegressionAnalysisAgent')?.impactedAreas ?? prevAssessments.regression?.impactedAreas ?? [],
+      },
+      decisionReasons: decisionEval.reasons,
+      blockingReasons: decisionEval.blockingReasons,
+      findingDelta: findingStats,
+    };
+
+    const totalTokens = allExecutions.reduce(
+      (acc, e) => acc + (e.promptTokens || 0) + (e.completionTokens || 0),
+      0
+    );
+    const totalCostUsd = Number(
+      allExecutions.reduce((acc, e) => acc + (e.estimatedCostUsd || 0), 0).toFixed(6)
+    );
+
+    const updatedExecution = allExecutions.find((e) => e.agentName === validatedAgentName);
+
+    await prisma.$transaction([
+      prisma.aiPrReviewIteration.update({
+        where: { id: iteration.id },
+        data: {
+          incompleteAgents,
+          recommendedDecision: decisionEval.recommendation,
+          assessmentsJson: updatedAssessments as any,
+          actualTokens: Math.max(iteration.actualTokens || 0, totalTokens),
+          estimatedTokens: Math.max(iteration.estimatedTokens || 0, totalTokens),
+          actualCostUsd: Math.max(iteration.actualCostUsd || 0, totalCostUsd),
+          estimatedCostUsd: Math.max(iteration.estimatedCostUsd || 0, totalCostUsd),
+        },
+      }),
+      prisma.aiPrReviewSession.update({
+        where: { id: sessionId },
+        data: {
+          recommendedDecision: decisionEval.recommendation,
+        },
+      }),
+      prisma.aiPrReviewAuditLog.create({
+        data: {
+          orgId,
+          sessionId,
+          iterationId: iteration.id,
+          actorId: userId,
+          action: 'AGENT_MANUAL_RUN',
+          details: {
+            agentName: validatedAgentName,
+            model: result.model || null,
+            tokens: result.promptTokens + result.completionTokens,
+            estimatedCostUsd: result.estimatedCostUsd,
+            incompleteAgentsRemaining: incompleteAgents.length,
+            recommendedDecision: decisionEval.recommendation,
+          },
+        },
+      }),
+    ]);
+
+    return {
+      execution: updatedExecution,
+      incompleteAgents,
+      recommendedDecision: decisionEval.recommendation,
+      blockingReasons: decisionEval.blockingReasons,
+    };
+  }
+
+  /**
    * Recovers any review iterations left RUNNING/QUEUED across restarts after >15m timeout.
    */
   public static async recoverInterruptedReviews() {

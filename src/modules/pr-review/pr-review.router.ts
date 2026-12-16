@@ -63,6 +63,13 @@ prReviewRouter.get('/:sessionId/branch-status', PrReviewController.getBranchStat
 // Jira correlation
 prReviewRouter.post('/:sessionId/jira', PrReviewController.linkJira);
 
+// Manual single-agent execution (bypasses automatic iteration token budget)
+prReviewRouter.post(
+  '/:sessionId/agents/:agentName/run',
+  applyRateLimit(startReviewLimiter, 'run-agent'),
+  PrReviewController.runSingleAgent
+);
+
 // Human-in-the-loop editing, draft, cancel & Bitbucket publication
 prReviewRouter.patch('/:sessionId/findings/:findingId', PrReviewController.updateFinding);
 prReviewRouter.post('/:sessionId/comments', PrReviewController.addComment);

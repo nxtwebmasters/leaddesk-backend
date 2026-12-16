@@ -745,6 +745,32 @@ export class PrReviewController {
     }
   }
 
+  public static async runSingleAgent(req: Request, res: Response) {
+    try {
+      const orgId = req.orgId || (req.headers['x-org-id'] as string);
+      if (!orgId || !req.user?.userId) return sendError(res, 'UNAUTHORIZED', 'Authentication required', 401);
+
+      const { sessionId, agentName } = req.params;
+      const iterationId = typeof req.body?.iterationId === 'string' && req.body.iterationId.trim()
+        ? req.body.iterationId.trim()
+        : undefined;
+
+      const result = await PrReviewOrchestratorService.runSingleAgent({
+        orgId,
+        userId: req.user.userId,
+        sessionId,
+        agentName,
+        iterationId,
+      });
+
+      return sendSuccess(res, result);
+    } catch (err: any) {
+      const status = err?.statusCode === 409 ? 409 : err?.statusCode === 404 ? 404 : 400;
+      const code = status === 409 ? 'CONFLICT' : status === 404 ? 'NOT_FOUND' : 'BAD_REQUEST';
+      return sendError(res, code, err.message || 'Failed to run review agent', status);
+    }
+  }
+
   public static async publishDecision(req: Request, res: Response) {
     try {
       const orgId = req.orgId || (req.headers['x-org-id'] as string);
