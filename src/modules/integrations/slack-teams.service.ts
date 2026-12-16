@@ -45,7 +45,7 @@ export class SlackTeamsService {
         handled: false,
         response: {
           response_type: 'ephemeral',
-          text: '❌ Could not match Slack user to an active LeadDesk account.',
+          text: '❌ Could not match Slack user to an active Nxt Work Suite account.',
         },
       };
     }
@@ -61,7 +61,7 @@ export class SlackTeamsService {
       handled: true,
       response: {
         response_type: 'ephemeral',
-        text: '⚡️ *LeadDesk Quick-Capture Successful!*',
+        text: '⚡️ *Nxt Work Suite Quick-Capture Successful!*',
         attachments: [
           {
             color: '#38bdf8',
@@ -70,7 +70,7 @@ export class SlackTeamsService {
               { title: 'Inbox Item ID', value: inboxItem.id.substring(0, 8), short: true },
               { title: 'Content', value: text, short: false },
             ],
-            footer: 'LeadDesk Enterprise Event Mesh',
+            footer: 'Nxt Work Suite Enterprise Event Mesh',
             ts: Math.floor(Date.now() / 1000),
           },
         ],
@@ -91,7 +91,7 @@ export class SlackTeamsService {
     if (!text) {
       return {
         handled: true,
-        response: { type: 'message', text: 'LeadDesk: Please include text to capture.' },
+        response: { type: 'message', text: 'Nxt Work Suite: Please include text to capture.' },
       };
     }
 
@@ -103,11 +103,11 @@ export class SlackTeamsService {
     if (!admin) {
       return {
         handled: false,
-        response: { type: 'message', text: 'No active LeadDesk user found for this channel.' },
+        response: { type: 'message', text: 'No active Nxt Work Suite user found for this channel.' },
       };
     }
 
-    // Support "@LeadDesk meeting: <Title> | <Transcript/Notes>" directly from Teams chat
+    // Support "@Nxt Work Suite meeting: <Title> | <Transcript/Notes>" directly from Teams chat
     const meetingMatch = text.match(/^meeting:\s*(.+?)\s*\|\s*([\s\S]+)$/i);
     if (meetingMatch) {
       const title = meetingMatch[1].trim();
@@ -123,7 +123,7 @@ export class SlackTeamsService {
         handled: true,
         response: {
           type: 'message',
-          text: `📅 **LeadDesk Meeting Captured**: "${title}" — Extracted ${ingested.extracted.actionsCount} action(s), ${ingested.extracted.decisionsCount} decision(s), ${ingested.extracted.followUpsCount} follow-up(s).`,
+          text: `📅 **Nxt Work Suite Meeting Captured**: "${title}" — Extracted ${ingested.extracted.actionsCount} action(s), ${ingested.extracted.decisionsCount} decision(s), ${ingested.extracted.followUpsCount} follow-up(s).`,
         },
       };
     }
@@ -138,7 +138,7 @@ export class SlackTeamsService {
       handled: true,
       response: {
         type: 'message',
-        text: `⚡️ **LeadDesk Quick-Capture**: Captured item into your inbox! (ID: ${inboxItem.id.substring(0, 8)})`,
+        text: `⚡️ **Nxt Work Suite Quick-Capture**: Captured item into your inbox! (ID: ${inboxItem.id.substring(0, 8)})`,
       },
     };
   }
@@ -180,7 +180,7 @@ export class SlackTeamsService {
               sections: [
                 {
                   activityTitle: alert.title,
-                  activitySubtitle: 'LeadDesk Toolchain Watchdog',
+                  activitySubtitle: 'Nxt Work Suite Toolchain Watchdog',
                   text: alert.message,
                 },
               ],
@@ -189,7 +189,7 @@ export class SlackTeamsService {
                     potentialAction: [
                       {
                         '@type': 'OpenUri',
-                        name: 'Open in LeadDesk',
+                        name: 'Open in Nxt Work Suite',
                         targets: [{ os: 'default', uri: alert.url }],
                       },
                     ],
@@ -202,7 +202,7 @@ export class SlackTeamsService {
                 {
                   color,
                   text: alert.message,
-                  actions: alert.url ? [{ type: 'button', text: 'Open in LeadDesk', url: alert.url }] : [],
+                  actions: alert.url ? [{ type: 'button', text: 'Open in Nxt Work Suite', url: alert.url }] : [],
                 },
               ],
             };

@@ -52,7 +52,7 @@ export interface ConversionSettings {
   labels?: string[];
   components?: string[];
   assigneeAccountId?: string;
-  priorityMap?: Record<string, string>; // LeadDesk priority -> target priority name
+  priorityMap?: Record<string, string>; // Nxt Work Suite priority -> target priority name
   /** Extra create-screen field values keyed by target field id (Jira: from the project's create screen). */
   fields?: Record<string, unknown>;
 }

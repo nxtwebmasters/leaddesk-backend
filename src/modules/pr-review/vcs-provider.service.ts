@@ -81,7 +81,7 @@ export class VcsProviderService {
         headers: {
           Authorization: `Bearer ${token}`,
           Accept: 'application/vnd.github+json',
-          'User-Agent': 'LeadDesk-AiReview/1.0',
+          'User-Agent': 'Nxt Work Suite-AiReview/1.0',
         },
       });
       if (!res.ok) throw new Error(`GitHub compare failed (${res.status})`);
@@ -132,7 +132,7 @@ export class VcsProviderService {
       const headers = {
         Authorization: `Bearer ${token}`,
         Accept: 'application/vnd.github+json',
-        'User-Agent': 'LeadDesk-AiReview/1.0',
+        'User-Agent': 'Nxt Work Suite-AiReview/1.0',
       };
       const prRes = await vcsFetch(`${apiBase}/repos/${repository}/pulls/${prNumber}`, { headers });
       if (!prRes.ok) throw new Error(`GitHub PR check failed (${prRes.status})`);
@@ -187,7 +187,7 @@ export class VcsProviderService {
         headers: {
           Authorization: `Bearer ${token}`,
           Accept: 'application/vnd.github+json',
-          'User-Agent': 'LeadDesk-AiReview/1.0',
+          'User-Agent': 'Nxt Work Suite-AiReview/1.0',
         },
       });
       if (!res.ok) throw new Error(`GitHub PR check failed (${res.status})`);
@@ -239,7 +239,7 @@ export class VcsProviderService {
         headers: {
           Authorization: `Bearer ${token}`,
           Accept: 'application/vnd.github.raw+json',
-          'User-Agent': 'LeadDesk-AiReview/1.0',
+          'User-Agent': 'Nxt Work Suite-AiReview/1.0',
         },
       });
       if (!res.ok) return null;
@@ -282,7 +282,7 @@ export class VcsProviderService {
         headers: {
           Authorization: `Bearer ${token}`,
           Accept: 'application/vnd.github+json',
-          'User-Agent': 'LeadDesk-AiReview/1.0',
+          'User-Agent': 'Nxt Work Suite-AiReview/1.0',
         },
       });
       if (!res.ok) return [];
@@ -324,7 +324,7 @@ export class VcsProviderService {
         Authorization: `Bearer ${token}`,
         Accept: 'application/vnd.github+json',
         'Content-Type': 'application/json',
-        'User-Agent': 'LeadDesk-AiReview/1.0',
+        'User-Agent': 'Nxt Work Suite-AiReview/1.0',
       };
 
       if (params.filePath && params.lineNumber && params.headCommitSha) {
@@ -403,11 +403,11 @@ export class VcsProviderService {
           Authorization: `Bearer ${token}`,
           Accept: 'application/vnd.github+json',
           'Content-Type': 'application/json',
-          'User-Agent': 'LeadDesk-AiReview/1.0',
+          'User-Agent': 'Nxt Work Suite-AiReview/1.0',
         },
         body: JSON.stringify({
           event: action === 'APPROVE' ? 'APPROVE' : 'REQUEST_CHANGES',
-          body: action === 'APPROVE' ? 'Approved via LeadDesk Human Review' : 'Changes requested via LeadDesk Human Review',
+          body: action === 'APPROVE' ? 'Approved via Nxt Work Suite Human Review' : 'Changes requested via Nxt Work Suite Human Review',
         }),
       });
       if (!res.ok) throw new Error(`GitHub ${action} failed (${res.status})`);
@@ -453,7 +453,7 @@ export class VcsProviderService {
         headers: {
           Authorization: `Bearer ${token}`,
           Accept: 'application/vnd.github+json',
-          'User-Agent': 'LeadDesk-AiReview/1.0',
+          'User-Agent': 'Nxt Work Suite-AiReview/1.0',
         },
       });
       if (!res.ok) throw new Error(`GitHub review check failed (${res.status})`);
@@ -510,7 +510,7 @@ export class VcsProviderService {
         Authorization: `Bearer ${token}`,
         Accept: 'application/vnd.github+json',
         'Content-Type': 'application/json',
-        'User-Agent': 'LeadDesk-AiReview/1.0',
+        'User-Agent': 'Nxt Work Suite-AiReview/1.0',
       };
 
       // Read branch info before merging (needed only when the lead asked to delete the source branch)
@@ -597,7 +597,7 @@ export class VcsProviderService {
     const ghHeaders = {
       Authorization: `Bearer ${token}`,
       Accept: 'application/vnd.github+json',
-      'User-Agent': 'LeadDesk-AiReview/1.0',
+      'User-Agent': 'Nxt Work Suite-AiReview/1.0',
     };
 
     const prRes = await vcsFetch(`${apiBase}/repos/${repository}/pulls/${prNumber}`, { headers: ghHeaders });

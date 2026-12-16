@@ -124,7 +124,7 @@ export function normalizeCreateMeta(raw: any): FieldDescriptor[] {
       supported,
       hasDefault: !!f.hasDefaultValue,
       options,
-      ...(supported ? {} : { hint: 'This field type cannot be set from LeadDesk. Complete it in Jira.' }),
+      ...(supported ? {} : { hint: 'This field type cannot be set from Nxt Work Suite. Complete it in Jira.' }),
     });
   }
   // Required fields first, then alphabetical
@@ -219,7 +219,7 @@ export function missingRequiredFields(descs: FieldDescriptor[], values: Record<s
   return descs.filter((d) => d.required && d.supported && !d.hasDefault && isEmpty(values[d.id]));
 }
 
-/** Required fields LeadDesk cannot set at all; Jira may reject the create until they are completed there. */
+/** Required fields Nxt Work Suite cannot set at all; Jira may reject the create until they are completed there. */
 export function unsupportedRequiredFields(descs: FieldDescriptor[]): FieldDescriptor[] {
   return descs.filter((d) => d.required && !d.supported && !d.hasDefault);
 }

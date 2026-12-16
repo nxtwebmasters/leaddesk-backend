@@ -386,7 +386,7 @@ export class SamlService {
       });
     }
 
-    // Issue standard LeadDesk auth tokens
+    // Issue standard Nxt Work Suite auth tokens
     const accessToken = TokenService.signAccessToken({
       userId: user.id,
       email: user.email,

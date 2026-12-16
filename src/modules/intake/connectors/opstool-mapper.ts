@@ -20,7 +20,7 @@ export interface MappedOpsToolItem {
   raw: unknown;
 }
 
-/** OpsTool type -> LeadDesk itemType (aligns with Jira Bug / Story / Task). */
+/** OpsTool type -> Nxt Work Suite itemType (aligns with Jira Bug / Story / Task). */
 export function mapOpsToolType(type?: string | null): string {
   const v = String(type || '').trim().toLowerCase();
   if (v === 'bug') return 'BUG';
@@ -211,7 +211,7 @@ export function matchesOpsToolAssignee(ticket: any, filter?: string | string[] |
   });
 }
 
-/** Maps a full OpsTool ticket payload to LeadDesk's NormalizedIntakeItem shape. */
+/** Maps a full OpsTool ticket payload to Nxt Work Suite's NormalizedIntakeItem shape. */
 export function mapOpsToolTicket(ticket: any): MappedOpsToolItem | null {
   if (!ticket || typeof ticket !== 'object') return null;
   const externalId = nonEmpty(ticket.id ?? ticket.ref);

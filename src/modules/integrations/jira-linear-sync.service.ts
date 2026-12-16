@@ -103,7 +103,7 @@ export class JiraLinearSyncService {
 
       return {
         handled: true,
-        message: `Updated LeadDesk task from Jira issue ${issueKey} (Status: ${leadDeskStatus})`,
+        message: `Updated Nxt Work Suite task from Jira issue ${issueKey} (Status: ${leadDeskStatus})`,
         taskId: updated.id,
       };
     }
@@ -144,7 +144,7 @@ export class JiraLinearSyncService {
 
     return {
       handled: true,
-      message: `Created new LeadDesk task for Jira issue ${issueKey}`,
+      message: `Created new Nxt Work Suite task for Jira issue ${issueKey}`,
       taskId: created.id,
     };
   }
@@ -206,7 +206,7 @@ export class JiraLinearSyncService {
 
       return {
         handled: true,
-        message: `Updated LeadDesk task from Linear issue ${issueKey}`,
+        message: `Updated Nxt Work Suite task from Linear issue ${issueKey}`,
         taskId: updated.id,
       };
     }
@@ -245,7 +245,7 @@ export class JiraLinearSyncService {
 
     return {
       handled: true,
-      message: `Created new LeadDesk task for Linear issue ${issueKey}`,
+      message: `Created new Nxt Work Suite task for Linear issue ${issueKey}`,
       taskId: created.id,
     };
   }
@@ -349,7 +349,7 @@ export class JiraLinearSyncService {
   }
 
   /**
-   * Real Bi-Directional Outbound Sync from LeadDesk Task -> Jira / Linear
+   * Real Bi-Directional Outbound Sync from Nxt Work Suite Task -> Jira / Linear
    */
   public static async syncTaskToExternal(taskId: string): Promise<{
     synced: boolean;

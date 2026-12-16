@@ -50,7 +50,7 @@ export class SchedulerWorker {
       return;
     }
 
-    console.log('⏰ Starting LeadDesk Background Scheduler Worker (every 60s)...');
+    console.log('⏰ Starting Nxt Work Suite Background Scheduler Worker (every 60s)...');
     setTimeout(() => this.tick(), 5000);
     this.timer = setInterval(() => this.tick(), intervalMs);
   }

@@ -243,7 +243,7 @@ export class ReportsService {
       upcomingTasks,
     } = params;
 
-    let md = `# 📊 LeadDesk Leadership Weekly Digest\n`;
+    let md = `# 📊 Nxt Work Suite Leadership Weekly Digest\n`;
     md += `**Reporting Period:** ${formattedRange}\n\n`;
 
     // Executive Metrics Summary
@@ -337,7 +337,7 @@ export class ReportsService {
       md += `\n`;
     }
 
-    md += `---\n*Generated automatically with LeadDesk Engineering Leadership OS*\n`;
+    md += `---\n*Generated automatically with Nxt Work Suite Engineering Leadership OS*\n`;
 
     return md;
   }

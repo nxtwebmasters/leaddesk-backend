@@ -57,7 +57,7 @@ export class ScimController {
         id: 'User',
         name: 'User',
         endpoint: '/Users',
-        description: 'LeadDesk User Account',
+        description: 'Nxt Work Suite User Account',
         schema: SCIM_USER_SCHEMA,
         meta: {
           location: `${hostUrl}/scim/v2/ResourceTypes/User`,

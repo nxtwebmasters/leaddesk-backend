@@ -77,7 +77,7 @@ export class ReportsController {
 
       const emailResult = await EmailService.sendWeeklyDigestEmail({
         toEmails: recipients,
-        senderName: user?.displayName || 'LeadDesk User',
+        senderName: user?.displayName || 'Nxt Work Suite User',
         userId,
         digest,
       });

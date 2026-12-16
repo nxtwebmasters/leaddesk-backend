@@ -216,7 +216,7 @@ export class NotificationsController {
       const userId = req.user!.userId;
       const channel = parsed.data.channel;
       const notification = await NotificationsService.sendToUser(userId, {
-        title: parsed.data.title || `🔔 LeadDesk Test Alert (${channel})`,
+        title: parsed.data.title || `🔔 Nxt Work Suite Test Alert (${channel})`,
         body:
           parsed.data.body ||
           `Omnichannel test alert dispatched via ${channel} at ${new Date().toLocaleTimeString()}.`,

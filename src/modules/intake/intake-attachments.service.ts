@@ -114,7 +114,7 @@ async function downloadAndStore(
 }
 
 export class IntakeAttachmentsService {
-  /** Best-effort background caching during sync so attachments are stored locally in LeadDesk. */
+  /** Best-effort background caching during sync so attachments are stored locally in Nxt Work Suite. */
   public static async cacheItemAttachments(
     integration: Integration,
     itemId: string,

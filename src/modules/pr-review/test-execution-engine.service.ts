@@ -62,7 +62,7 @@ export class TestExecutionEngineService {
   /**
    * Persists AI-generated test scenarios clearly labeled as GENERATED,
    * and optionally runs repository tests inside a disposable network-isolated Docker sandbox
-   * (never executing untrusted PR code directly on the LeadDesk backend host).
+   * (never executing untrusted PR code directly on the Nxt Work Suite backend host).
    */
   public static async executeAndRecordTests(params: {
     iterationId: string;
@@ -127,7 +127,7 @@ export class TestExecutionEngineService {
           status: 'NOT_EXECUTED',
           isolationMode: 'NONE',
           reason:
-            'Docker daemon is not accessible from the LeadDesk backend runtime. Untrusted PR code will never be executed directly on the application server.',
+            'Docker daemon is not accessible from the Nxt Work Suite backend runtime. Untrusted PR code will never be executed directly on the application server.',
         },
       });
       createdRuns.push(unavailable);

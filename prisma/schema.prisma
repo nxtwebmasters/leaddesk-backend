@@ -859,7 +859,7 @@ model EmailConfiguration {
   smtpSecure        Boolean       @default(false)
   smtpUser          String?
   smtpPassEncrypted String?       @db.Text
-  smtpFromName      String        @default("LeadDesk")
+  smtpFromName      String        @default("Nxt Work Suite")
   smtpFromEmail     String?
   replyTo           String?
   lastTestedAt      DateTime?
@@ -1026,7 +1026,7 @@ model IntegrationEvent {
 }
 
 // ==========================================
-// UNIVERSAL INTAKE: any tool -> LeadDesk inbox -> ticket in any tool
+// UNIVERSAL INTAKE: any tool -> Nxt Work Suite inbox -> ticket in any tool
 // ==========================================
 
 model IntakeItem {

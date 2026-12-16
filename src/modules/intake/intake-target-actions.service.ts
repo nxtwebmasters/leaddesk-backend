@@ -78,7 +78,7 @@ export class IntakeTargetActionsService {
       sourceKey: item.externalKey,
     });
 
-    // Note when another LeadDesk item already points at the same ticket
+    // Note when another Nxt Work Suite item already points at the same ticket
     const links = candidates.length
       ? await prisma.intakeLink.findMany({
           where: {

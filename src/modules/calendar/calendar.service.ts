@@ -389,10 +389,10 @@ export class CalendarService {
     let ics = [
       'BEGIN:VCALENDAR',
       'VERSION:2.0',
-      'PRODID:-//LeadDesk//Personal Leadership OS//EN',
+      'PRODID:-//Nxt Work Suite//Personal Leadership OS//EN',
       'CALSCALE:GREGORIAN',
       'METHOD:PUBLISH',
-      'X-WR-CALNAME:LeadDesk Agenda',
+      'X-WR-CALNAME:Nxt Work Suite Agenda',
       'X-WR-TIMEZONE:UTC',
     ];
 

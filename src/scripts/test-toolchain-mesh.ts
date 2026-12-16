@@ -196,7 +196,7 @@ async function runTest() {
   console.log('    ✅ Jira Inbound Task Transitioned:', jiraUpdateRes.message);
 
   const syncedTask = await prisma.task.findFirst({ where: { externalKey: 'ENG-9941' } });
-  console.log('    ✅ Verified LeadDesk Task State:', {
+  console.log('    ✅ Verified Nxt Work Suite Task State:', {
     id: syncedTask?.id,
     externalKey: syncedTask?.externalKey,
     status: syncedTask?.status,

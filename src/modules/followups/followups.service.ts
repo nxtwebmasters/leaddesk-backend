@@ -309,7 +309,7 @@ export class FollowUpsService {
             ? `<div style="margin-top: 14px; padding: 10px 14px; background: #f8fafc; border-left: 3px solid #6366f1; font-size: 13px; color: #475569;">${followUp.context}</div>`
             : ''
         }
-        <p style="margin-top: 18px; font-size: 13px; color: #64748b;">Sent by ${senderName} via LeadDesk</p>
+        <p style="margin-top: 18px; font-size: 13px; color: #64748b;">Sent by ${senderName} via Nxt Work Suite</p>
       </div>
     `;
 

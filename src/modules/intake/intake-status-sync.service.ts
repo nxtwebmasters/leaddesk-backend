@@ -47,7 +47,7 @@ export class IntakeStatusSyncService {
         sentAt: new Date().toISOString(),
       });
       const signature: Record<string, string> = source.webhookSecret
-        ? { 'X-LeadDesk-Signature': crypto.createHmac('sha256', source.webhookSecret).update(body).digest('hex') }
+        ? { 'X-Nxt Work Suite-Signature': crypto.createHmac('sha256', source.webhookSecret).update(body).digest('hex') }
         : {};
       const res = await connectorFetch(url.toString(), {
         method: 'POST',

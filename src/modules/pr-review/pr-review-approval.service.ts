@@ -206,7 +206,7 @@ export class PrReviewApprovalService {
   }
 
   /**
-   * Saves a human review draft inside LeadDesk without publishing anything to Bitbucket.
+   * Saves a human review draft inside Nxt Work Suite without publishing anything to Bitbucket.
    */
   public static async saveDraft(params: {
     orgId: string;
@@ -390,7 +390,7 @@ export class PrReviewApprovalService {
     );
 
     if (liveHead.state !== 'OPEN') {
-      // Keep LeadDesk in sync with the provider so the PR no longer shows as pending approval
+      // Keep Nxt Work Suite in sync with the provider so the PR no longer shows as pending approval
       await PrReviewOrchestratorService.refreshExternalPrState(params.orgId, session.pullRequestWatchId, {
         force: true,
       }).catch(() => undefined);

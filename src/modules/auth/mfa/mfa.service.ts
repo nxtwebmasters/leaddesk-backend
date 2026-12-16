@@ -402,8 +402,8 @@ export class MfaService {
       data: { mfaPendingSecretEncrypted: encryptedPending },
     });
 
-    const label = encodeURIComponent(`LeadDesk:${user.email}`);
-    const otpauthUrl = `otpauth://totp/${label}?secret=${secret}&issuer=LeadDesk&algorithm=SHA1&digits=${TOTP_DIGITS}&period=${TOTP_STEP_SECONDS}`;
+    const label = encodeURIComponent(`Nxt Work Suite:${user.email}`);
+    const otpauthUrl = `otpauth://totp/${label}?secret=${secret}&issuer=Nxt Work Suite&algorithm=SHA1&digits=${TOTP_DIGITS}&period=${TOTP_STEP_SECONDS}`;
     const qrCodeDataUrl = await QRCode.toDataURL(otpauthUrl, {
       width: 220,
       margin: 2,
@@ -455,7 +455,7 @@ export class MfaService {
       displayName: user.displayName,
       userId: user.id,
       eventTitle: 'Multi-Factor Authentication (MFA) Enabled',
-      eventDetails: 'Two-factor authenticator protection was enabled on your LeadDesk account.',
+      eventDetails: 'Two-factor authenticator protection was enabled on your Nxt Work Suite account.',
     }).catch(() => {});
 
     return {
@@ -584,7 +584,7 @@ export class MfaService {
       displayName: user.displayName,
       userId: user.id,
       eventTitle: 'Multi-Factor Authentication (MFA) Disabled',
-      eventDetails: 'Two-factor authenticator protection was turned off for your LeadDesk account.',
+      eventDetails: 'Two-factor authenticator protection was turned off for your Nxt Work Suite account.',
     }).catch(() => {});
 
     return { mfaEnabled: false };

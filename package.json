@@ -1,7 +1,7 @@
 {
   "name": "leaddesk-backend",
   "version": "1.0.0",
-  "description": "LeadDesk - Personal Leadership Management API Service",
+  "description": "Nxt Work Suite - Personal Leadership Management API Service",
   "main": "dist/server.js",
   "scripts": {
     "dev": "ts-node-dev --respawn --transpile-only src/server.ts",

@@ -14,7 +14,7 @@ export const RESOLUTION_TEXT: Record<PrResolutionReason, string> = {
   REVIEWED: 'the PR received a review',
   MERGED: 'the PR was merged',
   CLOSED: 'the PR was closed or declined',
-  ARCHIVED: 'the PR was archived in LeadDesk',
+  ARCHIVED: 'the PR was archived in Nxt Work Suite',
 };
 
 export const STATUS_BLOCK_MARKER = '[Latest PR status]';

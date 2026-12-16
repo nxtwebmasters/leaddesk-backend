@@ -5,7 +5,7 @@ import { SchedulerWorker } from './modules/scheduler/scheduler.worker';
 const app = createApp();
 
 const server = app.listen(env.PORT, () => {
-  console.log(`🚀 LeadDesk Backend running on http://localhost:${env.PORT}`);
+  console.log(`🚀 Nxt Work Suite Backend running on http://localhost:${env.PORT}`);
   console.log(`📡 Environment: ${env.NODE_ENV}`);
   console.log(`🩺 Health check: http://localhost:${env.PORT}/api/v1/health`);
 

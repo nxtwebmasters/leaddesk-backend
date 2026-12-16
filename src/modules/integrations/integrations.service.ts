@@ -200,7 +200,7 @@ export class IntegrationsService {
         headers: {
           Authorization: `Bearer ${apiKey}`,
           Accept: 'application/vnd.github+json',
-          'User-Agent': 'LeadDesk-Watchdog/1.0',
+          'User-Agent': 'Nxt Work Suite-Watchdog/1.0',
         },
       }, 'GitHub');
       if (!res.ok) throw new Error(`GitHub authentication failed (HTTP ${res.status})`);
@@ -343,7 +343,7 @@ export class IntegrationsService {
         throw new Error(`Add an Outbound ${integration.provider} Webhook URL or Bot Token first.`);
       }
       const ok = await SlackTeamsService.broadcastAlert(integration.id, {
-        title: `LeadDesk ${integration.provider} Connection Verified`,
+        title: `Nxt Work Suite ${integration.provider} Connection Verified`,
         message: 'PR SLA breaches and workflow alerts will be posted to this channel.',
         level: 'info',
       });
@@ -398,7 +398,7 @@ export class IntegrationsService {
       const b = Buffer.from(secret);
       if (a.length === b.length && crypto.timingSafeEqual(a, b)) return;
     }
-    throw new Error('Missing or invalid webhook signature (use X-LeadDesk-Signature or X-Webhook-Secret)');
+    throw new Error('Missing or invalid webhook signature (use X-Nxt Work Suite-Signature or X-Webhook-Secret)');
   }
 
   /**
@@ -721,7 +721,7 @@ export class IntegrationsService {
             self: `https://acme.atlassian.net/rest/api/3/issue/ENG-${num}`,
             fields: {
               summary: `Sample Jira Issue ENG-${num}: Harden API Rate Limiter`,
-              description: 'Synced cleanly via LeadDesk Jira Event Mesh simulator.',
+              description: 'Synced cleanly via Nxt Work Suite Jira Event Mesh simulator.',
               status: { name: 'In Progress' },
               priority: { name: 'High' },
               assignee: actorEmail ? { emailAddress: actorEmail } : undefined,
@@ -735,7 +735,7 @@ export class IntegrationsService {
           data: {
             identifier: `LIN-${num}`,
             title: `Sample Linear LIN-${num}: Zero-latency Sync Check`,
-            description: 'Synced cleanly via LeadDesk Linear Event Mesh simulator.',
+            description: 'Synced cleanly via Nxt Work Suite Linear Event Mesh simulator.',
             url: `https://linear.app/acme/issue/LIN-${num}`,
             priority: 2,
             state: { name: 'In Progress', type: 'started' },
@@ -763,7 +763,7 @@ export class IntegrationsService {
           id: `sim-${num}`,
           key: `FB-${num}`,
           title: `Sample feedback FB-${num}: checkout button unresponsive`,
-          description: 'Created by the LeadDesk intake simulator.',
+          description: 'Created by the Nxt Work Suite intake simulator.',
           type: 'bug',
           priority: 'high',
           status: 'open',

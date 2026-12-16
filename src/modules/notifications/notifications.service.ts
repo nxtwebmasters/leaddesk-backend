@@ -206,7 +206,7 @@ export class NotificationsService {
 
     const pushPayload = JSON.stringify({
       notification: {
-        title: '🔔 LeadDesk Device Test',
+        title: '🔔 Nxt Work Suite Device Test',
         body: `Targeted push alert delivered to ${sub.deviceName || 'this device'}!`,
         icon: '/icons/icon-192.svg',
         badge: '/icons/badge-72.svg',
@@ -537,7 +537,7 @@ export class NotificationsService {
           }
           try {
             const headers: Record<string, string> = {
-              Title: notification.title.replace(/[^\x20-\x7E]/g, '').trim() || 'LeadDesk Alert',
+              Title: notification.title.replace(/[^\x20-\x7E]/g, '').trim() || 'Nxt Work Suite Alert',
               Priority: urgent ? 'high' : 'default',
               Click: actionLink,
               Tags: 'bell,leaddesk',
@@ -572,7 +572,7 @@ export class NotificationsService {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
-                text: `*${notification.title}*\n${notification.body}\n<${actionLink}|Open in LeadDesk>`,
+                text: `*${notification.title}*\n${notification.body}\n<${actionLink}|Open in Nxt Work Suite>`,
               }),
             });
             if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -603,7 +603,7 @@ export class NotificationsService {
                     description: notification.body,
                     url: actionLink,
                     color: urgent ? 15158332 : 3447003,
-                    footer: { text: `LeadDesk • ${notification.type}` },
+                    footer: { text: `Nxt Work Suite • ${notification.type}` },
                     timestamp: new Date().toISOString(),
                   },
                 ],
@@ -638,14 +638,14 @@ export class NotificationsService {
                 sections: [
                   {
                     activityTitle: notification.title,
-                    activitySubtitle: `LeadDesk • ${notification.type}`,
+                    activitySubtitle: `Nxt Work Suite • ${notification.type}`,
                     text: notification.body,
                   },
                 ],
                 potentialAction: [
                   {
                     '@type': 'OpenUri',
-                    name: 'Open in LeadDesk',
+                    name: 'Open in Nxt Work Suite',
                     targets: [{ os: 'default', uri: actionLink }],
                   },
                 ],
@@ -676,7 +676,7 @@ export class NotificationsService {
               body: JSON.stringify({
                 chat_id: pref.telegramChatId,
                 parse_mode: 'HTML',
-                text: `<b>${escapeHtml(notification.title)}</b>\n${escapeHtml(notification.body)}\n\n<a href="${escapeHtml(actionLink)}">Open in LeadDesk</a>`,
+                text: `<b>${escapeHtml(notification.title)}</b>\n${escapeHtml(notification.body)}\n\n<a href="${escapeHtml(actionLink)}">Open in Nxt Work Suite</a>`,
               }),
             });
             if (!res.ok) {
@@ -715,7 +715,7 @@ export class NotificationsService {
             if (pref.webhookSecretEncrypted) {
               const secret = decryptSensitiveValue(pref.webhookSecretEncrypted);
               const sig = crypto.createHmac('sha256', secret).update(payloadJson).digest('hex');
-              headers['X-LeadDesk-Signature'] = `sha256=${sig}`;
+              headers['X-Nxt Work Suite-Signature'] = `sha256=${sig}`;
             }
             const res = await fetch(pref.webhookUrl, {
               method: 'POST',

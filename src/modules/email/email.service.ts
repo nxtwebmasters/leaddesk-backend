@@ -46,7 +46,7 @@ export function getAppBaseUrl(): string {
 
 function formatFromAddress(name?: string | null, email?: string | null, fallbackUser?: string | null): string {
   const cleanEmail = (email || fallbackUser || 'alerts@leaddesk.local').trim();
-  const cleanName = (name || 'LeadDesk').trim().replace(/["<>]/g, '');
+  const cleanName = (name || 'Nxt Work Suite').trim().replace(/["<>]/g, '');
   if (!cleanName) return cleanEmail;
   return `${cleanName} <${cleanEmail}>`;
 }
@@ -75,7 +75,7 @@ function renderBrandedEmail(opts: {
     <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;max-width:600px;margin:0 auto;padding:24px;background:#f1f5f9;">
       <div style="background:#ffffff;border:1px solid #e2e8f0;border-radius:14px;overflow:hidden;box-shadow:0 1px 3px rgba(15,23,42,0.06);">
         <div style="background:#0f172a;padding:18px 24px;display:flex;align-items:center;justify-content:space-between;">
-          <span style="color:#ffffff;font-weight:700;font-size:16px;letter-spacing:-0.01em;">LeadDesk</span>
+          <span style="color:#ffffff;font-weight:700;font-size:16px;letter-spacing:-0.01em;">Nxt Work Suite</span>
           <span style="color:#93c5fd;font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:0.08em;margin-left:12px;">${escapeHtml(opts.badge)}</span>
         </div>
         <div style="padding:26px 24px;">
@@ -86,7 +86,7 @@ function renderBrandedEmail(opts: {
           ${ctaBlock}
         </div>
         <div style="padding:14px 24px;background:#f8fafc;border-top:1px solid #e2e8f0;font-size:11px;color:#64748b;">
-          ${escapeHtml(opts.footerNote || 'Sent by LeadDesk Centralized Email Service.')}
+          ${escapeHtml(opts.footerNote || 'Sent by Nxt Work Suite Centralized Email Service.')}
         </div>
       </div>
     </div>
@@ -117,7 +117,7 @@ export class EmailService {
         pass: params.personalOverride.smtpPass || undefined,
         from:
           params.personalOverride.smtpFrom ||
-          formatFromAddress('LeadDesk Alerts', params.personalOverride.smtpUser),
+          formatFromAddress('Nxt Work Suite Alerts', params.personalOverride.smtpUser),
         orgId: params.orgId || null,
       };
     }
@@ -189,7 +189,7 @@ export class EmailService {
         secure: !!env.SMTP_SECURE,
         user: env.SMTP_USER || undefined,
         pass: env.SMTP_PASS || undefined,
-        from: env.SMTP_FROM || formatFromAddress('LeadDesk', env.SMTP_USER),
+        from: env.SMTP_FROM || formatFromAddress('Nxt Work Suite', env.SMTP_USER),
         orgId: effectiveOrgId,
       };
     }
@@ -317,7 +317,7 @@ export class EmailService {
       smtpSecure: config?.smtpSecure ?? false,
       smtpUser: config?.smtpUser || '',
       hasSmtpPass: !!config?.smtpPassEncrypted,
-      smtpFromName: config?.smtpFromName || 'LeadDesk',
+      smtpFromName: config?.smtpFromName || 'Nxt Work Suite',
       smtpFromEmail: config?.smtpFromEmail || '',
       replyTo: config?.replyTo || '',
       lastTestedAt: config?.lastTestedAt || null,
@@ -406,20 +406,20 @@ export class EmailService {
       : undefined;
 
     const appUrl = getAppBaseUrl();
-    const subject = `[LeadDesk] Centralized SMTP Test — ${org?.name || 'Organization'}`;
+    const subject = `[Nxt Work Suite] Centralized SMTP Test — ${org?.name || 'Organization'}`;
     const bodyHtml = `
-      <p style="margin:0 0 12px;">Your centralized LeadDesk Email SMTP relay is working properly.</p>
+      <p style="margin:0 0 12px;">Your centralized Nxt Work Suite Email SMTP relay is working properly.</p>
       <p style="margin:0;">This configuration powers user invitations, password resets, task delegation notices, executive weekly digests, and notification emails for <strong>${escapeHtml(org?.name || 'your organization')}</strong>.</p>
     `;
     const result = await this.sendEmail({
       to: toEmail,
       subject,
-      textBody: `Your centralized LeadDesk Email SMTP relay for ${org?.name || 'your organization'} is working properly. Open LeadDesk: ${appUrl}`,
+      textBody: `Your centralized Nxt Work Suite Email SMTP relay for ${org?.name || 'your organization'} is working properly. Open Nxt Work Suite: ${appUrl}`,
       htmlBody: renderBrandedEmail({
         badge: 'SMTP Verification',
         heading: 'Centralized Email Relay Verified',
         bodyHtml,
-        ctaLabel: 'Open LeadDesk Admin',
+        ctaLabel: 'Open Nxt Work Suite Admin',
         ctaUrl: `${appUrl}/settings/organization`,
       }),
       orgId,
@@ -482,11 +482,11 @@ export class EmailService {
 
     return this.sendEmail({
       to: params.toEmail,
-      subject: `You're invited to join ${params.organizationName} on LeadDesk`,
-      textBody: `${params.inviterName} invited you to join ${params.organizationName} on LeadDesk (${roleMeta}). Accept your invitation before ${expiryStr}: ${acceptUrl}`,
+      subject: `You're invited to join ${params.organizationName} on Nxt Work Suite`,
+      textBody: `${params.inviterName} invited you to join ${params.organizationName} on Nxt Work Suite (${roleMeta}). Accept your invitation before ${expiryStr}: ${acceptUrl}`,
       htmlBody: renderBrandedEmail({
         badge: 'Team Invitation',
-        heading: `Join ${params.organizationName} on LeadDesk`,
+        heading: `Join ${params.organizationName} on Nxt Work Suite`,
         bodyHtml: `
           <p style="margin:0 0 12px;"><strong>${escapeHtml(params.inviterName)}</strong> has invited you to collaborate in <strong>${escapeHtml(params.organizationName)}</strong>.</p>
           <div style="padding:12px 14px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;margin:12px 0;font-size:13px;">
@@ -513,13 +513,13 @@ export class EmailService {
     const dashboardUrl = `${getAppBaseUrl()}/dashboard`;
     return this.sendEmail({
       to: params.toEmail,
-      subject: 'Welcome to LeadDesk',
-      textBody: `Hi ${params.displayName}, welcome to LeadDesk! Sign in to your dashboard: ${dashboardUrl}`,
+      subject: 'Welcome to Nxt Work Suite',
+      textBody: `Hi ${params.displayName}, welcome to Nxt Work Suite! Sign in to your dashboard: ${dashboardUrl}`,
       htmlBody: renderBrandedEmail({
         badge: 'Welcome',
-        heading: `Welcome to LeadDesk, ${params.displayName}!`,
+        heading: `Welcome to Nxt Work Suite, ${params.displayName}!`,
         bodyHtml: `
-          <p style="margin:0 0 12px;">Your LeadDesk account has been created and is ready for use.</p>
+          <p style="margin:0 0 12px;">Your Nxt Work Suite account has been created and is ready for use.</p>
           <p style="margin:0;">You can manage tasks, delegated follow-ups, 1-on-1 meeting agendas, omnichannel notifications, and engineering insights from one workspace.</p>
         `,
         ctaLabel: 'Go to Dashboard',
@@ -541,11 +541,11 @@ export class EmailService {
     const resetUrl = `${getAppBaseUrl()}/reset-password?token=${encodeURIComponent(params.token)}`;
     return this.sendEmail({
       to: params.toEmail,
-      subject: '[LeadDesk] Reset your password',
-      textBody: `Hi ${params.displayName}, we received a request to reset your LeadDesk password. Use this link within 30 minutes: ${resetUrl}`,
+      subject: '[Nxt Work Suite] Reset your password',
+      textBody: `Hi ${params.displayName}, we received a request to reset your Nxt Work Suite password. Use this link within 30 minutes: ${resetUrl}`,
       htmlBody: renderBrandedEmail({
         badge: 'Account Recovery',
-        heading: 'Reset Your LeadDesk Password',
+        heading: 'Reset Your Nxt Work Suite Password',
         bodyHtml: `
           <p style="margin:0 0 12px;">Hi ${escapeHtml(params.displayName)}, we received a request to reset the password for <strong>${escapeHtml(params.toEmail)}</strong>.</p>
           <p style="margin:0;">This link expires in <strong>30 minutes</strong>. If you did not request this reset, you can safely ignore this email.</p>
@@ -571,8 +571,8 @@ export class EmailService {
     const settingsUrl = `${getAppBaseUrl()}/settings`;
     return this.sendEmail({
       to: params.toEmail,
-      subject: `[LeadDesk Security] ${params.eventTitle}`,
-      textBody: `Hi ${params.displayName}, security notice for your LeadDesk account: ${params.eventTitle}. ${params.eventDetails}`,
+      subject: `[Nxt Work Suite Security] ${params.eventTitle}`,
+      textBody: `Hi ${params.displayName}, security notice for your Nxt Work Suite account: ${params.eventTitle}. ${params.eventDetails}`,
       htmlBody: renderBrandedEmail({
         badge: 'Security Alert',
         heading: params.eventTitle,
@@ -605,8 +605,8 @@ export class EmailService {
     const dueStr = params.dueAt ? params.dueAt.toUTCString() : 'No due date';
     return this.sendEmail({
       to: params.toEmail,
-      subject: `[LeadDesk] Task Assigned: ${params.taskTitle}`,
-      textBody: `${params.assignerName} assigned "${params.taskTitle}" (Priority: ${params.priority}, Due: ${dueStr}) to you. Open LeadDesk Tasks: ${tasksUrl}`,
+      subject: `[Nxt Work Suite] Task Assigned: ${params.taskTitle}`,
+      textBody: `${params.assignerName} assigned "${params.taskTitle}" (Priority: ${params.priority}, Due: ${dueStr}) to you. Open Nxt Work Suite Tasks: ${tasksUrl}`,
       htmlBody: renderBrandedEmail({
         badge: 'Task Assignment',
         heading: params.taskTitle,
@@ -663,7 +663,7 @@ export class EmailService {
 
     return this.sendEmail({
       to: params.toEmails,
-      subject: `[LeadDesk] Weekly Leadership Digest (${params.digest.period.formattedRange})`,
+      subject: `[Nxt Work Suite] Weekly Leadership Digest (${params.digest.period.formattedRange})`,
       textBody: `Weekly Leadership Digest (${params.digest.period.formattedRange}) shared by ${params.senderName}. Completed tasks: ${m.tasksCompletedCount}, Decisions: ${m.decisionsMadeCount}, Meetings: ${m.meetingsHeldCount}, Open follow-ups: ${m.pendingFollowUpsCount}. View: ${reportUrl}`,
       htmlBody: renderBrandedEmail({
         badge: 'Weekly Digest',
@@ -705,13 +705,13 @@ export class EmailService {
 
     return this.sendEmail({
       to: params.toEmail,
-      subject: `[LeadDesk] ${params.title}`,
-      textBody: `${params.title}\n\n${params.body}\n\nOpen in LeadDesk: ${targetLink}`,
+      subject: `[Nxt Work Suite] ${params.title}`,
+      textBody: `${params.title}\n\n${params.body}\n\nOpen in Nxt Work Suite: ${targetLink}`,
       htmlBody: renderBrandedEmail({
         badge: `Notification • ${params.type}`,
         heading: params.title,
         bodyHtml: `<p style="margin:0;">${escapeHtml(params.body)}</p>`,
-        ctaLabel: 'Open in LeadDesk',
+        ctaLabel: 'Open in Nxt Work Suite',
         ctaUrl: targetLink,
       }),
       userId: params.userId,

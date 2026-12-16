@@ -597,7 +597,7 @@ export class GithubWatchdogService {
       const ghHeaders = {
         Authorization: `Bearer ${token}`,
         Accept: 'application/vnd.github+json',
-        'User-Agent': 'LeadDesk-PR-Watchdog/1.0',
+        'User-Agent': 'Nxt Work Suite-PR-Watchdog/1.0',
       };
 
       let repos: string[] = Array.isArray(config.repositories) ? config.repositories.filter(Boolean) : [];

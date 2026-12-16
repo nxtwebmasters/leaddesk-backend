@@ -138,45 +138,49 @@ export class AuthService {
     const salt = await bcrypt.genSalt(10);
     const passwordHash = await bcrypt.hash(password, salt);
 
-    const user = await prisma.user.create({
-      data: {
-        displayName: displayName.trim(),
-        email: normalizedEmail,
-        passwordHash,
-        timezone: timezone || 'Asia/Karachi',
-      },
-    });
-
-    let primaryOrgId: string | null = null;
-
-    if (inviteToken) {
-      const invitation = await prisma.orgInvitation.findUnique({
-        where: { token: inviteToken },
+    const { user, primaryOrgId } = await prisma.$transaction(async (tx) => {
+      const createdUser = await tx.user.create({
+        data: {
+          displayName: displayName.trim(),
+          email: normalizedEmail,
+          passwordHash,
+          timezone: timezone || 'Asia/Karachi',
+        },
       });
-      if (
-        invitation &&
-        invitation.expiresAt > new Date() &&
-        invitation.email.toLowerCase() === normalizedEmail
-      ) {
-        await prisma.orgMembership.create({
-          data: {
-            orgId: invitation.orgId,
-            userId: user.id,
-            role: invitation.role,
-            title: invitation.title || 'Team Member',
-            department: invitation.department || null,
-          },
-        });
-        await prisma.orgInvitation.delete({ where: { id: invitation.id } });
-        primaryOrgId = invitation.orgId;
-      }
-    }
 
-    // Auto-provision default organization, workspace, and team if user did not join via invite
-    if (!primaryOrgId) {
-      try {
-        const orgSlug = `${displayName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${user.id.slice(0, 6)}`;
-        const org = await prisma.organization.create({
+      let orgId: string | null = null;
+
+      if (inviteToken) {
+        const invitation = await tx.orgInvitation.findUnique({
+          where: { token: inviteToken },
+        });
+        if (
+          invitation &&
+          invitation.expiresAt > new Date() &&
+          invitation.email.toLowerCase() === normalizedEmail
+        ) {
+          await tx.orgMembership.create({
+            data: {
+              orgId: invitation.orgId,
+              userId: createdUser.id,
+              role: invitation.role,
+              title: invitation.title || 'Team Member',
+              department: invitation.department || null,
+            },
+          });
+          await tx.orgInvitation.delete({ where: { id: invitation.id } });
+          orgId = invitation.orgId;
+        }
+      }
+
+      // Auto-provision default organization, workspace, and team if user did not join via invite
+      if (!orgId) {
+        const slugBase = displayName
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-+|-+$/g, '');
+        const orgSlug = `${slugBase || 'org'}-${createdUser.id.slice(0, 6)}`;
+        const org = await tx.organization.create({
           data: {
             name: `${displayName.trim()}'s Organization`,
             slug: orgSlug,
@@ -184,7 +188,7 @@ export class AuthService {
           },
         });
 
-        const workspace = await prisma.workspace.create({
+        const workspace = await tx.workspace.create({
           data: {
             name: 'Core Engineering',
             slug: 'core-eng',
@@ -193,29 +197,29 @@ export class AuthService {
           },
         });
 
-        await prisma.team.create({
+        await tx.team.create({
           data: {
             name: 'Platform Pod',
             description: 'Foundational platform and architecture squad',
             workspaceId: workspace.id,
-            leadUserId: user.id,
+            leadUserId: createdUser.id,
           },
         });
 
-        await prisma.orgMembership.create({
+        await tx.orgMembership.create({
           data: {
             orgId: org.id,
-            userId: user.id,
+            userId: createdUser.id,
             role: 'OWNER',
             title: 'Engineering Lead',
             department: 'Engineering',
           },
         });
-        primaryOrgId = org.id;
-      } catch (e) {
-        console.error('Failed to auto-provision organization:', e);
+        orgId = org.id;
       }
-    }
+
+      return { user: createdUser, primaryOrgId: orgId };
+    });
 
     EmailService.sendWelcomeEmail({
       toEmail: user.email,
@@ -339,7 +343,7 @@ export class AuthService {
       displayName: user.displayName,
       userId: user.id,
       eventTitle: 'Your Password Was Changed',
-      eventDetails: 'Your LeadDesk account password was updated from Account Settings.',
+      eventDetails: 'Your Nxt Work Suite account password was updated from Account Settings.',
     }).catch(() => {});
 
     return { success: true };
@@ -416,7 +420,7 @@ export class AuthService {
       displayName: record.user.displayName,
       userId: record.user.id,
       eventTitle: 'Your Password Was Reset',
-      eventDetails: 'Your LeadDesk password was reset via an email recovery link.',
+      eventDetails: 'Your Nxt Work Suite password was reset via an email recovery link.',
     }).catch(() => {});
 
     return { success: true };

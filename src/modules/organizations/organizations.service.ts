@@ -266,7 +266,7 @@ export class OrganizationsService {
 
     const emailResult = await EmailService.sendInvitationEmail({
       toEmail: invitation.email,
-      organizationName: org?.name || 'LeadDesk Organization',
+      organizationName: org?.name || 'Nxt Work Suite Organization',
       inviterName: inviter?.displayName || 'Organization Admin',
       role: invitation.role,
       title: invitation.title,

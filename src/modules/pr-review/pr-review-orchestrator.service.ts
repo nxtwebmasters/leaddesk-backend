@@ -712,7 +712,7 @@ export class PrReviewOrchestratorService {
       };
 
       const defaultGeneralReviewComment = [
-        `### LeadDesk AI Engineering Review (Iteration #${iterationNumber})`,
+        `### Nxt Work Suite AI Engineering Review (Iteration #${iterationNumber})`,
         `**Recommendation:** \`${decisionEval.recommendation}\``,
         '',
         synthesis.executiveSummary,
@@ -875,7 +875,7 @@ export class PrReviewOrchestratorService {
   }
 
   /**
-   * Live-checks the PR on the provider and, if it was merged/closed outside LeadDesk,
+   * Live-checks the PR on the provider and, if it was merged/closed outside Nxt Work Suite,
    * syncs the local PullRequestWatch and closes out any pending review. Throttled per PR.
    */
   private static readonly EXTERNAL_STATE_CHECKED_AT = new Map<string, number>();
@@ -1031,7 +1031,7 @@ export class PrReviewOrchestratorService {
   }
 
   /**
-   * Notify-only: the developer marked one of LeadDesk's published review comments as resolved on
+   * Notify-only: the developer marked one of Nxt Work Suite's published review comments as resolved on
    * the provider. Further resolutions within 10 minutes are logged without another alert.
    */
   public static async notifyReviewCommentResolved(params: {
@@ -1050,7 +1050,7 @@ export class PrReviewOrchestratorService {
       where: { sessionId: session.id, bitbucketCommentId: String(params.commentId) },
       select: { filePath: true, lineNumber: true, editedBody: true },
     });
-    if (!comment) return false; // not one of LeadDesk's published comments
+    if (!comment) return false; // not one of Nxt Work Suite's published comments
 
     const recentlyNotified = await prisma.aiPrReviewAuditLog.findFirst({
       where: {

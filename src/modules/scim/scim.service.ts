@@ -11,7 +11,7 @@ import {
 
 export class ScimService {
   /**
-   * Helper to format a LeadDesk user & membership into an RFC 7643 User Resource
+   * Helper to format a Nxt Work Suite user & membership into an RFC 7643 User Resource
    */
   private static formatScimUser(
     user: {
@@ -146,7 +146,7 @@ export class ScimService {
   }
 
   /**
-   * Provision new User into LeadDesk Organization (RFC 7644 POST /Users)
+   * Provision new User into Nxt Work Suite Organization (RFC 7644 POST /Users)
    */
   public static async createUser(orgId: string, payload: any, hostUrl: string): Promise<ScimUserResource> {
     const email =
