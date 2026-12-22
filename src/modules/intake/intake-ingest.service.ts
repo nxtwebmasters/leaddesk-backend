@@ -4,6 +4,7 @@ import { NormalizedIntakeItem } from './connectors/connector.types';
 import { buildConnectorContext } from './connectors/connector.utils';
 import { getSourceConnector, getTargetConnector } from './connectors';
 import { IntakeAttachmentsService } from './intake-attachments.service';
+import { JobQueueService } from '../../common/queue/job-queue.service';
 
 export type IntakeRole = 'SOURCE' | 'TARGET';
 
@@ -81,6 +82,12 @@ export class IntakeIngestService {
         if (item.attachments?.length) {
           await IntakeAttachmentsService.cacheItemAttachments(integration, createdItem.id, item.attachments);
         }
+        await JobQueueService.enqueue({
+          orgId: integration.orgId,
+          type: 'INTAKE_TRIAGE',
+          payload: { orgId: integration.orgId, itemId: createdItem.id },
+          idempotencyKey: `intake_triage:${createdItem.id}`,
+        }).catch(() => {});
       }
     }
     return { fetched: items.length, created, updated };

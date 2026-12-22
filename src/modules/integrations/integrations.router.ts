@@ -11,6 +11,28 @@ export const integrationsRouter = Router();
 // ==========================================
 integrationsRouter.post('/webhooks/:provider/:integrationId', IntegrationsController.handleWebhook);
 
+// ai_generated_code: Public Slack/Teams briefing action callbacks with provider signature verification
+integrationsRouter.post('/actions/slack', async (req, res) => {
+  try {
+    const { InteractiveActionsService } = await import('./interactive-actions.service');
+    const result = await InteractiveActionsService.handleSlack(req.headers, (req as any).rawBody || Buffer.from(JSON.stringify(req.body || {})), req.body);
+    return res.status(200).json({ success: true, data: result });
+  } catch (err: any) {
+    const isAuthError = String(err?.message || '').startsWith('WEBHOOK_AUTH_FAILED:');
+    return res.status(isAuthError ? 401 : 400).json({ success: false, error: { message: err.message || 'Slack action failed' } });
+  }
+});
+integrationsRouter.post('/actions/teams', async (req, res) => {
+  try {
+    const { InteractiveActionsService } = await import('./interactive-actions.service');
+    const result = await InteractiveActionsService.handleTeams(req.headers, (req as any).rawBody || Buffer.from(JSON.stringify(req.body || {})), req.body);
+    return res.status(200).json({ success: true, data: result });
+  } catch (err: any) {
+    const isAuthError = String(err?.message || '').startsWith('WEBHOOK_AUTH_FAILED:');
+    return res.status(isAuthError ? 401 : 400).json({ success: false, error: { message: err.message || 'Teams action failed' } });
+  }
+});
+
 // ==========================================
 // 2. AUTHENTICATED MANAGEMENT ENDPOINTS
 // ==========================================

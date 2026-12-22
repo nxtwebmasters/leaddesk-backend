@@ -148,4 +148,15 @@ export const clickupTargetConnector: TargetConnector = {
     const task = await clickupGet(ctx, `/task/${encodeURIComponent(key)}`);
     return task.status?.status || null;
   },
+
+  async addComment(ctx, key, text) {
+    const res = await connectorFetch(`${CLICKUP_API}/task/${encodeURIComponent(key)}/comment`, {
+      method: 'POST',
+      headers: headers(ctx, true),
+      body: JSON.stringify({ comment_text: text }),
+    });
+    if (!res.ok) throw new Error(`ClickUp comment failed (${res.status})`);
+    const json: any = await res.json();
+    return { id: String(json.id || '') };
+  },
 };

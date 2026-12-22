@@ -13,7 +13,12 @@ export type SearchResultType =
   | 'followup'
   | 'meeting'
   | 'note'
-  | 'decision';
+  | 'decision'
+  | 'pull_request'
+  | 'intake'
+  | 'incident'
+  | 'objective'
+  | 'semantic';
 
 export interface SearchResultItem {
   id: string;
@@ -35,6 +40,11 @@ export interface SearchGroupedResults {
   meetings: SearchResultItem[];
   notes: SearchResultItem[];
   decisions: SearchResultItem[];
+  pullRequests: SearchResultItem[];
+  intakeItems: SearchResultItem[];
+  incidents: SearchResultItem[];
+  objectives: SearchResultItem[];
+  semanticDocs: SearchResultItem[];
 }
 
 export interface SearchResponse {

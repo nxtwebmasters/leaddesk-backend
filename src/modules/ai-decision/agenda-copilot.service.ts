@@ -15,11 +15,19 @@ export class AgendaCopilotService {
     leadId: string,
     input: Generate1on1AgendaInput
   ) {
+    // ai_generated_code: Verify target member belongs to orgId and scope tasks/follow-ups to orgId
+    const membership = await prisma.orgMembership.findUnique({
+      where: { orgId_userId: { orgId, userId: input.memberId } },
+      select: { isActive: true },
+    });
+    if (!membership) throw new Error('Target team member does not belong to this organization');
+
     const member = await prisma.user.findUnique({
       where: { id: input.memberId },
       include: {
         tasks: {
           where: {
+            orgId,
             status: { in: ['INBOX', 'PLANNED', 'IN_PROGRESS', 'WAITING'] },
           },
           orderBy: { dueAt: 'asc' },
@@ -31,7 +39,7 @@ export class AgendaCopilotService {
           take: 3,
         },
         followUps: {
-          where: { status: 'OPEN' },
+          where: { orgId, status: 'OPEN' },
           take: 5,
         },
       },
@@ -64,6 +72,20 @@ export class AgendaCopilotService {
 
     const now = new Date();
     const talkingPoints: AgendaTalkingPoint[] = [];
+    const evidence = await prisma.memberEvidenceEntry.findMany({
+      where: { orgId, leadId, memberId: input.memberId },
+      orderBy: { occurredAt: 'desc' },
+      take: 5,
+    }).catch(() => []);
+    if (evidence.length) {
+      talkingPoints.push({
+        title: 'Career evidence since last 1:1',
+        category: 'CAREER_AND_GROWTH',
+        reason: evidence.map((e) => e.title).join('; '),
+        sourceCitation: `${evidence.length} journal entries`,
+        suggestedAction: 'Recognize shipped work and capture coaching notes.',
+      });
+    }
 
     // 1. PROJECT STATUS & DELIVERABLES
     const overdueTasks = member.tasks.filter((t) => t.dueAt && new Date(t.dueAt) < now);
@@ -206,7 +228,12 @@ Baseline points:\n${JSON.stringify(talkingPoints, null, 2)}`;
   /**
    * Update agenda notes or action items
    */
-  public static async updateAgenda(agendaId: string, input: Update1on1AgendaInput) {
+  public static async updateAgenda(orgId: string, leadId: string, agendaId: string, input: Update1on1AgendaInput) {
+    // ai_generated_code: Enforce orgId and leadId ownership before updating 1:1 agenda
+    const existing = await prisma.oneOnOneAgenda.findFirst({
+      where: { id: agendaId, orgId, leadId },
+    });
+    if (!existing) throw new Error('1-on-1 agenda not found');
     return prisma.oneOnOneAgenda.update({
       where: { id: agendaId },
       data: {

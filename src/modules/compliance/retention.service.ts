@@ -144,10 +144,15 @@ export class RetentionService {
     return updated;
   }
 
+  // ai_generated_code: Dry-run retention preview scoped strictly to orgId
+  public static async previewPurge(orgId: string): Promise<PurgeResult[]> {
+    return this.runPurge(orgId, null, true);
+  }
+
   /**
    * Execute automated compliance retention purge
    */
-  public static async runPurge(orgId: string, actorId?: string | null): Promise<PurgeResult[]> {
+  public static async runPurge(orgId: string, actorId?: string | null, dryRun = false): Promise<PurgeResult[]> {
     const policies = await prisma.retentionPolicy.findMany({
       where: { orgId, isActive: true },
     });
@@ -161,28 +166,7 @@ export class RetentionService {
       }
 
       const cutoffDate = new Date(Date.now() - policy.retentionDays * 24 * 60 * 60 * 1000);
-      let purgedCount = 0;
-
-      if (policy.entityType === 'INTEGRATION_EVENTS') {
-        const deleted = await prisma.integrationEvent.deleteMany({
-          where: {
-            orgId,
-            createdAt: { lt: cutoffDate },
-          },
-        });
-        purgedCount = deleted.count;
-      } else if (policy.entityType === 'INBOX_ITEMS') {
-        const deleted = await prisma.inboxItem.deleteMany({
-          where: {
-            user: {
-              orgMemberships: { some: { orgId } },
-            },
-            status: 'PROCESSED',
-            capturedAt: { lt: cutoffDate },
-          },
-        });
-        purgedCount = deleted.count;
-      }
+      const purgedCount = await this.applyPolicy(orgId, policy.entityType, policy.action, cutoffDate, dryRun);
 
       if (purgedCount > 0) {
         results.push({
@@ -192,20 +176,98 @@ export class RetentionService {
           cutoffDate,
         });
 
-        await AuditService.log({
-          orgId,
-          userId: actorId,
-          action: 'DATA_RETENTION_PURGE',
-          entityType: policy.entityType,
-          payload: {
-            purgedCount,
-            retentionDays: policy.retentionDays,
-            cutoffDate: cutoffDate.toISOString(),
-          },
-        });
+        if (!dryRun) {
+          await AuditService.log({
+            orgId,
+            userId: actorId,
+            action: 'DATA_RETENTION_PURGE',
+            entityType: policy.entityType,
+            payload: {
+              purgedCount,
+              action: policy.action,
+              retentionDays: policy.retentionDays,
+              cutoffDate: cutoffDate.toISOString(),
+            },
+          });
+        }
       }
     }
 
     return results;
+  }
+
+  // ai_generated_code: Org-scoped ARCHIVE/DELETE for all five default retention entity types
+  private static async applyPolicy(
+    orgId: string,
+    entityType: string,
+    action: string,
+    cutoffDate: Date,
+    dryRun: boolean
+  ): Promise<number> {
+    const isDelete = action === 'DELETE';
+
+    if (entityType === 'AUDIT_LOGS') {
+      const where = { orgId, createdAt: { lt: cutoffDate }, archivedAt: null as Date | null };
+      if (dryRun) return prisma.auditLog.count({ where: isDelete ? { orgId, createdAt: { lt: cutoffDate } } : where });
+      if (isDelete) {
+        const deleted = await prisma.auditLog.deleteMany({ where: { orgId, createdAt: { lt: cutoffDate } } });
+        return deleted.count;
+      }
+      const archived = await prisma.auditLog.updateMany({ where, data: { archivedAt: new Date() } });
+      return archived.count;
+    }
+
+    if (entityType === 'INTEGRATION_EVENTS') {
+      const where = { orgId, createdAt: { lt: cutoffDate } };
+      if (dryRun) return prisma.integrationEvent.count({ where });
+      const deleted = await prisma.integrationEvent.deleteMany({ where });
+      return deleted.count;
+    }
+
+    if (entityType === 'INBOX_ITEMS') {
+      if (isDelete) {
+        const where = { orgId, status: 'PROCESSED' as const, capturedAt: { lt: cutoffDate } };
+        if (dryRun) return prisma.inboxItem.count({ where });
+        const deleted = await prisma.inboxItem.deleteMany({ where });
+        return deleted.count;
+      }
+      const where = { orgId, status: 'PROCESSED' as const, capturedAt: { lt: cutoffDate }, archivedAt: null as Date | null };
+      if (dryRun) return prisma.inboxItem.count({ where });
+      const archived = await prisma.inboxItem.updateMany({ where, data: { archivedAt: new Date() } });
+      return archived.count;
+    }
+
+    if (entityType === 'TASKS') {
+      if (isDelete) {
+        const where = { orgId, updatedAt: { lt: cutoffDate }, status: { in: ['COMPLETED', 'CANCELLED'] as Array<'COMPLETED' | 'CANCELLED'> } };
+        if (dryRun) return prisma.task.count({ where });
+        const deleted = await prisma.task.deleteMany({ where });
+        return deleted.count;
+      }
+      const where = { orgId, updatedAt: { lt: cutoffDate }, archivedAt: null as Date | null, status: { in: ['COMPLETED', 'CANCELLED'] as Array<'COMPLETED' | 'CANCELLED'> } };
+      if (dryRun) return prisma.task.count({ where });
+      const archived = await prisma.task.updateMany({ where, data: { archivedAt: new Date() } });
+      return archived.count;
+    }
+
+    if (entityType === 'MEETINGS') {
+      if (isDelete) {
+        const where = { orgId, startedAt: { lt: cutoffDate }, status: { in: ['COMPLETED', 'CANCELLED'] as Array<'COMPLETED' | 'CANCELLED'> } };
+        if (dryRun) return prisma.meeting.count({ where });
+        const deleted = await prisma.meeting.deleteMany({ where });
+        return deleted.count;
+      }
+      const where = {
+        orgId,
+        startedAt: { lt: cutoffDate },
+        archivedAt: null as Date | null,
+        status: { in: ['COMPLETED', 'CANCELLED'] as Array<'COMPLETED' | 'CANCELLED'> },
+      };
+      if (dryRun) return prisma.meeting.count({ where });
+      const archived = await prisma.meeting.updateMany({ where, data: { archivedAt: new Date() } });
+      return archived.count;
+    }
+
+    return 0;
   }
 }

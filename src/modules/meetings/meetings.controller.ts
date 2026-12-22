@@ -1,7 +1,7 @@
 import { Request, Response } from 'express';
 import { sendSuccess, sendError } from '../../common/response';
 import { MeetingsService } from './meetings.service';
-import { extractRequestOrgId, resolveVerifiedOrgId } from '../../common/utils/org-scope';
+import { requireVerifiedOrgIdOrSend, resolveVerifiedOrgId } from '../../common/utils/org-scope';
 import {
   CreateMeetingInputSchema,
   UpdateMeetingInputSchema,
@@ -19,7 +19,8 @@ export class MeetingsController {
   public static async getMeetings(req: Request, res: Response) {
     try {
       const userId = req.user!.userId;
-      const orgId = extractRequestOrgId(req);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
       const parsedFilters = MeetingFiltersSchema.safeParse(req.query);
 
       if (!parsedFilters.success) {
@@ -37,7 +38,8 @@ export class MeetingsController {
   public static async getMeetingById(req: Request, res: Response) {
     try {
       const userId = req.user!.userId;
-      const orgId = extractRequestOrgId(req);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
       const { id } = req.params;
 
       const meeting = await MeetingsService.getMeetingById(userId, id, orgId);
@@ -79,7 +81,8 @@ export class MeetingsController {
   public static async updateMeeting(req: Request, res: Response) {
     try {
       const userId = req.user!.userId;
-      const activeOrgId = extractRequestOrgId(req);
+      const activeOrgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!activeOrgId) return;
       const { id } = req.params;
       const parsed = UpdateMeetingInputSchema.safeParse(req.body);
 
@@ -111,7 +114,8 @@ export class MeetingsController {
   public static async deleteMeeting(req: Request, res: Response) {
     try {
       const userId = req.user!.userId;
-      const orgId = extractRequestOrgId(req);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
       const { id } = req.params;
 
       const deleted = await MeetingsService.deleteMeeting(userId, id, orgId);
@@ -321,7 +325,8 @@ export class MeetingsController {
   public static async getDecisions(req: Request, res: Response) {
     try {
       const userId = req.user!.userId;
-      const orgId = extractRequestOrgId(req);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
       const parsedFilters = DecisionFiltersSchema.safeParse(req.query);
 
       if (!parsedFilters.success) {
@@ -339,7 +344,8 @@ export class MeetingsController {
   public static async ingestMeeting(req: Request, res: Response) {
     try {
       const userId = req.user!.userId;
-      const orgId = req.headers['x-org-id'] as string | undefined;
+      // ai_generated_code: Use verified req.orgId from tenantContext instead of raw header
+      const orgId = req.orgId;
 
       const parsed = IngestMeetingInputSchema.safeParse(req.body);
       if (!parsed.success) {

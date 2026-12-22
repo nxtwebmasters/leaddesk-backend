@@ -2,7 +2,7 @@ import { Request, Response } from 'express';
 import { IntegrationsService } from './integrations.service';
 import { createIntegrationSchema, pullRequestIdsSchema, updateIntegrationSchema } from './integrations.types';
 import { sendSuccess, sendError } from '../../common/response';
-import { resolveVerifiedOrgId } from '../../common/utils/org-scope';
+import { requireVerifiedOrgIdOrSend, resolveVerifiedOrgId } from '../../common/utils/org-scope';
 
 export class IntegrationsController {
   /**
@@ -10,8 +10,8 @@ export class IntegrationsController {
    */
   public static async listIntegrations(req: Request, res: Response) {
     try {
-      const orgId = req.headers['x-org-id'] as string;
-      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing x-org-id header', 400);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
 
       const hostUrl = `${req.protocol}://${req.get('host')}`;
       const integrations = await IntegrationsService.listIntegrations(orgId, hostUrl);
@@ -27,7 +27,8 @@ export class IntegrationsController {
    */
   public static async getIntegration(req: Request, res: Response) {
     try {
-      const orgId = req.headers['x-org-id'] as string;
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
       const { id } = req.params;
       const hostUrl = `${req.protocol}://${req.get('host')}`;
 
@@ -57,9 +58,12 @@ export class IntegrationsController {
           return sendError(res, 'FORBIDDEN', err.message, 403);
         }
       } else {
-        orgId = req.headers['x-org-id'] as string;
+        orgId = requireVerifiedOrgIdOrSend(req, res) || undefined;
+        if (!orgId) return;
       }
-      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing organization context (x-org-id)', 400);
+      if (!orgId) {
+        return sendError(res, 'FORBIDDEN', 'Active organization context is required.', 403);
+      }
 
       const hostUrl = `${req.protocol}://${req.get('host')}`;
       const created = await IntegrationsService.createIntegration(orgId, parsed.data, hostUrl);
@@ -75,7 +79,8 @@ export class IntegrationsController {
    */
   public static async updateIntegration(req: Request, res: Response) {
     try {
-      const orgId = req.headers['x-org-id'] as string;
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
       const { id } = req.params;
 
       const parsed = updateIntegrationSchema.safeParse(req.body);
@@ -105,7 +110,8 @@ export class IntegrationsController {
    */
   public static async deleteIntegration(req: Request, res: Response) {
     try {
-      const orgId = req.headers['x-org-id'] as string;
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
       const { id } = req.params;
 
       await IntegrationsService.deleteIntegration(orgId, id);
@@ -146,7 +152,11 @@ export class IntegrationsController {
       return res.status(200).json(result);
     } catch (err: any) {
       console.error('[handleWebhook Error]', err);
-      return res.status(400).json({ status: 'ERROR', message: err.message || 'Webhook processing failed' });
+      const isAuthError = String(err?.message || '').startsWith('WEBHOOK_AUTH_FAILED:');
+      return res.status(isAuthError ? 401 : 400).json({
+        status: 'ERROR',
+        message: err.message || 'Webhook processing failed',
+      });
     }
   }
 
@@ -155,8 +165,8 @@ export class IntegrationsController {
    */
   public static async getPrWatchdogStats(req: Request, res: Response) {
     try {
-      const orgId = req.headers['x-org-id'] as string;
-      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing x-org-id header', 400);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
 
       const stats = await IntegrationsService.getPrWatchdogStats(orgId);
       return sendSuccess(res, stats);
@@ -170,8 +180,8 @@ export class IntegrationsController {
    */
   public static async listPullRequests(req: Request, res: Response) {
     try {
-      const orgId = req.headers['x-org-id'] as string;
-      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing x-org-id header', 400);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
 
       const status = req.query.status as string | undefined;
       const isStalled = req.query.isStalled === 'true' ? true : req.query.isStalled === 'false' ? false : undefined;
@@ -205,8 +215,8 @@ export class IntegrationsController {
    */
   public static async archivePullRequests(req: Request, res: Response) {
     try {
-      const orgId = req.headers['x-org-id'] as string;
-      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing x-org-id header', 400);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
 
       const parsed = pullRequestIdsSchema.safeParse(req.body);
       if (!parsed.success) {
@@ -222,8 +232,8 @@ export class IntegrationsController {
 
   public static async restorePullRequests(req: Request, res: Response) {
     try {
-      const orgId = req.headers['x-org-id'] as string;
-      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing x-org-id header', 400);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
 
       const parsed = pullRequestIdsSchema.safeParse(req.body);
       if (!parsed.success) {
@@ -242,8 +252,8 @@ export class IntegrationsController {
    */
   public static async triggerPrScan(req: Request, res: Response) {
     try {
-      const orgId = req.headers['x-org-id'] as string;
-      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing x-org-id header', 400);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
 
       const scanResult = await IntegrationsService.triggerPrScan(orgId);
       return sendSuccess(res, scanResult);
@@ -257,8 +267,8 @@ export class IntegrationsController {
    */
   public static async listEvents(req: Request, res: Response) {
     try {
-      const orgId = req.headers['x-org-id'] as string;
-      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing x-org-id header', 400);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
 
       const take = req.query.take ? parseInt(req.query.take as string, 10) : 50;
       const events = await IntegrationsService.listEvents(orgId, take);
@@ -270,8 +280,8 @@ export class IntegrationsController {
 
   public static async testIntegration(req: Request, res: Response) {
     try {
-      const orgId = req.headers['x-org-id'] as string;
-      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing x-org-id header', 400);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
 
       const result = await IntegrationsService.testConnection(orgId, req.params.id);
       return sendSuccess(res, result);
@@ -288,8 +298,8 @@ export class IntegrationsController {
 
   public static async syncIntegration(req: Request, res: Response) {
     try {
-      const orgId = req.headers['x-org-id'] as string;
-      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing x-org-id header', 400);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
 
       const result = await IntegrationsService.syncIntegration(orgId, req.params.id);
       return sendSuccess(res, result);
@@ -300,8 +310,8 @@ export class IntegrationsController {
 
   public static async simulateIntegration(req: Request, res: Response) {
     try {
-      const orgId = req.headers['x-org-id'] as string;
-      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing x-org-id header', 400);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
 
       const actorEmail = (req as any).user?.email;
       const result = await IntegrationsService.simulateEvent(orgId, req.params.id, actorEmail);

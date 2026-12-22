@@ -4,6 +4,7 @@ import { prisma } from '../../../common/prisma';
 import { env } from '../../../config/env';
 import { sendSuccess, sendError } from '../../../common/response';
 import { SamlService } from './saml.service';
+import { AuditService } from '../../compliance/audit.service';
 
 function escapeHtml(value: string): string {
   return value
@@ -53,6 +54,7 @@ export class SsoController {
         ssoEnabled: true,
         ssoProvider: true,
         enforceSso: true,
+        domainVerifiedAt: true,
         logoUrl: true,
       },
     });
@@ -66,7 +68,7 @@ export class SsoController {
 
     return sendSuccess(res, {
       ssoAvailable: true,
-      enforceSso: org.enforceSso,
+      enforceSso: Boolean(org.enforceSso && org.domainVerifiedAt),
       provider: org.ssoProvider || 'GENERIC_SAML',
       orgId: org.id,
       orgName: org.name,
@@ -180,18 +182,44 @@ export class SsoController {
         return sendError(res, 'SSO_DISABLED', 'SSO is not enabled for this organization', 403);
       }
 
-      const identity = SamlService.parseSamlResponse(
+      const hostUrl = `${req.protocol}://${req.get('host')}`;
+      const identity = await SamlService.parseSamlResponse(
         samlResponse,
         org.ssoLoginUrl ? org.ssoEntityId : null,
-        org.ssoCert
+        org.ssoCert,
+        {
+          orgId: org.id,
+          expectedAudience: `${hostUrl}/api/v1/auth/sso/metadata/${org.id}`,
+          expectedRecipient: `${hostUrl}/api/v1/auth/sso/callback`,
+        }
       );
       const authResult = await SamlService.processSsoIdentity(identity, org.id);
 
       res.cookie('refreshToken', authResult.refreshToken, COOKIE_OPTIONS);
+      await AuditService.logSafe({
+        orgId: org.id,
+        userId: authResult.user.id,
+        action: 'SSO_LOGIN',
+        entityType: 'User',
+        entityId: authResult.user.id,
+        payload: { email: authResult.user.email },
+      });
 
-      // Redirect to frontend callback route with token
-      const redirectTarget = `${frontendUrl}/login/sso-callback?token=${encodeURIComponent(
-        authResult.accessToken
+      // ai_generated_code: Issue 60-second single-use authorization code instead of passing JWT access token in URL query string
+      const rawCode = crypto.randomBytes(32).toString('hex');
+      const codeHash = crypto.createHash('sha256').update(rawCode).digest('hex');
+      await prisma.ssoAuthCode.create({
+        data: {
+          codeHash,
+          userId: authResult.user.id,
+          orgId: org.id,
+          accessToken: authResult.accessToken,
+          expiresAt: new Date(Date.now() + 60 * 1000),
+        },
+      });
+
+      const redirectTarget = `${frontendUrl}/login/sso-callback?code=${encodeURIComponent(
+        rawCode
       )}&orgId=${encodeURIComponent(org.id)}`;
 
       return res.redirect(redirectTarget);
@@ -217,9 +245,40 @@ export class SsoController {
   }
 
   /**
+   * ai_generated_code: Exchange single-use 60-second SSO auth code for access token over POST
+   */
+  public static async exchangeCode(req: Request, res: Response) {
+    const code = String(req.body?.code || '').trim();
+    if (!code) {
+      return sendError(res, 'BAD_REQUEST', 'SSO authorization code is required', 400);
+    }
+
+    const codeHash = crypto.createHash('sha256').update(code).digest('hex');
+    const record = await prisma.ssoAuthCode.findUnique({ where: { codeHash } });
+
+    if (!record || record.usedAt || record.expiresAt < new Date()) {
+      return sendError(res, 'UNAUTHORIZED', 'SSO authorization code is invalid or expired', 401);
+    }
+
+    await prisma.ssoAuthCode.update({
+      where: { id: record.id },
+      data: { usedAt: new Date() },
+    });
+
+    return sendSuccess(res, {
+      accessToken: record.accessToken,
+      orgId: record.orgId,
+    });
+  }
+
+  /**
    * Enterprise SSO Sandbox Simulator (Test connection without live IdP)
    */
   public static async testSimulator(req: Request, res: Response) {
+    // ai_generated_code: Strictly disable SAML mock simulator in production deployments
+    if (env.NODE_ENV === 'production') {
+      return sendError(res, 'NOT_FOUND', 'SSO sandbox simulator is disabled in production', 404);
+    }
     const orgId = req.query.orgId as string;
     const relayState = req.query.relayState as string;
 

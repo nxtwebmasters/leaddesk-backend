@@ -7,6 +7,7 @@ import {
   SCIM_RESOURCE_TYPE_SCHEMA,
   SCIM_USER_SCHEMA,
 } from './scim.types';
+import { AuditService } from '../compliance/audit.service';
 
 export class ScimController {
   private static sendScimError(res: Response, status: number, detail: string, scimType?: string) {
@@ -136,6 +137,13 @@ export class ScimController {
       const hostUrl = `${req.protocol}://${req.get('host')}`;
 
       const created = await ScimService.createUser(orgId, req.body, hostUrl);
+      await AuditService.logSafe({
+        orgId,
+        action: 'SCIM_USER_PROVISIONED',
+        entityType: 'User',
+        entityId: created.id,
+        payload: { userName: created.userName },
+      });
       res.setHeader('Content-Type', 'application/scim+json');
       res.setHeader('Location', `${hostUrl}/scim/v2/Users/${created.id}`);
       return res.status(201).json(created);
@@ -191,6 +199,12 @@ export class ScimController {
       const userId = req.params.id;
 
       await ScimService.deleteUser(orgId, userId);
+      await AuditService.logSafe({
+        orgId,
+        action: 'SCIM_USER_DEACTIVATED',
+        entityType: 'User',
+        entityId: userId,
+      });
       return res.status(204).send();
     } catch (err: any) {
       console.error('[SCIM deleteUser Error]', err);

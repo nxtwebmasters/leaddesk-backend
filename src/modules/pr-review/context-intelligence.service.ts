@@ -45,10 +45,23 @@ function extractRelativeImportPaths(diffText: string, changedFiles: string[]): s
         candidateFiles.add(`${base}.test${ext}`);
       }
     }
+    if (ext === '.py' && !file.includes('test_') && !file.endsWith('_test.py')) {
+      candidateFiles.add(`${base}_test.py`);
+      candidateFiles.add(`test_${path.posix.basename(file)}`);
+    }
+    if (ext === '.java' && !file.endsWith('Test.java')) {
+      candidateFiles.add(`${base}Test.java`);
+    }
+    if (ext === '.go' && !file.endsWith('_test.go')) {
+      candidateFiles.add(`${base}_test.go`);
+    }
+    if (ext === '.cs' && !file.endsWith('Tests.cs')) {
+      candidateFiles.add(`${base}Tests.cs`);
+    }
   }
 
   // Extract relative ES/CJS imports from added/context lines in diff
-  const importRegex = /(?:from\s+['"]|require\(\s*['"])(\.\.?\/[^'"]+)['"]/g;
+  const importRegex = /(?:from\s+['"]|require\(\s*['"]|import\s+['"]|using\s+)(\.\.?\/[^'"\s;]+|[A-Za-z0-9_.]+)/g;
   const changedDirs = Array.from(new Set(changedFiles.map((f) => path.posix.dirname(f))));
 
   let m: RegExpExecArray | null;
@@ -68,9 +81,35 @@ function extractRelativeImportPaths(diffText: string, changedFiles: string[]): s
     }
   }
 
+  // ai_generated_code: Resolve Python, Java, Go, and C# imports to likely source files for polyglot PR context
+  const pythonImport = /(?:^|\n)\+?\s*(?:from\s+([A-Za-z0-9_.]+)\s+import|import\s+([A-Za-z0-9_.]+))/g;
+  while ((m = pythonImport.exec(diffText)) !== null) {
+    const mod = (m[1] || m[2] || '').replace(/\./g, '/');
+    if (mod) {
+      candidateFiles.add(`${mod}.py`);
+      candidateFiles.add(`${mod}/__init__.py`);
+    }
+  }
+  const javaImport = /(?:^|\n)\+?\s*import\s+(?:static\s+)?([A-Za-z0-9_.]+)\s*;/g;
+  while ((m = javaImport.exec(diffText)) !== null) {
+    const parts = m[1].split('.');
+    const cls = parts[parts.length - 1];
+    if (cls && cls !== '*') candidateFiles.add(`${parts.slice(0, -1).join('/')}/${cls}.java`);
+  }
+  const goImport = /(?:^|\n)\+?\s*(?:import\s+)?"([A-Za-z0-9_./-]+)"/g;
+  while ((m = goImport.exec(diffText)) !== null) {
+    const pkg = m[1].split('/').pop();
+    if (pkg) candidateFiles.add(`${pkg}.go`);
+  }
+  const csharpUsing = /(?:^|\n)\+?\s*using\s+([A-Za-z0-9_.]+)\s*;/g;
+  while ((m = csharpUsing.exec(diffText)) !== null) {
+    const cls = m[1].split('.').pop();
+    if (cls) candidateFiles.add(`${cls}.cs`);
+  }
+
   // Exclude files already fully represented in changedFiles when we want extra context,
   // though keeping changed source files (full file context) up to limit is very helpful.
-  return Array.from(candidateFiles).slice(0, 14);
+  return Array.from(candidateFiles).slice(0, 24);
 }
 
 export class ContextIntelligenceService {
@@ -109,6 +148,10 @@ export class ContextIntelligenceService {
       const cached = CONTEXT_CACHE.get(cacheKey);
       if (cached && cached.expiresAt > Date.now()) {
         return { context: cached.context, warnings };
+      }
+      const dbCache = await prisma.aiPrReviewContextCache.findUnique({ where: { cacheKey } }).catch(() => null);
+      if (dbCache && dbCache.expiresAt.getTime() > Date.now()) {
+        return { context: dbCache.contextJson as any, warnings };
       }
     }
 
@@ -301,6 +344,18 @@ export class ContextIntelligenceService {
       if (firstKey) CONTEXT_CACHE.delete(firstKey);
     }
     CONTEXT_CACHE.set(cacheKey, { expiresAt: Date.now() + CACHE_TTL_MS, context });
+    await prisma.aiPrReviewContextCache.upsert({
+      where: { cacheKey },
+      update: { contextJson: context as any, expiresAt: new Date(Date.now() + CACHE_TTL_MS), headCommitSha: bitbucket.headCommitSha || 'no-sha' },
+      create: {
+        orgId,
+        pullRequestWatchId: prWatch.id,
+        headCommitSha: bitbucket.headCommitSha || 'no-sha',
+        cacheKey,
+        contextJson: context as any,
+        expiresAt: new Date(Date.now() + CACHE_TTL_MS),
+      },
+    }).catch(() => {});
 
     return { context, warnings };
   }

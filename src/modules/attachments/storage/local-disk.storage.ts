@@ -41,12 +41,18 @@ export class LocalDiskStorageProvider implements StorageProvider {
     };
   }
 
-  public async getStream(storageKey: string): Promise<StoredStreamResult> {
+  // ai_generated_code: Strict boundary check requiring path separator to block sibling directory prefix bypass
+  private resolveSafePath(storageKey: string): string {
     const fullPath = path.resolve(this.baseDir, storageKey);
-    // Security assertion: Prevent path traversal attacks
-    if (!fullPath.startsWith(this.baseDir)) {
+    const basePrefix = this.baseDir.endsWith(path.sep) ? this.baseDir : `${this.baseDir}${path.sep}`;
+    if (!fullPath.startsWith(basePrefix)) {
       throw new Error('Access denied: Invalid storage key path traversal');
     }
+    return fullPath;
+  }
+
+  public async getStream(storageKey: string): Promise<StoredStreamResult> {
+    const fullPath = this.resolveSafePath(storageKey);
 
     if (!fs.existsSync(fullPath)) {
       throw new Error('File not found in storage repository');
@@ -61,18 +67,18 @@ export class LocalDiskStorageProvider implements StorageProvider {
   }
 
   public async delete(storageKey: string): Promise<void> {
-    const fullPath = path.resolve(this.baseDir, storageKey);
-    if (!fullPath.startsWith(this.baseDir)) {
-      throw new Error('Access denied: Invalid storage key');
-    }
+    const fullPath = this.resolveSafePath(storageKey);
     if (fs.existsSync(fullPath)) {
       await fs.promises.unlink(fullPath);
     }
   }
 
   public async exists(storageKey: string): Promise<boolean> {
-    const fullPath = path.resolve(this.baseDir, storageKey);
-    if (!fullPath.startsWith(this.baseDir)) return false;
-    return fs.existsSync(fullPath);
+    try {
+      const fullPath = this.resolveSafePath(storageKey);
+      return fs.existsSync(fullPath);
+    } catch {
+      return false;
+    }
   }
 }

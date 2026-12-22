@@ -18,17 +18,28 @@ declare global {
   }
 }
 
+// ai_generated_code: Resolve and strictly verify active organization membership for the authenticated user
 export async function tenantContext(req: Request, res: Response, next: NextFunction): Promise<void> {
   const userId = req.user?.userId;
   if (!userId) {
     return next();
   }
 
-  const requestedOrgId = (req.headers['x-org-id'] as string) || (req.query.orgId as string);
+  const rawRequestedOrgId =
+    (typeof req.headers['x-org-id'] === 'string' ? req.headers['x-org-id'].trim() : '') ||
+    (typeof req.query.orgId === 'string' ? req.query.orgId.trim() : '');
+  const requestedOrgId = rawRequestedOrgId || undefined;
 
   try {
     let membership: any = null;
     if (requestedOrgId) {
+      // ai_generated_code: Reject invalid UUID format before querying Prisma UUID column
+      const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+      if (!uuidRegex.test(requestedOrgId)) {
+        sendError(res, 'FORBIDDEN', 'Invalid organization context identifier.', 403);
+        return;
+      }
+
       membership = await prisma.orgMembership.findUnique({
         where: {
           orgId_userId: {
@@ -40,9 +51,13 @@ export async function tenantContext(req: Request, res: Response, next: NextFunct
           organization: true,
         },
       });
-    }
 
-    if (!membership || !membership.isActive) {
+      // ai_generated_code: Strictly deny cross-tenant access instead of silently falling back to another organization
+      if (!membership || !membership.isActive) {
+        sendError(res, 'FORBIDDEN', 'Access denied: you do not have active membership in the requested organization.', 403);
+        return;
+      }
+    } else {
       membership = await prisma.orgMembership.findFirst({
         where: { userId, isActive: true },
         orderBy: [{ joinedAt: 'asc' }],
@@ -77,8 +92,9 @@ export async function tenantContext(req: Request, res: Response, next: NextFunct
 
     next();
   } catch (error) {
+    // ai_generated_code: Fail closed on tenant context DB errors rather than swallowing them
     console.error('tenantContext error:', error);
-    next();
+    sendError(res, 'INTERNAL_SERVER_ERROR', 'Failed to resolve organization context.', 500);
   }
 }
 
@@ -110,9 +126,14 @@ export function requirePermission(...requiredPermissions: PermissionKey[]) {
     }
 
     if (!req.orgMembership) {
-      await new Promise<void>((resolve) => {
-        tenantContext(req, res, () => resolve());
+      // ai_generated_code: Run tenantContext and abort immediately if it already rejected the request
+      let proceeded = false;
+      await tenantContext(req, res, () => {
+        proceeded = true;
       });
+      if (!proceeded || res.headersSent) {
+        return;
+      }
     }
 
     if (!req.orgMembership || !req.orgRole) {

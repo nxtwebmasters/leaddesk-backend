@@ -42,6 +42,25 @@ export function sanitizeUntrustedContentPure(label: string, content: string, max
   return `<<<UNTRUSTED_${tag}>>>\n${safe}\n<<<END_UNTRUSTED_${tag}>>>`;
 }
 
+/**
+ * ai_generated_code: providers may report abbreviated hashes (Bitbucket Cloud uses 12 chars),
+ * so two SHAs are the same commit when either is a prefix of the other.
+ */
+export function commitShasMatchPure(left?: string | null, right?: string | null): boolean {
+  const a = (left || '').trim().toLowerCase();
+  const b = (right || '').trim().toLowerCase();
+  if (!a || !b) return false;
+  return a === b || a.startsWith(b) || b.startsWith(a);
+}
+
+/**
+ * ai_generated_code: true only when both SHAs are present and they are not the same commit.
+ */
+export function isStaleHeadPure(reviewedSha?: string | null, liveSha?: string | null): boolean {
+  if (!reviewedSha || !liveSha) return false;
+  return !commitShasMatchPure(reviewedSha, liveSha);
+}
+
 export function computeFindingFingerprintPure(
   category: string,
   filePath: string | null | undefined,

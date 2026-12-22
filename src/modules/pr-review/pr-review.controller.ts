@@ -4,9 +4,10 @@ import { prisma } from '../../common/prisma';
 import { sendError, sendSuccess } from '../../common/response';
 import { PrReviewApprovalService } from './pr-review-approval.service';
 import { PrReviewOrchestratorService } from './pr-review-orchestrator.service';
-import { splitBitbucketDiffByFilePure } from './pr-review-utils';
+import { isStaleHeadPure, splitBitbucketDiffByFilePure } from './pr-review-utils';
 import { SolutionKnowledgeService } from './solution-knowledge.service';
 import { VcsProviderService } from './vcs-provider.service';
+import { requireVerifiedOrgIdOrSend } from '../../common/utils/org-scope';
 import {
   editCommentSchema,
   linkJiraSchema,
@@ -123,8 +124,8 @@ async function loadFullReviewWorkspace(orgId: string, sessionId: string) {
 export class PrReviewController {
   public static async getAnalytics(req: Request, res: Response) {
     try {
-      const orgId = req.orgId || (req.headers['x-org-id'] as string);
-      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing organization context', 400);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
 
       const [sessions, iterations, findings, decisions] = await Promise.all([
         prisma.aiPrReviewSession.findMany({ where: { orgId } }),
@@ -176,8 +177,8 @@ export class PrReviewController {
 
   public static async getPolicies(req: Request, res: Response) {
     try {
-      const orgId = req.orgId || (req.headers['x-org-id'] as string);
-      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing organization context', 400);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
 
       const repository = (req.query.repository as string) || '*';
       const [policies, effective] = await Promise.all([
@@ -192,8 +193,8 @@ export class PrReviewController {
 
   public static async upsertPolicy(req: Request, res: Response) {
     try {
-      const orgId = req.orgId || (req.headers['x-org-id'] as string);
-      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing organization context', 400);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
 
       const parsed = updatePolicySchema.safeParse(req.body);
       if (!parsed.success) {
@@ -251,8 +252,8 @@ export class PrReviewController {
 
   public static async listKnowledge(req: Request, res: Response) {
     try {
-      const orgId = req.orgId || (req.headers['x-org-id'] as string);
-      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing organization context', 400);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
 
       const repository = (req.query.repository as string) || undefined;
       const docs = await SolutionKnowledgeService.listDocs(orgId, repository);
@@ -264,8 +265,8 @@ export class PrReviewController {
 
   public static async upsertKnowledge(req: Request, res: Response) {
     try {
-      const orgId = req.orgId || (req.headers['x-org-id'] as string);
-      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing organization context', 400);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
 
       const parsed = upsertKnowledgeDocSchema.safeParse(req.body);
       if (!parsed.success) {
@@ -281,8 +282,8 @@ export class PrReviewController {
 
   public static async deleteKnowledge(req: Request, res: Response) {
     try {
-      const orgId = req.orgId || (req.headers['x-org-id'] as string);
-      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing organization context', 400);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
 
       await SolutionKnowledgeService.deleteDoc(orgId, req.params.docId);
       return sendSuccess(res, { deleted: true });
@@ -293,8 +294,8 @@ export class PrReviewController {
 
   public static async syncRepoKnowledge(req: Request, res: Response) {
     try {
-      const orgId = req.orgId || (req.headers['x-org-id'] as string);
-      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing organization context', 400);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
 
       const parsed = syncRepoKnowledgeSchema.safeParse(req.body);
       if (!parsed.success) {
@@ -316,8 +317,8 @@ export class PrReviewController {
 
   public static async getByPullRequest(req: Request, res: Response) {
     try {
-      const orgId = req.orgId || (req.headers['x-org-id'] as string);
-      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing organization context', 400);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
 
       const prWatch = await prisma.pullRequestWatch.findFirst({
         where: { id: req.params.pullRequestWatchId, orgId },
@@ -334,8 +335,8 @@ export class PrReviewController {
 
   public static async startReviewForPr(req: Request, res: Response) {
     try {
-      const orgId = req.orgId || (req.headers['x-org-id'] as string);
-      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing organization context', 400);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
 
       const parsed = startReviewSchema.safeParse(req.body || {});
       if (!parsed.success) {
@@ -359,8 +360,8 @@ export class PrReviewController {
 
   public static async getSession(req: Request, res: Response) {
     try {
-      const orgId = req.orgId || (req.headers['x-org-id'] as string);
-      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing organization context', 400);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
 
       const workspace = await loadFullReviewWorkspace(orgId, req.params.sessionId);
       if (!workspace) return sendError(res, 'NOT_FOUND', 'Review session not found', 404);
@@ -372,8 +373,8 @@ export class PrReviewController {
 
   public static async getStatus(req: Request, res: Response) {
     try {
-      const orgId = req.orgId || (req.headers['x-org-id'] as string);
-      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing organization context', 400);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
 
       const session = await prisma.aiPrReviewSession.findFirst({
         where: { id: req.params.sessionId, orgId },
@@ -417,7 +418,8 @@ export class PrReviewController {
 
   public static async getFindings(req: Request, res: Response) {
     try {
-      const orgId = req.orgId || (req.headers['x-org-id'] as string);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
       const session = await prisma.aiPrReviewSession.findFirst({
         where: { id: req.params.sessionId, orgId },
       });
@@ -435,8 +437,8 @@ export class PrReviewController {
 
   public static async getDiff(req: Request, res: Response) {
     try {
-      const orgId = req.orgId || (req.headers['x-org-id'] as string);
-      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing organization context', 400);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
 
       const session = await prisma.aiPrReviewSession.findFirst({
         where: { id: req.params.sessionId, orgId },
@@ -477,7 +479,8 @@ export class PrReviewController {
 
   public static async getCriteria(req: Request, res: Response) {
     try {
-      const orgId = req.orgId || (req.headers['x-org-id'] as string);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
       const session = await prisma.aiPrReviewSession.findFirst({
         where: { id: req.params.sessionId, orgId },
         include: { iterations: { orderBy: { iterationNumber: 'desc' }, take: 1 } },
@@ -499,7 +502,8 @@ export class PrReviewController {
 
   public static async getTests(req: Request, res: Response) {
     try {
-      const orgId = req.orgId || (req.headers['x-org-id'] as string);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
       const session = await prisma.aiPrReviewSession.findFirst({
         where: { id: req.params.sessionId, orgId },
         include: { iterations: { orderBy: { iterationNumber: 'desc' }, take: 1 } },
@@ -522,8 +526,8 @@ export class PrReviewController {
   // Live branch freshness (behind destination / conflicts) for the review workspace
   public static async getBranchStatus(req: Request, res: Response) {
     try {
-      const orgId = req.orgId || (req.headers['x-org-id'] as string);
-      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing organization context', 400);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
 
       const session = await prisma.aiPrReviewSession.findFirst({
         where: { id: req.params.sessionId, orgId },
@@ -536,7 +540,29 @@ export class PrReviewController {
         session.repository,
         session.prNumber
       );
-      return sendSuccess(res, { ...freshness, checkedAt: new Date().toISOString() });
+      // ai_generated_code: live head is used to warn that the reviewed commit is stale before publish
+      let liveHeadCommitSha: string | null = null;
+      let livePrState: string | null = null;
+      try {
+        const liveHead = await VcsProviderService.getPullRequestHeadState(
+          session.integration,
+          session.repository,
+          session.prNumber
+        );
+        liveHeadCommitSha = liveHead.headCommitSha || null;
+        livePrState = liveHead.state || null;
+      } catch {
+        liveHeadCommitSha = null;
+        livePrState = null;
+      }
+      return sendSuccess(res, {
+        ...freshness,
+        checkedAt: new Date().toISOString(),
+        reviewedHeadCommitSha: session.headCommitSha || null,
+        liveHeadCommitSha,
+        livePrState,
+        headMoved: isStaleHeadPure(session.headCommitSha, liveHeadCommitSha),
+      });
     } catch (err: any) {
       return sendError(res, 'INTERNAL_ERROR', err.message || 'Failed to check branch status', 500);
     }
@@ -544,7 +570,8 @@ export class PrReviewController {
 
   public static async getHistory(req: Request, res: Response) {
     try {
-      const orgId = req.orgId || (req.headers['x-org-id'] as string);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
       const session = await prisma.aiPrReviewSession.findFirst({
         where: { id: req.params.sessionId, orgId },
         include: {
@@ -573,8 +600,8 @@ export class PrReviewController {
 
   public static async linkJira(req: Request, res: Response) {
     try {
-      const orgId = req.orgId || (req.headers['x-org-id'] as string);
-      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing organization context', 400);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
 
       const parsed = linkJiraSchema.safeParse(req.body);
       if (!parsed.success) {
@@ -624,7 +651,8 @@ export class PrReviewController {
 
   public static async updateFinding(req: Request, res: Response) {
     try {
-      const orgId = req.orgId || (req.headers['x-org-id'] as string);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
       if (!orgId || !req.user?.userId) return sendError(res, 'UNAUTHORIZED', 'Authentication required', 401);
 
       const parsed = updateFindingSchema.safeParse(req.body);
@@ -647,7 +675,8 @@ export class PrReviewController {
 
   public static async addComment(req: Request, res: Response) {
     try {
-      const orgId = req.orgId || (req.headers['x-org-id'] as string);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
       if (!orgId || !req.user?.userId) return sendError(res, 'UNAUTHORIZED', 'Authentication required', 401);
 
       const parsed = upsertCommentSchema.safeParse(req.body);
@@ -669,7 +698,8 @@ export class PrReviewController {
 
   public static async editComment(req: Request, res: Response) {
     try {
-      const orgId = req.orgId || (req.headers['x-org-id'] as string);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
       if (!orgId || !req.user?.userId) return sendError(res, 'UNAUTHORIZED', 'Authentication required', 401);
 
       const parsed = editCommentSchema.safeParse(req.body);
@@ -692,7 +722,8 @@ export class PrReviewController {
 
   public static async deleteComment(req: Request, res: Response) {
     try {
-      const orgId = req.orgId || (req.headers['x-org-id'] as string);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
       if (!orgId || !req.user?.userId) return sendError(res, 'UNAUTHORIZED', 'Authentication required', 401);
 
       await PrReviewApprovalService.deleteComment({
@@ -709,7 +740,8 @@ export class PrReviewController {
 
   public static async saveDraft(req: Request, res: Response) {
     try {
-      const orgId = req.orgId || (req.headers['x-org-id'] as string);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
       if (!orgId || !req.user?.userId) return sendError(res, 'UNAUTHORIZED', 'Authentication required', 401);
 
       const parsed = saveDraftSchema.safeParse(req.body || {});
@@ -731,7 +763,8 @@ export class PrReviewController {
 
   public static async cancelReview(req: Request, res: Response) {
     try {
-      const orgId = req.orgId || (req.headers['x-org-id'] as string);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
       if (!orgId || !req.user?.userId) return sendError(res, 'UNAUTHORIZED', 'Authentication required', 401);
 
       const updated = await PrReviewApprovalService.cancelPendingReview({
@@ -747,7 +780,8 @@ export class PrReviewController {
 
   public static async runSingleAgent(req: Request, res: Response) {
     try {
-      const orgId = req.orgId || (req.headers['x-org-id'] as string);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
       if (!orgId || !req.user?.userId) return sendError(res, 'UNAUTHORIZED', 'Authentication required', 401);
 
       const { sessionId, agentName } = req.params;
@@ -773,7 +807,8 @@ export class PrReviewController {
 
   public static async publishDecision(req: Request, res: Response) {
     try {
-      const orgId = req.orgId || (req.headers['x-org-id'] as string);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
       if (!orgId || !req.user?.userId) return sendError(res, 'UNAUTHORIZED', 'Authentication required', 401);
 
       const parsed = publishDecisionSchema.safeParse(req.body);

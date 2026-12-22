@@ -2,6 +2,7 @@ import dns from 'dns/promises';
 import net from 'net';
 import { Integration } from '@prisma/client';
 import { decryptSensitiveValue } from '../../../common/crypto';
+import { assertSafeExternalUrl } from '../../../common/security/ssrf';
 import { ConnectorContext } from './connector.types';
 
 // Pure mapping helpers live in connector.mapping.ts (unit-tested); re-exported for connectors.
@@ -9,7 +10,7 @@ export * from './connector.mapping';
 
 export function revealSecretSafe(raw?: string | null): string | null {
   if (!raw) return null;
-  if (raw.split(':').length === 3) {
+  if (raw.startsWith('v1:') || raw.split(':').length === 3) {
     try {
       return decryptSensitiveValue(raw);
     } catch {
@@ -37,6 +38,8 @@ function safeHost(url: string): string {
 
 /** fetch with a hard timeout so a slow tool can never hang a sync or a convert click. */
 export async function connectorFetch(url: string, init: RequestInit = {}, timeoutMs = 20000): Promise<Response> {
+  // ai_generated_code: Enforce shared SSRF validation before any outbound connector request
+  await assertSafeExternalUrl(url);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {

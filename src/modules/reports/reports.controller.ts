@@ -92,4 +92,28 @@ export class ReportsController {
       return sendError(res, 'INTERNAL_ERROR', error.message || 'Failed to email weekly digest', 500);
     }
   }
+
+  static async publishWeeklyDigest(req: Request, res: Response) {
+    try {
+      const userId = (req as any).user.userId || (req as any).user.id;
+      const orgId = extractRequestOrgId(req);
+      if (!orgId) return sendError(res, 'FORBIDDEN', 'Active organization context is required.', 403);
+      const result = await ReportsService.publishWeeklyDigest(userId, orgId, req.body?.audience || 'CTO');
+      return sendSuccess(res, result);
+    } catch (error: any) {
+      return sendError(res, 'INTERNAL_ERROR', error.message || 'Failed to publish weekly digest', 500);
+    }
+  }
+
+  static async exportWeeklyDigest(req: Request, res: Response) {
+    try {
+      const userId = (req as any).user.userId || (req as any).user.id;
+      const orgId = extractRequestOrgId(req);
+      const digest = await ReportsService.generateWeeklyDigest(userId, req.query.startDate as string, req.query.endDate as string, orgId);
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      return res.send(`<!doctype html><html><body><h1>Weekly Digest</h1><pre>${digest.markdown.replace(/</g, '&lt;')}</pre></body></html>`);
+    } catch (error: any) {
+      return sendError(res, 'INTERNAL_ERROR', error.message || 'Failed to export weekly digest', 500);
+    }
+  }
 }

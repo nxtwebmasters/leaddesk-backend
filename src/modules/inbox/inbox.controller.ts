@@ -11,7 +11,7 @@ import { InboxService } from './inbox.service';
 import { AiDecompositionService } from './ai-decomposition.service';
 import { sendSuccess, sendError } from '../../common/response';
 import { InboxItemStatus } from '@prisma/client';
-import { extractRequestOrgId, resolveVerifiedOrgId } from '../../common/utils/org-scope';
+import { requireVerifiedOrgIdOrSend, resolveVerifiedOrgId } from '../../common/utils/org-scope';
 
 export class InboxController {
   public static async create(req: Request, res: Response) {
@@ -35,7 +35,8 @@ export class InboxController {
 
   public static async list(req: Request, res: Response) {
     const userId = req.user!.userId;
-    const orgId = extractRequestOrgId(req);
+    const orgId = requireVerifiedOrgIdOrSend(req, res);
+    if (!orgId) return;
     const statusQuery = req.query.status as InboxItemStatus | undefined;
 
     const items = await InboxService.list(userId, statusQuery, orgId);
@@ -44,7 +45,8 @@ export class InboxController {
 
   public static async getById(req: Request, res: Response) {
     const userId = req.user!.userId;
-    const orgId = extractRequestOrgId(req);
+    const orgId = requireVerifiedOrgIdOrSend(req, res);
+    if (!orgId) return;
     const { id } = req.params;
 
     const item = await InboxService.getById(userId, id, orgId);
@@ -57,7 +59,8 @@ export class InboxController {
 
   public static async update(req: Request, res: Response) {
     const userId = req.user!.userId;
-    const orgId = extractRequestOrgId(req);
+    const orgId = requireVerifiedOrgIdOrSend(req, res);
+    if (!orgId) return;
     const { id } = req.params;
 
     const parseResult = updateInboxItemSchema.safeParse(req.body);
@@ -75,7 +78,8 @@ export class InboxController {
 
   public static async dismiss(req: Request, res: Response) {
     const userId = req.user!.userId;
-    const orgId = extractRequestOrgId(req);
+    const orgId = requireVerifiedOrgIdOrSend(req, res);
+    if (!orgId) return;
     const { id } = req.params;
 
     const dismissed = await InboxService.dismiss(userId, id, orgId);
@@ -88,7 +92,8 @@ export class InboxController {
 
   public static async convert(req: Request, res: Response) {
     const userId = req.user!.userId;
-    const orgId = extractRequestOrgId(req);
+    const orgId = requireVerifiedOrgIdOrSend(req, res);
+    if (!orgId) return;
     const { id } = req.params;
 
     const parseResult = convertInboxSchema.safeParse(req.body);
@@ -111,7 +116,8 @@ export class InboxController {
 
   public static async sync(req: Request, res: Response) {
     const userId = req.user!.userId;
-    const orgId = extractRequestOrgId(req);
+    const orgId = requireVerifiedOrgIdOrSend(req, res);
+    if (!orgId) return;
     const parseResult = syncInboxSchema.safeParse(req.body);
 
     if (!parseResult.success) {
@@ -140,7 +146,9 @@ export class InboxController {
         }
       }
 
-      const orgId = req.headers['x-org-id'] as string | undefined;
+      // ai_generated_code: Use verified req.orgId from tenantContext instead of raw header
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
       const result = await AiDecompositionService.decompose(textToDecompose, 'Asia/Karachi', orgId);
       return sendSuccess(res, result);
     } catch (error: any) {
@@ -157,7 +165,8 @@ export class InboxController {
       }
 
       const userId = req.user!.userId;
-      const orgId = extractRequestOrgId(req);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
       const result = await InboxService.batchCreate(userId, parseResult.data, orgId);
       return sendSuccess(res, result, undefined, 201);
     } catch (error: any) {

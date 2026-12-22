@@ -71,7 +71,7 @@ async function runTest() {
 </samlp:Response>`;
 
   const base64Saml = Buffer.from(testSamlXml).toString('base64');
-  const parsedIdentity = SamlService.parseSamlResponse(base64Saml, 'http://test-idp.okta.com');
+  const parsedIdentity = await SamlService.parseSamlResponse(base64Saml, null, null);
   console.log('    ✅ Parsed SAML identity:', {
     email: parsedIdentity.email,
     displayName: parsedIdentity.displayName,

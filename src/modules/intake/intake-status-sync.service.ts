@@ -109,8 +109,23 @@ export class IntakeStatusSyncService {
   /** Webhook path: a target tool (e.g. Jira) reports that one of its issues changed. */
   public static async handleTargetWebhook(integration: Integration, payload: any): Promise<number> {
     if (!canConvertTo(integration)) return 0;
-    const key = payload?.issue?.key;
-    const status = payload?.issue?.fields?.status?.name;
+    const key =
+      payload?.issue?.key ||
+      payload?.issue?.identifier ||
+      (payload?.issue?.number ? `#${payload.issue.number}` : null) ||
+      payload?.data?.identifier ||
+      payload?.data?.id ||
+      payload?.task_id ||
+      payload?.task?.id ||
+      null;
+    const status =
+      payload?.issue?.fields?.status?.name ||
+      payload?.issue?.state?.name ||
+      payload?.issue?.state ||
+      payload?.data?.state?.name ||
+      payload?.status?.status ||
+      payload?.task?.status?.status ||
+      null;
     if (!key || !status) return 0;
     const links = await prisma.intakeLink.findMany({
       where: { targetIntegrationId: integration.id, targetKey: String(key), statusSyncEnabled: true },

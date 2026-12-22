@@ -20,24 +20,40 @@ export class DoraService {
   /**
    * Calculate DORA 4 Metrics Scorecard for the organization
    */
-  public static async getDoraScorecard(orgId: string, days = 30): Promise<DoraScorecard> {
+  public static async getDoraScorecard(
+    orgId: string,
+    days = 30,
+    filters?: { workspaceId?: string; teamId?: string; serviceName?: string }
+  ): Promise<DoraScorecard> {
     const timeframeStart = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
+    const priorStart = new Date(timeframeStart.getTime() - days * 24 * 60 * 60 * 1000);
+    const deploymentWhere: any = {
+      orgId,
+      environment: 'PRODUCTION',
+      deployedAt: { gte: timeframeStart },
+    };
+    if (filters?.workspaceId) deploymentWhere.workspaceId = filters.workspaceId;
+    if (filters?.teamId) deploymentWhere.teamId = filters.teamId;
+    if (filters?.serviceName) deploymentWhere.serviceName = filters.serviceName;
 
-    const [deployments, incidents] = await Promise.all([
+    const [deployments, incidents, priorDeployments] = await Promise.all([
       prisma.deployment.findMany({
-        where: {
-          orgId,
-          environment: 'PRODUCTION',
-          deployedAt: { gte: timeframeStart },
-        },
+        where: deploymentWhere,
         orderBy: { deployedAt: 'desc' },
       }),
       prisma.incident.findMany({
         where: {
           orgId,
           startedAt: { gte: timeframeStart },
+          ...(filters?.serviceName ? { serviceName: filters.serviceName } : {}),
         },
         orderBy: { startedAt: 'desc' },
+      }),
+      prisma.deployment.findMany({
+        where: {
+          ...deploymentWhere,
+          deployedAt: { gte: priorStart, lt: timeframeStart },
+        },
       }),
     ]);
 
@@ -71,15 +87,15 @@ export class DoraService {
     let lttcTier: DoraTier = 'LOW';
     let lttcDesc = 'More than six months';
 
-    if (leadTimes.length === 0) {
-      lttcTier = 'HIGH';
-      lttcDesc = 'Under 24 hours';
+    if (totalDeployments === 0 || leadTimes.length === 0) {
+      lttcTier = 'NO_DATA';
+      lttcDesc = 'No lead-time samples in this window';
     } else if (medianLeadHours <= 1.0) {
       lttcTier = 'ELITE';
       lttcDesc = 'Less than one hour';
     } else if (medianLeadHours <= 24.0) {
       lttcTier = 'HIGH';
-      lttcDesc = 'Between one day and one week';
+      lttcDesc = 'Between one hour and one day';
     } else if (medianLeadHours <= 168.0) {
       lttcTier = 'MEDIUM';
       lttcDesc = 'Between one week and one month';
@@ -95,7 +111,7 @@ export class DoraService {
     ).length;
     const changeFailures = failedDeploymentIds.size + unlinkedOrSuccessfulChangeIncidents;
     const denominator = Math.max(1, totalDeployments);
-    const cfrPercent = parseFloat(((changeFailures / denominator) * 100).toFixed(1));
+    const cfrPercent = Math.min(100, parseFloat(((changeFailures / denominator) * 100).toFixed(1)));
     let cfrTier: DoraTier = 'LOW';
     let cfrDesc = '> 15% failure rate';
 
@@ -120,9 +136,9 @@ export class DoraService {
     let mttrTier: DoraTier = 'LOW';
     let mttrDesc = 'More than one week';
 
-    if (recoveryTimes.length === 0) {
-      mttrTier = 'ELITE';
-      mttrDesc = 'Zero production outages';
+    if (recoveryTimes.length === 0 && incidents.length === 0) {
+      mttrTier = totalDeployments === 0 ? 'NO_DATA' : 'ELITE';
+      mttrDesc = totalDeployments === 0 ? 'No restore samples in this window' : 'Zero production outages';
     } else if (medianRecoveryHours <= 1.0) {
       mttrTier = 'ELITE';
       mttrDesc = 'Less than one hour';
@@ -134,19 +150,39 @@ export class DoraService {
       mttrDesc = 'Less than one week';
     }
 
+    if (totalDeployments === 0) {
+      dfTier = 'NO_DATA';
+      dfDesc = 'No production deployments in this window';
+      cfrTier = 'NO_DATA';
+      cfrDesc = 'No production deployments in this window';
+    }
+
     // Overall Tier Aggregation
-    const tierPoints: Record<DoraTier, number> = { ELITE: 4, HIGH: 3, MEDIUM: 2, LOW: 1 };
+    const tierPoints: Record<DoraTier, number> = { ELITE: 4, HIGH: 3, MEDIUM: 2, LOW: 1, NO_DATA: 0 };
     const avgScore =
       (tierPoints[dfTier] + tierPoints[lttcTier] + tierPoints[cfrTier] + tierPoints[mttrTier]) / 4;
 
     let overallTier: DoraTier = 'MEDIUM';
-    if (avgScore >= 3.5) overallTier = 'ELITE';
+    if (totalDeployments === 0 && leadTimes.length === 0) overallTier = 'NO_DATA';
+    else if (avgScore >= 3.5) overallTier = 'ELITE';
     else if (avgScore >= 2.5) overallTier = 'HIGH';
     else if (avgScore < 1.75) overallTier = 'LOW';
+
+    const priorSuccessful = priorDeployments.filter((d) => d.status === 'SUCCESS').length;
+    const priorLeadTimes = priorDeployments
+      .filter((d) => d.leadTimeMinutes !== null && d.leadTimeMinutes !== undefined)
+      .map((d) => d.leadTimeMinutes!);
+    const priorFailed = priorDeployments.filter((d) => d.status === 'FAILED' || d.status === 'ROLLED_BACK').length;
 
     return {
       overallTier,
       timeframeDays: days,
+      priorPeriodDelta: {
+        deploysPerDay: parseFloat((deploysPerDay - priorSuccessful / Math.max(1, days)).toFixed(2)),
+        medianLeadHours: parseFloat((medianLeadHours - this.calculateMedian(priorLeadTimes) / 60).toFixed(1)),
+        cfrPercent: parseFloat((cfrPercent - (priorFailed / Math.max(1, priorDeployments.length)) * 100).toFixed(1)),
+        medianRecoveryHours: medianRecoveryHours,
+      },
       deploymentFrequency: {
         tier: dfTier,
         value: deploysPerDay,
@@ -176,7 +212,12 @@ export class DoraService {
       timeToRestoreService: {
         tier: mttrTier,
         value: medianRecoveryHours,
-        formattedValue: recoveryTimes.length === 0 ? 'Zero Outages' : `${medianRecoveryHours} hours`,
+        formattedValue:
+          mttrTier === 'NO_DATA'
+            ? 'No restore samples' // ai_generated_code: do not display Zero Outages when the org has no DORA restore samples
+            : recoveryTimes.length === 0
+              ? 'Zero Outages'
+              : `${medianRecoveryHours} hours`,
         medianHours: medianRecoveryHours,
         totalIncidents: incidents.length,
         description: mttrDesc,
@@ -243,6 +284,22 @@ export class DoraService {
         deploymentId: input.deploymentId || null,
         isChangeFailure: input.isChangeFailure,
       },
+    }).then(async (incident) => {
+      const { JobQueueService } = await import('../../common/queue/job-queue.service');
+      await JobQueueService.enqueue({
+        orgId,
+        type: 'VECTOR_INDEX',
+        payload: {
+          orgId,
+          entityType: 'INCIDENT',
+          entityId: incident.id,
+          title: incident.title,
+          content: incident.description || incident.title,
+          visibility: 'ORG',
+        },
+        idempotencyKey: `vector_index:incident:${incident.id}`,
+      }).catch(() => {});
+      return incident;
     });
   }
 

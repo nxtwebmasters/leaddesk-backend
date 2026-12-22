@@ -16,6 +16,7 @@ import {
   ReviewRoutingConfig,
   redactSecrets,
 } from './pr-review.types';
+import { JobQueueService } from '../../common/queue/job-queue.service';
 
 const ACTIVE_JOBS = new Set<string>();
 
@@ -209,24 +210,40 @@ export class PrReviewOrchestratorService {
     }
 
     ACTIVE_JOBS.add(session.id);
-    setImmediate(() => {
-      this.executeIteration({
+    await JobQueueService.enqueue({
+      orgId,
+      type: 'PR_REVIEW_RUN',
+      payload: {
         orgId,
         sessionId: session.id,
         iterationId: iteration.id,
         iterationNumber: nextIterationNumber,
-        integration: prWatch.integration,
-        prWatch,
+        pullRequestWatchId: prWatch.id,
         explicitJiraKeys: mergedJiraKeys,
         reviewDepthOverride: reviewDepth,
         actorId: userId,
-      })
-        .catch((err) => {
-          console.error(`[AI PR Review Execution Error] session=${session.id}:`, err);
+      },
+      idempotencyKey: `pr_review_run:${iteration.id}`,
+    }).catch(() => {
+      setImmediate(() => {
+        this.executeIteration({
+          orgId,
+          sessionId: session.id,
+          iterationId: iteration.id,
+          iterationNumber: nextIterationNumber,
+          integration: prWatch.integration,
+          prWatch,
+          explicitJiraKeys: mergedJiraKeys,
+          reviewDepthOverride: reviewDepth,
+          actorId: userId,
         })
-        .finally(() => {
-          ACTIVE_JOBS.delete(session.id);
-        });
+          .catch((err) => {
+            console.error(`[AI PR Review Execution Error] session=${session.id}:`, err);
+          })
+          .finally(() => {
+            ACTIVE_JOBS.delete(session.id);
+          });
+      });
     });
 
     const freshSession = await prisma.aiPrReviewSession.findUnique({ where: { id: session.id } });
@@ -767,6 +784,20 @@ export class PrReviewOrchestratorService {
           },
         }),
       ]);
+
+      await JobQueueService.enqueue({
+        orgId,
+        type: 'VECTOR_INDEX',
+        payload: {
+          orgId,
+          entityType: 'REPO_DOC',
+          entityId: sessionId,
+          title: `PR review summary: ${prWatch.title}`,
+          content: synthesis.executiveSummary,
+          visibility: 'ORG',
+        },
+        idempotencyKey: `vector_index:pr_review:${iterationId}`,
+      }).catch(() => {});
 
       // The PR may have been merged/closed on the provider while this review was running
       const livePrWatch = await prisma.pullRequestWatch.findUnique({
@@ -1501,6 +1532,30 @@ export class PrReviewOrchestratorService {
   /**
    * Recovers any review iterations left RUNNING/QUEUED across restarts after >15m timeout.
    */
+  // ai_generated_code: Execute a queued PR review from the durable BackgroundJob worker
+  public static async executeQueuedReview(payload: any) {
+    const prWatch = await prisma.pullRequestWatch.findFirst({
+      where: { id: payload.pullRequestWatchId, orgId: payload.orgId },
+      include: { integration: true },
+    });
+    if (!prWatch) throw new Error('Pull Request not found for queued review');
+    try {
+      await this.executeIteration({
+        orgId: payload.orgId,
+        sessionId: payload.sessionId,
+        iterationId: payload.iterationId,
+        iterationNumber: payload.iterationNumber,
+        integration: prWatch.integration,
+        prWatch,
+        explicitJiraKeys: payload.explicitJiraKeys || [],
+        reviewDepthOverride: payload.reviewDepthOverride,
+        actorId: payload.actorId,
+      });
+    } finally {
+      ACTIVE_JOBS.delete(payload.sessionId);
+    }
+  }
+
   public static async recoverInterruptedReviews() {
     const staleCutoff = new Date(Date.now() - 15 * 60 * 1000);
     const staleIterations = await prisma.aiPrReviewIteration.findMany({

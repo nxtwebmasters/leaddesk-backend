@@ -88,6 +88,9 @@ export class OkrService {
    * Update Objective
    */
   public static async updateObjective(orgId: string, id: string, input: any) {
+    // ai_generated_code: Enforce org ownership before mutating objective
+    const existing = await prisma.objective.findFirst({ where: { id, orgId } });
+    if (!existing) throw new Error('Objective not found');
     return prisma.objective.update({
       where: { id },
       data: {
@@ -103,13 +106,19 @@ export class OkrService {
    * Delete Objective
    */
   public static async deleteObjective(orgId: string, id: string) {
+    // ai_generated_code: Enforce org ownership before deleting objective
+    const existing = await prisma.objective.findFirst({ where: { id, orgId } });
+    if (!existing) throw new Error('Objective not found');
     return prisma.objective.delete({ where: { id } });
   }
 
   /**
    * Add a Key Result to an Objective
    */
-  public static async createKeyResult(objectiveId: string, input: CreateKeyResultInput) {
+  public static async createKeyResult(orgId: string, objectiveId: string, input: CreateKeyResultInput) {
+    // ai_generated_code: Verify target objective belongs to orgId
+    const objective = await prisma.objective.findFirst({ where: { id: objectiveId, orgId } });
+    if (!objective) throw new Error('Objective not found');
     const initialValue = input.initialValue ?? 0;
     const currentValue = input.currentValue ?? 0;
     const range = Math.max(0.001, input.targetValue - initialValue);
@@ -139,8 +148,11 @@ export class OkrService {
   /**
    * Update Key Result progress value
    */
-  public static async updateKeyResult(krId: string, input: UpdateKeyResultInput) {
-    const kr = await prisma.keyResult.findUnique({ where: { id: krId } });
+  public static async updateKeyResult(orgId: string, krId: string, input: UpdateKeyResultInput) {
+    // ai_generated_code: Verify key result belongs to an objective owned by orgId
+    const kr = await prisma.keyResult.findFirst({
+      where: { id: krId, objective: { orgId } },
+    });
     if (!kr) throw new Error('Key Result not found');
 
     const initialValue = kr.initialValue ?? 0;
@@ -176,8 +188,11 @@ export class OkrService {
   /**
    * Delete Key Result
    */
-  public static async deleteKeyResult(krId: string) {
-    const kr = await prisma.keyResult.findUnique({ where: { id: krId } });
+  public static async deleteKeyResult(orgId: string, krId: string) {
+    // ai_generated_code: Verify key result belongs to orgId before deleting
+    const kr = await prisma.keyResult.findFirst({
+      where: { id: krId, objective: { orgId } },
+    });
     if (!kr) throw new Error('Key Result not found');
 
     await prisma.keyResult.delete({ where: { id: krId } });

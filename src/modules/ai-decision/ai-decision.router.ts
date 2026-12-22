@@ -33,3 +33,5 @@ aiDecisionRouter.post('/config/test', AiDecisionController.testConfig);
 
 // 6. Daily AI Work Coach & Executive Brief
 aiDecisionRouter.post('/coach/brief', AiDecisionController.generateDailyBrief);
+aiDecisionRouter.get('/usage', AiDecisionController.getUsage);
+aiDecisionRouter.put('/budget', AiDecisionController.updateBudget);

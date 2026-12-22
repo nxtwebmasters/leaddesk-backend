@@ -26,6 +26,7 @@ export class ScimService {
     membership: {
       title: string | null;
       department: string | null;
+      externalId?: string | null;
       isActive: boolean;
     },
     hostUrl: string
@@ -37,7 +38,8 @@ export class ScimService {
     return {
       schemas: [SCIM_USER_SCHEMA],
       id: user.id,
-      externalId: user.externalId,
+      // ai_generated_code: Prefer org-scoped externalId so multi-tenant SCIM providers stay isolated
+      externalId: membership.externalId ?? user.externalId,
       userName: user.email,
       displayName: user.displayName,
       name: {
@@ -188,14 +190,20 @@ export class ScimService {
         },
       });
     } else {
-      user = await prisma.user.update({
-        where: { id: user.id },
-        data: {
-          displayName: displayName || user.displayName,
-          externalId: externalId || user.externalId,
-          isActive: active,
-        },
+      // ai_generated_code: Never overwrite global user profile or deactivate a user belonging to other organizations
+      const otherOrgsCount = await prisma.orgMembership.count({
+        where: { userId: user.id, orgId: { not: orgId }, isActive: true },
       });
+      if (otherOrgsCount === 0) {
+        user = await prisma.user.update({
+          where: { id: user.id },
+          data: {
+            displayName: displayName || user.displayName,
+            externalId: externalId || user.externalId,
+            isActive: active,
+          },
+        });
+      }
     }
 
     // Find or create OrgMembership
@@ -216,6 +224,7 @@ export class ScimService {
           role: 'MEMBER',
           title,
           department,
+          externalId,
           isActive: active,
         },
       });
@@ -225,6 +234,7 @@ export class ScimService {
         data: {
           title: title !== undefined ? title : membership.title,
           department: department !== undefined ? department : membership.department,
+          externalId: externalId !== undefined ? externalId : membership.externalId,
           isActive: active,
         },
       });
@@ -258,30 +268,34 @@ export class ScimService {
       [payload.name?.givenName, payload.name?.familyName].filter(Boolean).join(' ') ||
       membership.user.displayName;
 
-    const [updatedUser, updatedMembership] = await prisma.$transaction([
-      prisma.user.update({
+    // ai_generated_code: Scope SCIM updates strictly to OrgMembership; only mutate global User when user has no other active orgs
+    const otherActiveOrgs = await prisma.orgMembership.count({
+      where: { userId, orgId: { not: orgId }, isActive: true },
+    });
+
+    const updatedMembership = await prisma.orgMembership.update({
+      where: { id: membership.id },
+      data: {
+        isActive: active,
+        title: payload.title !== undefined ? payload.title : membership.title,
+        department: payload.department !== undefined ? payload.department : membership.department,
+        externalId: payload.externalId !== undefined ? payload.externalId : membership.externalId,
+      },
+    });
+
+    let updatedUser = membership.user;
+    if (otherActiveOrgs === 0) {
+      updatedUser = await prisma.user.update({
         where: { id: userId },
         data: {
           displayName,
           isActive: active,
           externalId: payload.externalId !== undefined ? payload.externalId : membership.user.externalId,
         },
-      }),
-      prisma.orgMembership.update({
-        where: { id: membership.id },
-        data: {
-          isActive: active,
-          title: payload.title !== undefined ? payload.title : membership.title,
-          department: payload.department !== undefined ? payload.department : membership.department,
-        },
-      }),
-    ]);
-
-    // If deactivated, revoke active sessions
-    if (!active) {
-      await prisma.refreshToken.deleteMany({
-        where: { userId },
       });
+      if (!active) {
+        await prisma.refreshToken.deleteMany({ where: { userId } });
+      }
     }
 
     return this.formatScimUser(updatedUser, updatedMembership, hostUrl);
@@ -335,26 +349,30 @@ export class ScimService {
       }
 
       if (path === 'externalid') {
+        membershipUpdates.externalId = String(val);
         userUpdates.externalId = String(val);
       }
     }
 
-    const [updatedUser, updatedMembership] = await prisma.$transaction([
-      prisma.user.update({
+    // ai_generated_code: Isolate SCIM PATCH mutations to OrgMembership when user belongs to other active orgs
+    const otherActiveOrgs = await prisma.orgMembership.count({
+      where: { userId, orgId: { not: orgId }, isActive: true },
+    });
+
+    const updatedMembership = await prisma.orgMembership.update({
+      where: { id: membership.id },
+      data: membershipUpdates,
+    });
+
+    let updatedUser = membership.user;
+    if (otherActiveOrgs === 0 && Object.keys(userUpdates).length > 0) {
+      updatedUser = await prisma.user.update({
         where: { id: userId },
         data: userUpdates,
-      }),
-      prisma.orgMembership.update({
-        where: { id: membership.id },
-        data: membershipUpdates,
-      }),
-    ]);
-
-    // If deactivated in patch, revoke tokens immediately
-    if (userUpdates.isActive === false || membershipUpdates.isActive === false) {
-      await prisma.refreshToken.deleteMany({
-        where: { userId },
       });
+      if (userUpdates.isActive === false) {
+        await prisma.refreshToken.deleteMany({ where: { userId } });
+      }
     }
 
     return this.formatScimUser(updatedUser, updatedMembership, hostUrl);
@@ -372,15 +390,23 @@ export class ScimService {
       throw new Error(`SCIM User ${userId} not found in this organization`);
     }
 
-    // Mark inactive and revoke tokens (safe de-provisioning)
-    await prisma.$transaction([
+    // ai_generated_code: Deactivate only this organization's membership; revoke tokens only if zero active orgs remain
+    const otherActiveOrgs = await prisma.orgMembership.count({
+      where: { userId, orgId: { not: orgId }, isActive: true },
+    });
+
+    const txOps: any[] = [
       prisma.orgMembership.update({
         where: { id: membership.id },
         data: { isActive: false },
       }),
-      prisma.refreshToken.deleteMany({
-        where: { userId },
-      }),
-    ]);
+    ];
+    if (otherActiveOrgs === 0) {
+      txOps.push(
+        prisma.user.update({ where: { id: userId }, data: { isActive: false } }),
+        prisma.refreshToken.deleteMany({ where: { userId } })
+      );
+    }
+    await prisma.$transaction(txOps);
   }
 }

@@ -143,6 +143,18 @@ organizationsRouter.patch(
   OrganizationsController.updateSsoConfig
 );
 organizationsRouter.post(
+  '/:id/domain/start-verification',
+  tenantContext,
+  requirePermission('sso:manage', 'org:settings'),
+  OrganizationsController.startDomainVerification
+);
+organizationsRouter.post(
+  '/:id/domain/verify',
+  tenantContext,
+  requirePermission('sso:manage', 'org:settings'),
+  OrganizationsController.verifyDomainDns
+);
+organizationsRouter.post(
   '/:id/scim/token',
   tenantContext,
   requirePermission('sso:manage'),

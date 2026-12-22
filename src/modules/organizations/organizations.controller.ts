@@ -15,6 +15,7 @@ import { updateSsoConfigSchema } from '../auth/sso/sso.types';
 import { EmailService } from '../email/email.service';
 import { TestOrgEmailSchema, UpdateOrgEmailConfigSchema } from '../email/email.types';
 import { sendSuccess, sendError } from '../../common/response';
+import { AuditService } from '../compliance/audit.service';
 
 export class OrganizationsController {
   static async createOrganization(req: Request, res: Response) {
@@ -255,6 +256,26 @@ export class OrganizationsController {
     }
   }
 
+  // ai_generated_code: Start DNS TXT domain verification for SSO lockout eligibility
+  static async startDomainVerification(req: Request, res: Response) {
+    try {
+      const result = await OrganizationsService.startDomainVerification(req.params.id, req.body?.domain);
+      return sendSuccess(res, result);
+    } catch (error: any) {
+      return sendError(res, 'BAD_REQUEST', error.message || 'Failed to start domain verification', 400);
+    }
+  }
+
+  // ai_generated_code: Verify published DNS TXT record and mark organization domain as verified
+  static async verifyDomainDns(req: Request, res: Response) {
+    try {
+      const result = await OrganizationsService.verifyDomainDns(req.params.id);
+      return sendSuccess(res, result);
+    } catch (error: any) {
+      return sendError(res, 'BAD_REQUEST', error.message || 'Domain verification failed', 400);
+    }
+  }
+
   static async generateScimToken(req: Request, res: Response) {
     try {
       const orgId = req.params.id;
@@ -339,6 +360,14 @@ export class OrganizationsController {
         );
       }
       const updated = await EmailService.upsertOrgEmailConfig(req.params.id, parsed.data);
+      await AuditService.logSafe({
+        orgId: req.params.id,
+        userId: req.user?.userId,
+        action: 'EMAIL_CONFIG_UPDATED',
+        entityType: 'EmailConfiguration',
+        entityId: req.params.id,
+        payload: { isEnabled: parsed.data.isEnabled, smtpHost: parsed.data.smtpHost },
+      });
       return sendSuccess(res, updated);
     } catch (error: any) {
       console.error('updateEmailConfig error:', error);

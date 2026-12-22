@@ -81,6 +81,13 @@ export const UpdateNotificationPreferencesSchema = z.object({
   quietHoursStart: z.string().regex(/^\d{2}:\d{2}$/, 'Format HH:MM required').optional(),
   quietHoursEnd: z.string().regex(/^\d{2}:\d{2}$/, 'Format HH:MM required').optional(),
   bypassQuietForUrgent: z.boolean().optional(),
+  morningBriefTime: z.string().regex(/^\d{2}:\d{2}$/, 'Format HH:MM required').optional(),
+  eodSweepTime: z.string().regex(/^\d{2}:\d{2}$/, 'Format HH:MM required').optional(),
+  workDays: z.array(z.number().int().min(0).max(6)).optional(),
+  weeklyDigestEnabled: z.boolean().optional(),
+  weeklyDigestDay: z.number().int().min(0).max(6).optional(),
+  weeklyDigestTime: z.string().regex(/^\d{2}:\d{2}$/, 'Format HH:MM required').optional(),
+  weeklyDigestAudience: z.enum(['CTO', 'PRODUCT', 'TEAM']).optional(),
 });
 
 export type UpdateNotificationPreferencesInput = z.infer<typeof UpdateNotificationPreferencesSchema>;

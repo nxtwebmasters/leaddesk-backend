@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-export type DoraTier = 'ELITE' | 'HIGH' | 'MEDIUM' | 'LOW';
+export type DoraTier = 'ELITE' | 'HIGH' | 'MEDIUM' | 'LOW' | 'NO_DATA';
 
 export interface DoraMetricResult {
   tier: DoraTier;
@@ -17,6 +17,12 @@ export interface DoraScorecard {
   leadTimeForChanges: DoraMetricResult & { medianHours: number };
   changeFailureRate: DoraMetricResult & { ratePercent: number; failedDeployments: number };
   timeToRestoreService: DoraMetricResult & { medianHours: number; totalIncidents: number };
+  priorPeriodDelta?: {
+    deploysPerDay: number;
+    medianLeadHours: number;
+    cfrPercent: number;
+    medianRecoveryHours: number;
+  };
 }
 
 export interface DevExRadarMetrics {

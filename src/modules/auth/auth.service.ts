@@ -17,11 +17,13 @@ export class AuthService {
     const payload = { userId: user.id, email: user.email };
     const accessToken = TokenService.signAccessToken(payload);
     const { rawToken, tokenHash, expiresAt } = TokenService.generateRefreshToken();
+    const familyId = crypto.randomUUID();
 
     await prisma.refreshToken.create({
       data: {
         userId: user.id,
         tokenHash,
+        familyId,
         expiresAt,
       },
     });
@@ -56,11 +58,13 @@ export class AuthService {
 
     const domain = user.email.split('@')[1];
     if (domain) {
+      // ai_generated_code: Only enforce domain-wide SSO lockout for DNS-verified organization domains
       const enforcingOrg = await prisma.organization.findFirst({
         where: {
           OR: [{ domain }, { allowedDomains: { has: domain } }],
           ssoEnabled: true,
           enforceSso: true,
+          domainVerifiedAt: { not: null },
         },
       });
       if (enforcingOrg) {
@@ -184,7 +188,9 @@ export class AuthService {
           data: {
             name: `${displayName.trim()}'s Organization`,
             slug: orgSlug,
-            domain: normalizedEmail.split('@')[1] || null,
+            // ai_generated_code: Do not auto-claim unverified email domains on self-registration
+            domain: null,
+            domainVerificationToken: `nxtwork-verify=${crypto.randomBytes(16).toString('hex')}`,
           },
         });
 
@@ -239,28 +245,45 @@ export class AuthService {
       include: { user: true },
     });
 
-    if (!tokenRecord) {
+    if (!tokenRecord || !tokenRecord.user.isActive) {
       return null;
     }
 
-    // Check revocation and expiration
-    if (tokenRecord.revokedAt || tokenRecord.expiresAt < new Date()) {
+    // ai_generated_code: Refresh token reuse detection — presenting an already-revoked token revokes the entire token family
+    if (tokenRecord.revokedAt) {
+      if (tokenRecord.familyId) {
+        await prisma.refreshToken.updateMany({
+          where: { userId: tokenRecord.userId, familyId: tokenRecord.familyId, revokedAt: null },
+          data: { revokedAt: new Date() },
+        });
+      } else {
+        await prisma.refreshToken.updateMany({
+          where: { userId: tokenRecord.userId, revokedAt: null },
+          data: { revokedAt: new Date() },
+        });
+      }
       return null;
     }
 
-    // Token rotation: Revoke old token and create a new one
+    if (tokenRecord.expiresAt < new Date()) {
+      return null;
+    }
+
+    // Token rotation: Revoke old token and create a new one within the same token family
     const { rawToken: newRawToken, tokenHash: newTokenHash, expiresAt } =
       TokenService.generateRefreshToken();
+    const familyId = tokenRecord.familyId || crypto.randomUUID();
 
     await prisma.$transaction([
       prisma.refreshToken.update({
         where: { id: tokenRecord.id },
-        data: { revokedAt: new Date() },
+        data: { revokedAt: new Date(), replacedByTokenHash: newTokenHash },
       }),
       prisma.refreshToken.create({
         data: {
           userId: tokenRecord.userId,
           tokenHash: newTokenHash,
+          familyId,
           expiresAt,
         },
       }),
@@ -423,6 +446,6 @@ export class AuthService {
       eventDetails: 'Your Nxt Work Suite password was reset via an email recovery link.',
     }).catch(() => {});
 
-    return { success: true };
+    return { success: true, userId: record.userId };
   }
 }

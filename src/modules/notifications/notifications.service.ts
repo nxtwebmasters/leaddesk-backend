@@ -58,7 +58,7 @@ function escapeHtml(value: string): string {
     .replace(/'/g, '&#39;');
 }
 
-function isWithinQuietHours(
+export function isWithinQuietHours(
   timezone: string,
   startHHMM: string,
   endHHMM: string
@@ -312,6 +312,13 @@ export class NotificationsService {
       quietHoursStart: pref?.quietHoursStart ?? '22:00',
       quietHoursEnd: pref?.quietHoursEnd ?? '08:00',
       bypassQuietForUrgent: pref?.bypassQuietForUrgent ?? true,
+      morningBriefTime: (pref as any)?.morningBriefTime || '09:00',
+      eodSweepTime: (pref as any)?.eodSweepTime || '17:00',
+      workDays: (pref as any)?.workDays?.length ? (pref as any).workDays : [1, 2, 3, 4, 5],
+      weeklyDigestEnabled: Boolean((pref as any)?.weeklyDigestEnabled),
+      weeklyDigestDay: (pref as any)?.weeklyDigestDay ?? 5,
+      weeklyDigestTime: (pref as any)?.weeklyDigestTime || '16:00',
+      weeklyDigestAudience: (pref as any)?.weeklyDigestAudience || 'CTO',
       timezone: user?.timezone || 'UTC',
       registeredDeviceCount: deviceCount,
     };
@@ -340,6 +347,13 @@ export class NotificationsService {
       'quietHoursStart',
       'quietHoursEnd',
       'bypassQuietForUrgent',
+      'morningBriefTime',
+      'eodSweepTime',
+      'workDays',
+      'weeklyDigestEnabled',
+      'weeklyDigestDay',
+      'weeklyDigestTime',
+      'weeklyDigestAudience',
     ] as const;
 
     for (const field of directFields) {

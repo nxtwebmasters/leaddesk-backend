@@ -9,6 +9,7 @@ import {
 } from '@xmldom/xmldom';
 import { SignedXml } from 'xml-crypto';
 import { prisma } from '../../../common/prisma';
+import { env } from '../../../config/env';
 import { TokenService } from '../token.service';
 import { SamlIdentity, SsoInitiateResult } from './sso.types';
 
@@ -77,8 +78,22 @@ export class SamlService {
 
     const safeRelayState = relayState || org.id;
 
+    // ai_generated_code: Persist AuthnRequest ID for InResponseTo correlation on SAML callback
+    prisma.samlAuthRequest
+      .create({
+        data: {
+          requestId,
+          orgId: org.id,
+          expiresAt: new Date(Date.now() + 10 * 60 * 1000),
+        },
+      })
+      .catch(() => {});
+
     if (!org.ssoLoginUrl) {
-      // Sandbox / Mock simulation mode
+      if (env.NODE_ENV === 'production') {
+        throw new Error('SSO Identity Provider Login URL is required in production.');
+      }
+      // Sandbox / Mock simulation mode (non-production only)
       const base64Request = Buffer.from(authnXml).toString('base64');
       return {
         redirectUrl: `${hostUrl}/api/v1/auth/sso/test-simulator?orgId=${org.id}&relayState=${encodeURIComponent(safeRelayState)}`,
@@ -138,11 +153,12 @@ export class SamlService {
   /**
    * Parses and validates standard SAML 2.0 Response XML (Base64 encoded)
    */
-  public static parseSamlResponse(
+  public static async parseSamlResponse(
     rawSamlResponse: string,
     expectedIssuer?: string | null,
-    expectedCert?: string | null
-  ): SamlIdentity {
+    expectedCert?: string | null,
+    options?: { orgId?: string; expectedAudience?: string; expectedRecipient?: string }
+  ): Promise<SamlIdentity> {
     let xml: string;
     try {
       xml = Buffer.from(rawSamlResponse, 'base64').toString('utf8');
@@ -162,6 +178,11 @@ export class SamlService {
       const statusMsgEl = getElementsByLocalName(fullDoc, 'StatusMessage')[0];
       const msg = statusMsgEl?.textContent?.trim() || 'SAML authentication failed at Identity Provider';
       throw new Error(`SAML IdP Error: ${msg}`);
+    }
+
+    // ai_generated_code: Require X.509 certificate and valid XML signature for all real SAML assertions
+    if (!expectedCert || !expectedCert.trim()) {
+      throw new Error('SAML X.509 certificate is required to verify Identity Provider assertions.');
     }
 
     // Determine which XML document/subtree is trusted (signature-verified if ssoCert is configured)
@@ -195,6 +216,49 @@ export class SamlService {
 
       if (!verified) {
         throw new Error(`Invalid SAML XML signature${lastError ? `: ${lastError}` : ''}`);
+      }
+    }
+
+    // ai_generated_code: Validate InResponseTo against stored SamlAuthRequest when present
+    const responseEl = getElementsByLocalName(fullDoc, 'Response')[0];
+    const inResponseTo = responseEl?.getAttribute('InResponseTo')?.trim();
+    if (inResponseTo && options?.orgId) {
+      const authReq = await prisma.samlAuthRequest.findUnique({ where: { requestId: inResponseTo } });
+      if (!authReq || authReq.orgId !== options.orgId || authReq.usedAt || authReq.expiresAt < new Date()) {
+        throw new Error('SAML InResponseTo check failed: unknown, expired, or already consumed AuthnRequest.');
+      }
+      await prisma.samlAuthRequest.update({ where: { id: authReq.id }, data: { usedAt: new Date() } });
+    }
+
+    // ai_generated_code: Enforce Assertion ID replay protection so captured assertions cannot be reused
+    const assertionEl = getElementsByLocalName(claimDoc, 'Assertion')[0] || getElementsByLocalName(fullDoc, 'Assertion')[0];
+    const assertionId = assertionEl?.getAttribute('ID')?.trim() || responseEl?.getAttribute('ID')?.trim();
+    if (assertionId && options?.orgId) {
+      const existingReplay = await prisma.samlAssertionReplay.findUnique({ where: { assertionId } });
+      if (existingReplay) {
+        throw new Error('SAML assertion replay detected: this assertion has already been processed.');
+      }
+      await prisma.samlAssertionReplay.create({
+        data: {
+          assertionId,
+          orgId: options.orgId,
+          expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+        },
+      });
+    }
+
+    // ai_generated_code: Validate AudienceRestriction and SubjectConfirmationData Recipient when present
+    if (options?.expectedAudience) {
+      const audiences = getElementsByLocalName(claimDoc, 'Audience').map((el) => el.textContent?.trim()).filter(Boolean);
+      if (audiences.length > 0 && !audiences.includes(options.expectedAudience)) {
+        throw new Error(`SAML AudienceRestriction mismatch. Expected ${options.expectedAudience}`);
+      }
+    }
+    if (options?.expectedRecipient) {
+      const confirmData = getElementsByLocalName(claimDoc, 'SubjectConfirmationData')[0];
+      const recipient = confirmData?.getAttribute('Recipient')?.trim();
+      if (recipient && recipient !== options.expectedRecipient) {
+        throw new Error(`SAML Recipient mismatch. Expected ${options.expectedRecipient}`);
       }
     }
 

@@ -28,6 +28,37 @@ export class SearchService {
     return snippet;
   }
 
+  // ai_generated_code: Rank org-scoped rows with PostgreSQL tsvector/ts_rank, falling back to ILIKE if FTS is unavailable
+  private static async ftsIds(
+    table: string,
+    documentSql: string,
+    userId: string | null,
+    orgId: string | undefined,
+    query: string,
+    limit: number
+  ): Promise<Array<{ id: string; rank: number }>> {
+    const tsQuery = query.replace(/[^\w\s-]/g, ' ').trim();
+    if (!tsQuery) return [];
+    try {
+      const rows = await prisma.$queryRawUnsafe<Array<{ id: string; rank: number }>>(
+        `SELECT id, ts_rank(${documentSql}, plainto_tsquery('english', $1)) AS rank
+         FROM "${table}"
+         WHERE ($2::uuid IS NULL OR "userId" = $2::uuid)
+           AND ($3::uuid IS NULL OR "orgId" = $3::uuid OR "orgId" IS NULL)
+           AND ${documentSql} @@ plainto_tsquery('english', $1)
+         ORDER BY rank DESC
+         LIMIT $4`,
+        tsQuery,
+        userId,
+        orgId || null,
+        limit
+      );
+      return rows;
+    } catch {
+      return [];
+    }
+  }
+
   static async searchAll(userId: string, query: string, limit = 20, orgId?: string): Promise<SearchResponse> {
     const q = query.trim();
     if (!q) {
@@ -42,6 +73,11 @@ export class SearchService {
           meetings: [],
           notes: [],
           decisions: [],
+          pullRequests: [],
+          intakeItems: [],
+          incidents: [],
+          objectives: [],
+          semanticDocs: [],
         },
       };
     }
@@ -49,9 +85,7 @@ export class SearchService {
     const perCategoryLimit = Math.min(8, limit);
     const scoped = orgFilter(orgId);
 
-    // Parallel searches across all 6 core entities
     const [tasks, contacts, followUps, meetings, notes, decisions] = await Promise.all([
-      // 1. Tasks
       prisma.task.findMany({
         where: {
           userId,
@@ -66,8 +100,6 @@ export class SearchService {
         take: perCategoryLimit,
         orderBy: { updatedAt: 'desc' },
       }),
-
-      // 2. Contacts
       prisma.contact.findMany({
         where: {
           userId,
@@ -83,8 +115,6 @@ export class SearchService {
         take: perCategoryLimit,
         orderBy: { updatedAt: 'desc' },
       }),
-
-      // 3. Follow-Ups
       prisma.followUp.findMany({
         where: {
           userId,
@@ -100,8 +130,6 @@ export class SearchService {
         take: perCategoryLimit,
         orderBy: { updatedAt: 'desc' },
       }),
-
-      // 4. Meetings
       prisma.meeting.findMany({
         where: {
           userId,
@@ -116,8 +144,6 @@ export class SearchService {
         take: perCategoryLimit,
         orderBy: { startedAt: 'desc' },
       }),
-
-      // 5. Notes
       prisma.note.findMany({
         where: {
           userId,
@@ -130,8 +156,6 @@ export class SearchService {
         take: perCategoryLimit,
         orderBy: { updatedAt: 'desc' },
       }),
-
-      // 6. Decisions
       prisma.decision.findMany({
         where: orgId
           ? {
@@ -142,10 +166,7 @@ export class SearchService {
               ],
             }
           : {
-              OR: [
-                { userId },
-                { meeting: { userId } },
-              ],
+              OR: [{ userId }, { meeting: { userId } }],
               AND: [
                 {
                   OR: [
@@ -155,18 +176,124 @@ export class SearchService {
                 },
               ],
             },
-        include: {
-          meeting: {
-            select: { title: true },
-          },
-        },
+        include: { meeting: { select: { title: true } } },
         take: perCategoryLimit,
         orderBy: { decidedAt: 'desc' },
       }),
     ]);
 
-    // Map Tasks
-    const taskItems: SearchResultItem[] = tasks.map((t: any) => ({
+    const [prRows, intakeRows, incidentRows, objectiveRows, semanticRows] = await Promise.all([
+      orgId
+        ? prisma.pullRequestWatch.findMany({
+            where: {
+              orgId,
+              OR: [
+                { title: { contains: q, mode: 'insensitive' } },
+                { repository: { contains: q, mode: 'insensitive' } },
+                { authorUsername: { contains: q, mode: 'insensitive' } },
+              ],
+            },
+            take: perCategoryLimit,
+            orderBy: { updatedAt: 'desc' },
+          })
+        : Promise.resolve([]),
+      orgId
+        ? prisma.intakeItem.findMany({
+            where: {
+              orgId,
+              OR: [
+                { title: { contains: q, mode: 'insensitive' } },
+                { description: { contains: q, mode: 'insensitive' } },
+                { externalKey: { contains: q, mode: 'insensitive' } },
+              ],
+            },
+            take: perCategoryLimit,
+            orderBy: { updatedAt: 'desc' },
+          })
+        : Promise.resolve([]),
+      orgId
+        ? prisma.incident.findMany({
+            where: {
+              orgId,
+              OR: [
+                { title: { contains: q, mode: 'insensitive' } },
+                { description: { contains: q, mode: 'insensitive' } },
+                { serviceName: { contains: q, mode: 'insensitive' } },
+              ],
+            },
+            take: perCategoryLimit,
+            orderBy: { startedAt: 'desc' },
+          })
+        : Promise.resolve([]),
+      orgId
+        ? prisma.objective.findMany({
+            where: {
+              orgId,
+              OR: [
+                { title: { contains: q, mode: 'insensitive' } },
+                { description: { contains: q, mode: 'insensitive' } },
+              ],
+            },
+            take: perCategoryLimit,
+            orderBy: { updatedAt: 'desc' },
+          })
+        : Promise.resolve([]),
+      orgId
+        ? prisma.semanticMemory.findMany({
+            where: {
+              orgId,
+              OR: [
+                { title: { contains: q, mode: 'insensitive' } },
+                { content: { contains: q, mode: 'insensitive' } },
+              ],
+            },
+            take: perCategoryLimit,
+            orderBy: { updatedAt: 'desc' },
+          })
+        : Promise.resolve([]),
+    ]);
+
+    // ai_generated_code: Prefer PostgreSQL tsvector/ts_rank results when GIN indexes return hits
+    const rankedTasks = await this.ftsIds(
+      'tasks',
+      `to_tsvector('english', coalesce("title", '') || ' ' || coalesce("description", '') || ' ' || coalesce("assigneeName", ''))`,
+      userId,
+      orgId,
+      q,
+      perCategoryLimit
+    );
+    const taskSource = rankedTasks.length
+      ? await prisma.task.findMany({ where: { id: { in: rankedTasks.map((r) => r.id) }, userId, ...scoped } })
+      : tasks;
+    const rankedTaskOrder = new Map(rankedTasks.map((r, idx) => [r.id, idx]));
+    taskSource.sort((a: any, b: any) => (rankedTaskOrder.get(a.id) ?? 999) - (rankedTaskOrder.get(b.id) ?? 999));
+
+    const rankByFts = async <T extends { id: string }>(
+      rows: T[],
+      table: string,
+      documentSql: string,
+      scopedUserId: string | null,
+      fetchByIds: (ids: string[]) => Promise<T[]>
+    ): Promise<T[]> => {
+      const ranked = await this.ftsIds(table, documentSql, scopedUserId, orgId, q, perCategoryLimit);
+      if (!ranked.length) return rows;
+      const fetched = await fetchByIds(ranked.map((r) => r.id));
+      const order = new Map(ranked.map((r, idx) => [r.id, idx]));
+      return fetched.sort((a, b) => (order.get(a.id) ?? 999) - (order.get(b.id) ?? 999));
+    };
+
+    const contactSource = await rankByFts(contacts, 'contacts', `to_tsvector('english', coalesce("name", '') || ' ' || coalesce("role", '') || ' ' || coalesce("organization", '') || ' ' || coalesce("email", ''))`, userId, (ids) => prisma.contact.findMany({ where: { id: { in: ids }, userId, ...scoped } }));
+    const followUpSource = await rankByFts(followUps, 'follow_ups', `to_tsvector('english', coalesce("subject", '') || ' ' || coalesce("contactName", '') || ' ' || coalesce("context", ''))`, userId, (ids) => prisma.followUp.findMany({ where: { id: { in: ids }, userId, ...scoped } }));
+    const meetingSource = await rankByFts(meetings, 'meetings', `to_tsvector('english', coalesce("title", '') || ' ' || coalesce("description", '') || ' ' || coalesce("notesMarkdown", ''))`, userId, (ids) => prisma.meeting.findMany({ where: { id: { in: ids }, userId, ...scoped } }));
+    const noteSource = await rankByFts(notes, 'notes', `to_tsvector('english', coalesce("title", '') || ' ' || coalesce("content", ''))`, userId, (ids) => prisma.note.findMany({ where: { id: { in: ids }, userId, ...scoped } }));
+    const prSource = orgId ? await rankByFts(prRows, 'pull_request_watches', `to_tsvector('english', coalesce("title", '') || ' ' || coalesce("repository", '') || ' ' || coalesce("authorUsername", ''))`, null, (ids) => prisma.pullRequestWatch.findMany({ where: { id: { in: ids }, orgId } })) : prRows;
+    const intakeSource = orgId ? await rankByFts(intakeRows, 'intake_items', `to_tsvector('english', coalesce("title", '') || ' ' || coalesce("description", '') || ' ' || coalesce("externalKey", ''))`, null, (ids) => prisma.intakeItem.findMany({ where: { id: { in: ids }, orgId } })) : intakeRows;
+    const incidentSource = orgId ? await rankByFts(incidentRows, 'incidents', `to_tsvector('english', coalesce("title", '') || ' ' || coalesce("description", '') || ' ' || coalesce("serviceName", ''))`, null, (ids) => prisma.incident.findMany({ where: { id: { in: ids }, orgId } })) : incidentRows;
+    const objectiveSource = orgId ? await rankByFts(objectiveRows, 'objectives', `to_tsvector('english', coalesce("title", '') || ' ' || coalesce("description", ''))`, null, (ids) => prisma.objective.findMany({ where: { id: { in: ids }, orgId } })) : objectiveRows;
+    const semanticSource = orgId ? await rankByFts(semanticRows, 'semantic_memories', `to_tsvector('english', coalesce("title", '') || ' ' || coalesce("content", ''))`, null, (ids) => prisma.semanticMemory.findMany({ where: { id: { in: ids }, orgId } })) : semanticRows;
+
+
+    const taskItems: SearchResultItem[] = taskSource.map((t: any) => ({
       id: t.id,
       type: 'task',
       title: t.title,
@@ -175,16 +302,11 @@ export class SearchService {
       badge: t.priority,
       badgeColor: t.priority === 'URGENT' ? 'red' : t.priority === 'HIGH' ? 'amber' : 'blue',
       route: `/tasks`,
-      metadata: {
-        status: t.status,
-        priority: t.priority,
-        dueAt: t.dueAt,
-      },
+      metadata: { status: t.status, priority: t.priority, dueAt: t.dueAt },
       updatedAt: t.updatedAt,
     }));
 
-    // Map Contacts
-    const contactItems: SearchResultItem[] = contacts.map((c: any) => ({
+    const contactItems: SearchResultItem[] = contactSource.map((c: any) => ({
       id: c.id,
       type: 'contact',
       title: c.name,
@@ -193,16 +315,11 @@ export class SearchService {
       badge: c.organization || 'Team',
       badgeColor: 'emerald',
       route: `/team`,
-      metadata: {
-        email: c.email,
-        role: c.role,
-        handle: c.handle,
-      },
+      metadata: { email: c.email, role: c.role, handle: c.handle },
       updatedAt: c.updatedAt,
     }));
 
-    // Map FollowUps
-    const followUpItems: SearchResultItem[] = followUps.map((f: any) => ({
+    const followUpItems: SearchResultItem[] = followUpSource.map((f: any) => ({
       id: f.id,
       type: 'followup',
       title: f.subject,
@@ -211,16 +328,11 @@ export class SearchService {
       badge: f.status,
       badgeColor: f.status === 'WAITING' ? 'amber' : 'purple',
       route: `/follow-ups`,
-      metadata: {
-        status: f.status,
-        contactName: f.contactName,
-        nextFollowUpAt: f.nextFollowUpAt,
-      },
+      metadata: { status: f.status, contactName: f.contactName, nextFollowUpAt: f.nextFollowUpAt },
       updatedAt: f.updatedAt,
     }));
 
-    // Map Meetings
-    const meetingItems: SearchResultItem[] = meetings.map((m: any) => ({
+    const meetingItems: SearchResultItem[] = meetingSource.map((m: any) => ({
       id: m.id,
       type: 'meeting',
       title: m.title,
@@ -229,15 +341,11 @@ export class SearchService {
       badge: m.status,
       badgeColor: m.status === 'COMPLETED' ? 'emerald' : 'sky',
       route: `/meetings`,
-      metadata: {
-        startedAt: m.startedAt,
-        status: m.status,
-      },
+      metadata: { startedAt: m.startedAt, status: m.status },
       updatedAt: m.updatedAt,
     }));
 
-    // Map Notes
-    const noteItems: SearchResultItem[] = notes.map((n: any) => ({
+    const noteItems: SearchResultItem[] = noteSource.map((n: any) => ({
       id: n.id,
       type: 'note',
       title: n.title,
@@ -246,13 +354,10 @@ export class SearchService {
       badge: 'Note',
       badgeColor: 'indigo',
       route: `/notes`,
-      metadata: {
-        isPinned: n.isPinned,
-      },
+      metadata: { isPinned: n.isPinned },
       updatedAt: n.updatedAt,
     }));
 
-    // Map Decisions
     const decisionItems: SearchResultItem[] = decisions.map((d: any) => ({
       id: d.id,
       type: 'decision',
@@ -262,11 +367,73 @@ export class SearchService {
       badge: 'Decision',
       badgeColor: 'teal',
       route: `/meetings`,
-      metadata: {
-        decidedAt: d.decidedAt,
-        meetingId: d.meetingId,
-      },
+      metadata: { decidedAt: d.decidedAt, meetingId: d.meetingId },
       updatedAt: d.decidedAt,
+    }));
+
+    const prItems: SearchResultItem[] = prSource.map((p: any) => ({
+      id: p.id,
+      type: 'pull_request',
+      title: p.title,
+      subtitle: `${p.repository} #${p.prNumber}`,
+      snippet: this.extractSnippet(p.title, q),
+      badge: p.status,
+      badgeColor: p.isStalled ? 'amber' : 'blue',
+      route: `/integrations`,
+      metadata: { repository: p.repository, prNumber: p.prNumber },
+      updatedAt: p.updatedAt,
+    }));
+
+    const intakeItems: SearchResultItem[] = intakeSource.map((i: any) => ({
+      id: i.id,
+      type: 'intake',
+      title: i.title,
+      subtitle: i.externalKey || i.itemType,
+      snippet: this.extractSnippet(i.description, q),
+      badge: i.priority,
+      badgeColor: 'purple',
+      route: `/intake`,
+      metadata: { status: i.triageStatus },
+      updatedAt: i.updatedAt,
+    }));
+
+    const incidentItems: SearchResultItem[] = incidentSource.map((i: any) => ({
+      id: i.id,
+      type: 'incident',
+      title: i.title,
+      subtitle: i.serviceName,
+      snippet: this.extractSnippet(i.description, q),
+      badge: i.severity,
+      badgeColor: 'red',
+      route: `/engops`,
+      metadata: { status: i.status },
+      updatedAt: i.startedAt,
+    }));
+
+    const objectiveItems: SearchResultItem[] = objectiveSource.map((o: any) => ({
+      id: o.id,
+      type: 'objective',
+      title: o.title,
+      subtitle: o.quarter,
+      snippet: this.extractSnippet(o.description, q),
+      badge: o.status,
+      badgeColor: 'teal',
+      route: `/engops`,
+      metadata: { progressPercent: o.progressPercent },
+      updatedAt: o.updatedAt,
+    }));
+
+    const semanticItems: SearchResultItem[] = semanticSource.map((s: any) => ({
+      id: s.id,
+      type: 'semantic',
+      title: s.title,
+      subtitle: s.entityType,
+      snippet: this.extractSnippet(s.content, q),
+      badge: 'Memory',
+      badgeColor: 'indigo',
+      route: `/ai-decision`,
+      metadata: { entityType: s.entityType },
+      updatedAt: s.updatedAt,
     }));
 
     const grouped: SearchGroupedResults = {
@@ -276,9 +443,13 @@ export class SearchService {
       meetings: meetingItems,
       notes: noteItems,
       decisions: decisionItems,
+      pullRequests: prItems,
+      intakeItems,
+      incidents: incidentItems,
+      objectives: objectiveItems,
+      semanticDocs: semanticItems,
     };
 
-    // Flatten top items up to requested limit
     const allItems: SearchResultItem[] = [
       ...taskItems,
       ...contactItems,
@@ -286,6 +457,11 @@ export class SearchService {
       ...meetingItems,
       ...noteItems,
       ...decisionItems,
+      ...prItems,
+      ...intakeItems,
+      ...incidentItems,
+      ...objectiveItems,
+      ...semanticItems,
     ].slice(0, limit);
 
     const total =
@@ -294,13 +470,13 @@ export class SearchService {
       followUpItems.length +
       meetingItems.length +
       noteItems.length +
-      decisionItems.length;
+      decisionItems.length +
+      prItems.length +
+      intakeItems.length +
+      incidentItems.length +
+      objectiveItems.length +
+      semanticItems.length;
 
-    return {
-      query: q,
-      total,
-      items: allItems,
-      grouped,
-    };
+    return { query: q, total, items: allItems, grouped };
   }
 }

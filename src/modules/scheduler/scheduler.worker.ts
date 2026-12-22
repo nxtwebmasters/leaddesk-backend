@@ -1,12 +1,26 @@
+// ai_generated_code: Multi-replica safe PostgreSQL advisory-locked scheduler + BackgroundJob SKIP LOCKED worker pool
 import { prisma } from '../../common/prisma';
-import { NotificationsService } from '../notifications/notifications.service';
+import { JobQueueService } from '../../common/queue/job-queue.service';
+import { NotificationsService, isWithinQuietHours } from '../notifications/notifications.service';
 import { IntegrationsService } from '../integrations/integrations.service';
 import { PrReviewOrchestratorService } from '../pr-review/pr-review-orchestrator.service';
+import { RetentionService } from '../compliance/retention.service';
+import { LeadBriefingService } from '../lead-automation/lead-briefing.service';
+import { PreMeetingDossierService } from '../lead-automation/pre-meeting-dossier.service';
+import { CalendarOAuthService } from '../calendar/calendar-oauth.service';
+import { WorkflowAutomationService } from '../lead-automation/workflow-automation.service';
+import { IntakeTriageService } from '../intake/intake-triage.service';
+import { ReportsService } from '../reports/reports.service';
+import { VectorMemoryService } from '../ai-decision/vector-memory.service';
+import { CareerJournalService } from '../lead-automation/career-journal.service';
+
+const SCHEDULER_ADVISORY_LOCK_KEY = 88421001;
 
 function getLocalTimeParts(now: Date, timezone: string): {
   year: number;
   month: number;
   day: number;
+  dayOfWeek: number; // 0 = Sun .. 6 = Sat
   hour: number;
   minute: number;
 } {
@@ -18,14 +32,18 @@ function getLocalTimeParts(now: Date, timezone: string): {
       day: '2-digit',
       hour: '2-digit',
       minute: '2-digit',
+      weekday: 'short',
       hour12: false,
     }).formatToParts(now);
 
     const getNum = (type: string) => Number(parts.find((p) => p.type === type)?.value ?? 0);
+    const wd = (parts.find((p) => p.type === 'weekday')?.value || '').toLowerCase();
+    const wdMap: Record<string, number> = { sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6 };
     return {
       year: getNum('year'),
       month: getNum('month'),
       day: getNum('day'),
+      dayOfWeek: wdMap[wd.slice(0, 3)] ?? now.getUTCDay(),
       hour: getNum('hour') % 24,
       minute: getNum('minute'),
     };
@@ -34,47 +52,190 @@ function getLocalTimeParts(now: Date, timezone: string): {
       year: now.getUTCFullYear(),
       month: now.getUTCMonth() + 1,
       day: now.getUTCDate(),
+      dayOfWeek: now.getUTCDay(),
       hour: now.getUTCHours(),
       minute: now.getUTCMinutes(),
     };
   }
 }
 
+// ai_generated_code: Parse HH:MM schedule preference safely with fallback defaults
+function parseScheduleHHMM(raw: string | null | undefined, defaultHour: number, defaultMinute = 0) {
+  const match = String(raw || '').match(/^(\d{2}):(\d{2})$/);
+  if (!match) return { hour: defaultHour, minute: defaultMinute };
+  return {
+    hour: Math.min(23, Math.max(0, Number(match[1]))),
+    minute: Math.min(59, Math.max(0, Number(match[2]))),
+  };
+}
+
+// ai_generated_code: Check whether local time falls within [target, target + windowMinutes]
+function isWithinScheduleWindow(
+  local: { hour: number; minute: number },
+  target: { hour: number; minute: number },
+  windowMinutes = 5
+): boolean {
+  const cur = local.hour * 60 + local.minute;
+  const tgt = target.hour * 60 + target.minute;
+  return cur >= tgt && cur <= tgt + windowMinutes;
+}
+
 export class SchedulerWorker {
   private static timer: NodeJS.Timeout | null = null;
+  private static jobTimer: NodeJS.Timeout | null = null;
   private static isRunning = false;
+  private static isDrainingJobs = false;
+  private static lastIntegrationCheckAt = 0;
+  private static lastRetentionCheckAt = 0;
+  private static lastAutomationSweepAt = 0;
+  private static handlersRegistered = false;
+
+  // ai_generated_code: Register default core BackgroundJob handlers once at startup
+  public static registerDefaultHandlers() {
+    if (this.handlersRegistered) return;
+    this.handlersRegistered = true;
+
+    JobQueueService.registerHandler('RETENTION_PURGE', async (payload) => {
+      if (payload?.orgId) {
+        await RetentionService.runPurge(payload.orgId, null);
+      }
+    });
+
+    JobQueueService.registerHandler('INTEGRATION_SYNC', async () => {
+      await PrReviewOrchestratorService.recoverInterruptedReviews().catch(() => {});
+      await IntegrationsService.runScheduledSync();
+    });
+
+    JobQueueService.registerHandler('MORNING_BRIEFING', async (payload) => {
+      if (payload?.userId && payload?.orgId && payload?.dateKey) {
+        await LeadBriefingService.deliverMorningBrief(payload.userId, payload.orgId, payload.dateKey);
+      }
+    });
+
+    JobQueueService.registerHandler('EOD_WRAPUP', async (payload) => {
+      if (payload?.userId && payload?.orgId && payload?.dateKey) {
+        await LeadBriefingService.deliverEodWrapUp(payload.userId, payload.orgId, payload.dateKey);
+      }
+    });
+
+    JobQueueService.registerHandler('DOSSIER_BUILD', async (payload) => {
+      if (payload?.orgId && payload?.userId && payload?.meetingId) {
+        await PreMeetingDossierService.buildForMeeting(payload.orgId, payload.userId, payload.meetingId);
+      }
+    });
+
+    JobQueueService.registerHandler('CALENDAR_OAUTH_SYNC', async () => {
+      await CalendarOAuthService.syncAllDue();
+    });
+
+    JobQueueService.registerHandler('DELEGATION_RULES_SWEEP', async () => {
+      await WorkflowAutomationService.sweep();
+    });
+
+    JobQueueService.registerHandler('WEEKLY_DIGEST_PUBLISH', async (payload) => {
+      if (payload?.userId && payload?.orgId) {
+        await ReportsService.publishWeeklyDigest(payload.userId, payload.orgId, payload.audience || 'CTO');
+      }
+    });
+
+    JobQueueService.registerHandler('INTAKE_TRIAGE', async (payload) => {
+      if (payload?.orgId && payload?.itemId) {
+        await IntakeTriageService.triageItem(payload.orgId, payload.itemId);
+      }
+    });
+
+    JobQueueService.registerHandler('PR_REVIEW_RUN', async (payload) => {
+      await PrReviewOrchestratorService.executeQueuedReview(payload);
+    });
+
+    JobQueueService.registerHandler('VECTOR_INDEX', async (payload) => {
+      if (payload?.orgId && payload?.entityType && payload?.title && payload?.content) {
+        await VectorMemoryService.indexDocument(payload.orgId, {
+          entityType: payload.entityType,
+          entityId: payload.entityId || null,
+          title: payload.title,
+          content: payload.content,
+          metadata: payload.metadata || null,
+          visibility: payload.visibility,
+          ownerUserId: payload.ownerUserId,
+        } as any);
+      }
+    });
+
+    JobQueueService.registerHandler('CAREER_EVIDENCE_CAPTURE', async (payload) => {
+      if (payload?.orgId && payload?.leadId) {
+        await CareerJournalService.captureOrgEvidence(payload.orgId, payload.leadId);
+      }
+    });
+  }
 
   public static start(intervalMs: number = 60000) {
     if (this.timer) {
-      console.log('Scheduler worker is already running.');
       return;
     }
 
-    console.log('⏰ Starting Nxt Work Suite Background Scheduler Worker (every 60s)...');
+    this.registerDefaultHandlers();
+    console.log('⏰ Starting Nxt Work Suite Multi-Replica Background Scheduler & Job Queue Worker...');
     setTimeout(() => this.tick(), 5000);
     this.timer = setInterval(() => this.tick(), intervalMs);
+
+    // ai_generated_code: Drain BackgroundJob SKIP LOCKED queue every 10 seconds across all worker replicas
+    this.jobTimer = setInterval(() => this.drainQueue(), 10000);
   }
 
   public static stop() {
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
-      console.log('Scheduler worker stopped.');
+    }
+    if (this.jobTimer) {
+      clearInterval(this.jobTimer);
+      this.jobTimer = null;
     }
   }
 
+  // ai_generated_code: Drain pending Postgres BackgroundJob entries safely across multiple backend instances
+  private static async drainQueue() {
+    if (this.isDrainingJobs) return;
+    this.isDrainingJobs = true;
+    try {
+      await JobQueueService.processDueJobs(5);
+    } catch (err) {
+      console.error('BackgroundJob queue drain error:', err);
+    } finally {
+      this.isDrainingJobs = false;
+    }
+  }
+
+  // ai_generated_code: Execute cron evaluations inside a PostgreSQL advisory lock so only one replica dispatches schedules
   public static async tick() {
     if (this.isRunning) return;
     this.isRunning = true;
 
     try {
-      await Promise.allSettled([
-        this.checkUpcomingMeetings(),
-        this.checkDailyKickoff(),
-        this.checkFollowUpSweep(),
-        this.checkPendingReminders(),
-        this.checkIntegrationsPeriodically(),
-      ]);
+      const acquired = await prisma
+        .$queryRaw<Array<{ locked: boolean }>>`SELECT pg_try_advisory_lock(${SCHEDULER_ADVISORY_LOCK_KEY}) AS locked`
+        .then((rows) => Boolean(rows[0]?.locked))
+        .catch(() => false);
+
+      if (!acquired) {
+        return;
+      }
+
+      try {
+        await Promise.allSettled([
+          this.checkUpcomingMeetings(),
+          this.checkDailyBriefings(),
+          this.checkPendingReminders(),
+          this.checkIntegrationsPeriodically(),
+          this.checkNightlyRetentionPurge(),
+          this.checkAutomationRulesSweep(),
+        ]);
+      } finally {
+        await prisma
+          .$queryRaw`SELECT pg_advisory_unlock(${SCHEDULER_ADVISORY_LOCK_KEY})`
+          .catch(() => {});
+      }
     } catch (err) {
       console.error('Error during scheduler worker tick:', err);
     } finally {
@@ -83,20 +244,17 @@ export class SchedulerWorker {
   }
 
   /**
-   * 15-Minute Pre-Meeting Alert (urgent)
+   * ai_generated_code: 15-Minute Pre-Meeting Alert with dedicated reminderType and catch-up window (never collides with custom reminders)
    */
   private static async checkUpcomingMeetings() {
     const now = new Date();
-    const from = new Date(now.getTime() + 14 * 60 * 1000);
+    const from = new Date(now.getTime() + 1 * 60 * 1000);
     const to = new Date(now.getTime() + 16 * 60 * 1000);
 
     const upcomingMeetings = await prisma.meeting.findMany({
       where: {
         status: 'SCHEDULED',
-        startedAt: {
-          gte: from,
-          lte: to,
-        },
+        startedAt: { gte: from, lte: to },
       },
       include: {
         user: { select: { timezone: true } },
@@ -107,6 +265,7 @@ export class SchedulerWorker {
       const existing = await prisma.reminder.findFirst({
         where: {
           meetingId: meeting.id,
+          reminderType: 'PRE_MEETING_15M',
           status: 'SENT',
         },
       });
@@ -120,22 +279,34 @@ export class SchedulerWorker {
           hour12: true,
         });
 
+        // ai_generated_code: Enqueue automatic Pre-Meeting Prep Dossier generation when orgId is present
+        if (meeting.orgId) {
+          await JobQueueService.enqueue({
+            orgId: meeting.orgId,
+            type: 'DOSSIER_BUILD',
+            payload: { orgId: meeting.orgId, userId: meeting.userId, meetingId: meeting.id },
+            idempotencyKey: `dossier:${meeting.id}`,
+          }).catch(() => {});
+        }
+
         await NotificationsService.sendToUser(meeting.userId, {
-          title: '📅 Meeting Starting in 15 Minutes',
-          body: `${meeting.title} begins at ${formattedTime}.`,
+          title: 'Meeting Starting in 15 Minutes',
+          body: `${meeting.title} begins at ${formattedTime}. Prep dossier is ready.`,
           type: 'MEETING_ALERT',
-          actionUrl: meeting.meetingUrl || '/meetings',
+          actionUrl: `/meetings?highlight=${meeting.id}`,
           urgent: true,
         });
 
         await prisma.reminder.create({
           data: {
             title: `15m Warning: ${meeting.title}`,
+            reminderType: 'PRE_MEETING_15M',
             remindAt: meeting.startedAt,
             status: 'SENT',
             sentAt: new Date(),
             userId: meeting.userId,
             meetingId: meeting.id,
+            orgId: meeting.orgId,
           },
         });
       }
@@ -143,100 +314,75 @@ export class SchedulerWorker {
   }
 
   /**
-   * 9:00 AM Morning Kickoff Notification (evaluated in each user's local timezone)
+   * ai_generated_code: Per-user configurable Morning Kickoff, EOD Wrap-Up, and Weekly Executive Digest dispatch respecting user timezone & workDays
    */
-  private static async checkDailyKickoff() {
+  private static async checkDailyBriefings() {
     const now = new Date();
     const users = await prisma.user.findMany({
       where: { isActive: true },
-      select: { id: true, timezone: true },
+      select: {
+        id: true,
+        timezone: true,
+        notificationPreference: true,
+        orgMemberships: {
+          where: { isActive: true },
+          select: { orgId: true },
+          take: 1,
+          orderBy: { joinedAt: 'asc' },
+        },
+      },
     });
 
     for (const u of users) {
       const local = getLocalTimeParts(now, u.timezone);
-      if (local.hour !== 9 || local.minute > 5) continue;
+      const pref = u.notificationPreference;
+      const workDays = pref?.workDays?.length ? pref.workDays : [1, 2, 3, 4, 5];
+      const primaryOrgId = u.orgMemberships[0]?.orgId || null;
+      const dateKey = `${local.year}-${String(local.month).padStart(2, '0')}-${String(local.day).padStart(2, '0')}`;
 
-      const since18Hours = new Date(now.getTime() - 18 * 60 * 60 * 1000);
-      const alreadySent = await prisma.appNotification.findFirst({
-        where: {
-          userId: u.id,
-          type: 'DAILY_KICKOFF',
-          createdAt: { gte: since18Hours },
-        },
-      });
+      const inQuietHours = Boolean(
+        pref?.quietHoursEnabled &&
+          isWithinQuietHours(u.timezone || 'UTC', pref.quietHoursStart || '22:00', pref.quietHoursEnd || '07:30')
+      );
 
-      if (!alreadySent) {
-        const endOfDayWindow = new Date(now.getTime() + 15 * 60 * 60 * 1000);
-        const [meetingCount, taskCount] = await Promise.all([
-          prisma.meeting.count({
-            where: {
-              userId: u.id,
-              status: 'SCHEDULED',
-              startedAt: { gte: now, lte: endOfDayWindow },
-            },
-          }),
-          prisma.task.count({
-            where: {
-              userId: u.id,
-              status: { in: ['INBOX', 'PLANNED', 'IN_PROGRESS'] },
-              OR: [
-                { priority: { in: ['URGENT', 'HIGH'] } },
-                { dueAt: { lte: endOfDayWindow } },
-              ],
-            },
-          }),
-        ]);
+      if (workDays.includes(local.dayOfWeek) && !inQuietHours) {
+        const morningTarget = parseScheduleHHMM(pref?.morningBriefTime, 9, 0);
+        if (isWithinScheduleWindow(local, morningTarget, 5)) {
+          await JobQueueService.enqueue({
+            orgId: primaryOrgId,
+            type: 'MORNING_BRIEFING',
+            payload: { userId: u.id, orgId: primaryOrgId, dateKey },
+            idempotencyKey: `morning_brief:${u.id}:${dateKey}`,
+          }).catch(() => {});
+        }
 
-        await NotificationsService.sendToUser(u.id, {
-          title: '☀️ Morning Leadership Kickoff',
-          body: `Good morning! You have ${meetingCount} meeting(s) and ${taskCount} high-priority tasks planned for today.`,
-          type: 'DAILY_KICKOFF',
-          actionUrl: '/dashboard',
-        });
+        const eodTarget = parseScheduleHHMM(pref?.eodSweepTime, 17, 0);
+        if (isWithinScheduleWindow(local, eodTarget, 5)) {
+          await JobQueueService.enqueue({
+            orgId: primaryOrgId,
+            type: 'EOD_WRAPUP',
+            payload: { userId: u.id, orgId: primaryOrgId, dateKey },
+            idempotencyKey: `eod_wrapup:${u.id}:${dateKey}`,
+          }).catch(() => {});
+        }
       }
-    }
-  }
 
-  /**
-   * 5:00 PM End-of-Day Follow-Up Sweep (evaluated in each user's local timezone)
-   */
-  private static async checkFollowUpSweep() {
-    const now = new Date();
-    const users = await prisma.user.findMany({
-      where: { isActive: true },
-      select: { id: true, timezone: true },
-    });
-
-    for (const u of users) {
-      const local = getLocalTimeParts(now, u.timezone);
-      if (local.hour !== 17 || local.minute > 5) continue;
-
-      const since18Hours = new Date(now.getTime() - 18 * 60 * 60 * 1000);
-      const alreadySent = await prisma.appNotification.findFirst({
-        where: {
-          userId: u.id,
-          type: 'FOLLOWUP_SWEEP',
-          createdAt: { gte: since18Hours },
-        },
-      });
-
-      if (!alreadySent) {
-        const endOfDayWindow = new Date(now.getTime() + 7 * 60 * 60 * 1000);
-        const pendingCount = await prisma.followUp.count({
-          where: {
-            userId: u.id,
-            status: 'OPEN',
-            nextFollowUpAt: { lte: endOfDayWindow },
-          },
-        });
-
-        if (pendingCount > 0) {
-          await NotificationsService.sendToUser(u.id, {
-            title: '🤝 EOD Follow-up Sweep',
-            body: `You have ${pendingCount} stakeholder follow-up(s) waiting for closure before wrap-up.`,
-            type: 'FOLLOWUP_SWEEP',
-            actionUrl: '/followups',
-          });
+      // ai_generated_code: Schedule weekly executive digest auto-publisher when enabled by user
+      if (pref?.weeklyDigestEnabled && primaryOrgId && !inQuietHours) {
+        const digestDay = pref.weeklyDigestDay ?? 5;
+        const digestTarget = parseScheduleHHMM(pref.weeklyDigestTime, 16, 0);
+        if (local.dayOfWeek === digestDay && isWithinScheduleWindow(local, digestTarget, 5)) {
+          await JobQueueService.enqueue({
+            orgId: primaryOrgId,
+            type: 'WEEKLY_DIGEST_PUBLISH',
+            payload: {
+              userId: u.id,
+              orgId: primaryOrgId,
+              audience: pref.weeklyDigestAudience || 'CTO',
+              dateKey,
+            },
+            idempotencyKey: `weekly_digest:${u.id}:${dateKey}`,
+          }).catch(() => {});
         }
       }
     }
@@ -252,35 +398,73 @@ export class SchedulerWorker {
         status: 'PENDING',
         remindAt: { lte: now },
       },
+      take: 100,
     });
 
     for (const r of pendingReminders) {
       await NotificationsService.sendToUser(r.userId, {
-        title: '⏰ Reminder Alert',
+        title: 'Reminder Alert',
         body: r.title,
         type: 'REMINDER',
-        actionUrl: r.taskId ? '/tasks' : (r.meetingId ? '/meetings' : '/dashboard'),
+        actionUrl: r.taskId ? '/tasks' : r.meetingId ? '/meetings' : '/dashboard',
         urgent: true,
       });
 
       await prisma.reminder.update({
         where: { id: r.id },
-        data: {
-          status: 'SENT',
-          sentAt: new Date(),
-        },
+        data: { status: 'SENT', sentAt: new Date() },
       });
     }
   }
 
-  private static lastIntegrationCheckAt = 0;
-
   private static async checkIntegrationsPeriodically() {
     const nowMs = Date.now();
-    // Run SLA scans, interrupted review recovery, and pull sync every 5 minutes
     if (nowMs - this.lastIntegrationCheckAt < 5 * 60 * 1000) return;
     this.lastIntegrationCheckAt = nowMs;
-    await PrReviewOrchestratorService.recoverInterruptedReviews().catch(() => {});
-    await IntegrationsService.runScheduledSync();
+
+    const slot = Math.floor(nowMs / (5 * 60 * 1000));
+    await JobQueueService.enqueue({
+      type: 'INTEGRATION_SYNC',
+      payload: { slot },
+      idempotencyKey: `integration_sync:${slot}`,
+    }).catch(() => {});
+
+    await JobQueueService.enqueue({
+      type: 'CALENDAR_OAUTH_SYNC',
+      payload: { slot },
+      idempotencyKey: `calendar_oauth_sync:${slot}`,
+    }).catch(() => {});
+  }
+
+  // ai_generated_code: Schedule daily org-scoped data retention purge jobs (runs once per 24h window)
+  private static async checkNightlyRetentionPurge() {
+    const nowMs = Date.now();
+    if (nowMs - this.lastRetentionCheckAt < 6 * 60 * 60 * 1000) return;
+    this.lastRetentionCheckAt = nowMs;
+
+    const todayKey = new Date().toISOString().slice(0, 10);
+    const orgs = await prisma.organization.findMany({ select: { id: true } });
+    for (const org of orgs) {
+      await JobQueueService.enqueue({
+        orgId: org.id,
+        type: 'RETENTION_PURGE',
+        payload: { orgId: org.id },
+        idempotencyKey: `retention_purge:${org.id}:${todayKey}`,
+      }).catch(() => {});
+    }
+  }
+
+  // ai_generated_code: Schedule periodic evaluation of Smart Delegation & Escalation SLA rules every 15 minutes
+  private static async checkAutomationRulesSweep() {
+    const nowMs = Date.now();
+    if (nowMs - this.lastAutomationSweepAt < 15 * 60 * 1000) return;
+    this.lastAutomationSweepAt = nowMs;
+
+    const slot = Math.floor(nowMs / (15 * 60 * 1000));
+    await JobQueueService.enqueue({
+      type: 'DELEGATION_RULES_SWEEP',
+      payload: { slot },
+      idempotencyKey: `delegation_sweep:${slot}`,
+    }).catch(() => {});
   }
 }

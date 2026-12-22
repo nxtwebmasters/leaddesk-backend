@@ -5,6 +5,23 @@ import { TokenService } from '../token.service';
 import { AuthService } from '../auth.service';
 import { sendSuccess, sendError } from '../../../common/response';
 import { env } from '../../../config/env';
+import { prisma } from '../../../common/prisma';
+import { AuditService } from '../../compliance/audit.service';
+
+async function auditMfa(userId: string, action: string) {
+  const membership = await prisma.orgMembership.findFirst({
+    where: { userId, isActive: true },
+    select: { orgId: true },
+  });
+  if (!membership) return;
+  await AuditService.logSafe({
+    orgId: membership.orgId,
+    userId,
+    action,
+    entityType: 'User',
+    entityId: userId,
+  });
+}
 
 const MFA_TRUST_COOKIE = 'mfaTrustToken';
 
@@ -130,6 +147,7 @@ export class MfaController {
 
     try {
       const result = await MfaService.confirmSetup(identity.userId, parsed.data.code);
+      await auditMfa(identity.userId, 'MFA_ENABLED');
 
       if (identity.isForcedEnrollment) {
         const session = await AuthService.completeMfaLogin(identity.userId);
@@ -267,6 +285,7 @@ export class MfaController {
         parsed.data.currentPassword,
         parsed.data.code
       );
+      await auditMfa(req.user.userId, 'MFA_DISABLED');
       res.clearCookie(MFA_TRUST_COOKIE, { path: '/' });
       return sendSuccess(res, result);
     } catch (err: any) {

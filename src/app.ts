@@ -1,9 +1,11 @@
 import express, { Application, Request, Response, NextFunction } from 'express';
+import crypto from 'crypto';
 import cors from 'cors';
 import helmet from 'helmet';
 import cookieParser from 'cookie-parser';
 import { env } from './config/env';
 import { sendError } from './common/response';
+import { createRateLimiter } from './common/middleware/rate-limit.middleware';
 import { healthRouter } from './modules/health/health.router';
 import { authRouter } from './modules/auth/auth.router';
 import { inboxRouter } from './modules/inbox/inbox.router';
@@ -26,6 +28,8 @@ import { engopsRouter } from './modules/engops/engops.router';
 import { complianceRouter } from './modules/compliance/compliance.router';
 import { aiDecisionRouter } from './modules/ai-decision/ai-decision.router';
 import { prReviewRouter } from './modules/pr-review/pr-review.router';
+import { jobsRouter } from './modules/jobs/jobs.router';
+import { leadAutomationRouter } from './modules/lead-automation/lead-automation.router';
 import { authenticateJwt } from './common/middleware/auth.middleware';
 import { requirePermission } from './common/middleware/tenant.middleware';
 import { MeetingsController } from './modules/meetings/meetings.controller';
@@ -36,17 +40,55 @@ export function createApp(): Application {
 
   // Security & Core Middleware
   app.use(helmet());
+
+  // ai_generated_code: Attach X-Request-Id correlation header and emit structured JSON request logs
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    const requestId = (req.headers['x-request-id'] as string) || crypto.randomUUID();
+    (req as any).requestId = requestId;
+    res.setHeader('X-Request-Id', requestId);
+    const startMs = Date.now();
+    res.on('finish', () => {
+      if (req.path === '/api/v1/health' || req.path === '/api/v1/health/ready') return;
+      if (res.statusCode >= 400 || env.NODE_ENV === 'production') {
+        console.log(
+          JSON.stringify({
+            level: res.statusCode >= 500 ? 'error' : res.statusCode >= 400 ? 'warn' : 'info',
+            requestId,
+            method: req.method,
+            path: req.path,
+            statusCode: res.statusCode,
+            durationMs: Date.now() - startMs,
+            orgId: req.orgId || null,
+            userId: req.user?.userId || null,
+          })
+        );
+      }
+    });
+    next();
+  });
+
+  // ai_generated_code: Restrict extension CORS origins via explicit ALLOWED_EXTENSION_IDS allowlist in production
+  const allowedOrigins = env.CORS_ORIGIN.split(',').map((o) => o.trim()).filter(Boolean);
+  const allowedExtIds = new Set(
+    (env.ALLOWED_EXTENSION_IDS || '')
+      .split(',')
+      .map((id) => id.trim().toLowerCase())
+      .filter(Boolean)
+  );
+
   app.use(
     cors({
       origin: (origin, callback) => {
         if (!origin) return callback(null, true);
-        if (
-          origin === env.CORS_ORIGIN ||
-          origin.startsWith('chrome-extension://') ||
-          origin.startsWith('extension://') ||
-          origin.startsWith('moz-extension://')
-        ) {
+        if (allowedOrigins.includes(origin)) {
           return callback(null, true);
+        }
+        const extMatch = origin.match(/^(?:chrome-extension|moz-extension|extension):\/\/([^/]+)$/i);
+        if (extMatch) {
+          const extId = extMatch[1].toLowerCase();
+          if (allowedExtIds.size > 0 ? allowedExtIds.has(extId) : env.NODE_ENV !== 'production') {
+            return callback(null, true);
+          }
         }
         return callback(new Error('Not allowed by CORS'));
       },
@@ -75,6 +117,31 @@ export function createApp(): Application {
   // RFC 7644 SCIM 2.0 Identity Management Routes
   app.use('/scim/v2', scimRouter);
 
+  // ai_generated_code: Multi-replica PostgreSQL-backed rate limiters protecting auth, AI, webhooks, and general API
+  const globalApiLimiter = createRateLimiter({ name: 'api-global', maxRequests: 300, windowMs: 60_000 });
+  const authLimiter = createRateLimiter({
+    name: 'auth',
+    maxRequests: 30,
+    windowMs: 60_000,
+    keyGenerator: (req) => req.ip || 'unknown',
+  });
+  const aiLimiter = createRateLimiter({ name: 'ai', maxRequests: 40, windowMs: 60_000 });
+  const webhookLimiter = createRateLimiter({
+    name: 'webhooks',
+    maxRequests: 120,
+    windowMs: 60_000,
+    keyGenerator: (req) => `${req.params?.integrationId || req.ip || 'unknown'}`,
+  });
+
+  app.use('/api/v1', globalApiLimiter);
+  app.use('/api/v1/auth/login', authLimiter);
+  app.use('/api/v1/auth/register', authLimiter);
+  app.use('/api/v1/auth/forgot-password', authLimiter);
+  app.use('/api/v1/auth/mfa', authLimiter);
+  app.use('/api/v1/integrations/webhooks', webhookLimiter);
+  app.use('/api/v1/engops/webhooks', webhookLimiter);
+  app.use('/api/v1/pr-reviews/webhooks', webhookLimiter);
+
   // Base API v1 Routes
   app.use('/api/v1/health', healthRouter);
   app.use('/api/v1/auth', authRouter);
@@ -96,8 +163,10 @@ export function createApp(): Application {
   app.use('/api/v1/intake', intakeRouter);
   app.use('/api/v1/engops', engopsRouter);
   app.use('/api/v1/compliance', complianceRouter);
-  app.use('/api/v1/ai', aiDecisionRouter);
+  app.use('/api/v1/ai', aiLimiter, aiDecisionRouter);
   app.use('/api/v1/pr-reviews', prReviewRouter);
+  app.use('/api/v1/jobs', jobsRouter);
+  app.use('/api/v1', leadAutomationRouter);
 
   // 404 Handler
   app.use((req: Request, res: Response) => {

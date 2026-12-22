@@ -10,3 +10,5 @@ reportsRouter.use(authenticateJwt, requirePermission('reports:view'));
 // GET /api/v1/reports/weekly?startDate=...&endDate=...
 reportsRouter.get('/weekly', ReportsController.getWeeklyDigest);
 reportsRouter.post('/weekly/email', ReportsController.emailWeeklyDigest);
+reportsRouter.post('/weekly/publish', ReportsController.publishWeeklyDigest);
+reportsRouter.get('/weekly/export', ReportsController.exportWeeklyDigest);

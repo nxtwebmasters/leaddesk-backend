@@ -16,7 +16,13 @@ export async function authenticateJwt(req: Request, res: Response, next: NextFun
       const hash = crypto.createHash('sha256').update(rawExtToken.trim()).digest('hex');
       const user = await prisma.user.findUnique({
         where: { extensionTokenHash: hash },
-        select: { id: true, email: true, isActive: true },
+        select: {
+          id: true,
+          email: true,
+          isActive: true,
+          extensionTokenExpiresAt: true,
+          extensionTokenScopes: true,
+        },
       });
 
       if (!user || !user.isActive) {
@@ -24,6 +30,30 @@ export async function authenticateJwt(req: Request, res: Response, next: NextFun
         return;
       }
 
+      // ai_generated_code: Enforce extension token expiration and allowed route scopes
+      if (user.extensionTokenExpiresAt && user.extensionTokenExpiresAt < new Date()) {
+        sendError(res, 'TOKEN_EXPIRED', 'Extension token has expired. Please regenerate it in Settings.', 401);
+        return;
+      }
+
+      const scopes = user.extensionTokenScopes?.length
+        ? user.extensionTokenScopes
+        : ['capture:write', 'meetings:write', 'tasks:read'];
+      const fullPath = `${req.baseUrl}${req.path}`;
+      const isAllowedForExtension =
+        fullPath.startsWith('/api/v1/inbox') ||
+        fullPath.startsWith('/api/v1/meetings') ||
+        fullPath.startsWith('/api/v1/tasks') ||
+        fullPath.startsWith('/api/v1/notes') ||
+        fullPath.startsWith('/api/v1/auth/me') ||
+        fullPath.startsWith('/api/v1/orgs');
+
+      if (!isAllowedForExtension) {
+        sendError(res, 'FORBIDDEN', 'Extension tokens are restricted to capture, meetings, tasks, and notes endpoints.', 403);
+        return;
+      }
+
+      (req as any).extensionScopes = scopes;
       req.user = { userId: user.id, email: user.email };
       next();
       return;

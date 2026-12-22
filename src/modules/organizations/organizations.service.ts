@@ -1,6 +1,8 @@
 import crypto from 'crypto';
+import dns from 'dns/promises';
 import { prisma } from '../../common/prisma';
 import { OrgRole } from '@prisma/client';
+import { AuditService } from '../compliance/audit.service';
 import {
   CreateOrgInput,
   UpdateOrgInput,
@@ -277,6 +279,15 @@ export class OrganizationsService {
       invitedById,
     });
 
+    await AuditService.logSafe({
+      orgId,
+      userId: invitedById,
+      action: 'INVITE_SENT',
+      entityType: 'OrgInvitation',
+      entityId: invitation.id,
+      payload: { email: input.email, role: input.role },
+    });
+
     return {
       ...invitation,
       emailSent: emailResult.sent,
@@ -469,7 +480,7 @@ export class OrganizationsService {
           )
         : undefined;
 
-    return prisma.orgMembership.update({
+    const updatedMember = await prisma.orgMembership.update({
       where: { id: membershipId },
       data: {
         ...(input.role ? { role: input.role } : {}),
@@ -489,6 +500,14 @@ export class OrganizationsService {
         },
       },
     });
+    await AuditService.logSafe({
+      orgId,
+      action: 'MEMBER_ROLE_CHANGED',
+      entityType: 'OrgMembership',
+      entityId: membershipId,
+      payload: { role: input.role, title: input.title },
+    });
+    return updatedMember;
   }
 
   static async getRbacMatrix(orgId: string) {
@@ -558,6 +577,14 @@ export class OrganizationsService {
       },
     });
 
+    await AuditService.logSafe({
+      orgId,
+      action: 'ROLE_POLICY_UPDATED',
+      entityType: 'OrgRolePolicy',
+      entityId: saved.id,
+      payload: { role, permissions: saved.permissions },
+    });
+
     return {
       role: saved.role,
       displayName: saved.displayName,
@@ -606,9 +633,17 @@ export class OrganizationsService {
       }
     }
 
-    return prisma.orgMembership.delete({
+    const removed = await prisma.orgMembership.delete({
       where: { id: membershipId },
     });
+    await AuditService.logSafe({
+      orgId,
+      action: 'MEMBER_REMOVED',
+      entityType: 'OrgMembership',
+      entityId: membershipId,
+      payload: { userId: membership.userId },
+    });
+    return removed;
   }
 
   static async getHierarchyTree(orgId: string) {
@@ -684,6 +719,8 @@ export class OrganizationsService {
         name: true,
         slug: true,
         domain: true,
+        domainVerifiedAt: true,
+        domainVerificationToken: true,
         ssoEnabled: true,
         ssoProvider: true,
         ssoEntityId: true,
@@ -713,7 +750,17 @@ export class OrganizationsService {
   }
 
   static async updateSsoConfig(orgId: string, input: any) {
-    return prisma.organization.update({
+    const current = await prisma.organization.findUnique({
+      where: { id: orgId },
+      select: { domainVerifiedAt: true },
+    });
+    if (!current) throw new Error('Organization not found');
+    // ai_generated_code: SSO lockout is only permitted after DNS domain verification
+    if (input.enforceSso && !current.domainVerifiedAt) {
+      throw new Error('Verify the organization domain via DNS TXT before enforcing SSO.');
+    }
+
+    const updated = await prisma.organization.update({
       where: { id: orgId },
       data: {
         ssoEnabled: input.ssoEnabled ?? false,
@@ -743,6 +790,75 @@ export class OrganizationsService {
         allowedDomains: true,
       },
     });
+
+    await AuditService.logSafe({
+      orgId,
+      action: 'SSO_CONFIG_UPDATED',
+      entityType: 'Organization',
+      entityId: orgId,
+      payload: { ssoEnabled: updated.ssoEnabled, enforceSso: updated.enforceSso, ssoProvider: updated.ssoProvider },
+    });
+    return updated;
+  }
+
+  // ai_generated_code: Issue or rotate a DNS TXT verification token for the organization primary domain
+  static async startDomainVerification(orgId: string, domainInput?: string) {
+    const org = await prisma.organization.findUnique({ where: { id: orgId } });
+    if (!org) throw new Error('Organization not found');
+    const domain = (domainInput || org.domain || '').trim().toLowerCase();
+    if (!domain || !/^[a-z0-9.-]+\.[a-z]{2,}$/i.test(domain)) {
+      throw new Error('Provide a valid corporate domain such as acme.com');
+    }
+    const token = org.domainVerificationToken || `nxtwork-verify=${crypto.randomBytes(16).toString('hex')}`;
+    const updated = await prisma.organization.update({
+      where: { id: orgId },
+      data: {
+        domain,
+        domainVerificationToken: token,
+        domainVerifiedAt: org.domain === domain ? org.domainVerifiedAt : null,
+      },
+      select: { id: true, domain: true, domainVerificationToken: true, domainVerifiedAt: true },
+    });
+    return {
+      ...updated,
+      dnsRecordName: domain,
+      dnsRecordType: 'TXT',
+      dnsRecordValue: token,
+    };
+  }
+
+  // ai_generated_code: Confirm DNS TXT record matches the issued domain verification token
+  static async verifyDomainDns(orgId: string) {
+    const org = await prisma.organization.findUnique({
+      where: { id: orgId },
+      select: { id: true, domain: true, domainVerificationToken: true },
+    });
+    if (!org?.domain || !org.domainVerificationToken) {
+      throw new Error('Start domain verification first and publish the TXT record.');
+    }
+    let records: string[][] = [];
+    try {
+      records = await dns.resolveTxt(org.domain);
+    } catch {
+      throw new Error(`No TXT records found for ${org.domain}. Publish ${org.domainVerificationToken} and retry.`);
+    }
+    const flat = records.map((parts) => parts.join('')).map((v) => v.trim());
+    if (!flat.includes(org.domainVerificationToken)) {
+      throw new Error(`TXT record for ${org.domain} does not match the issued verification token.`);
+    }
+    const updated = await prisma.organization.update({
+      where: { id: orgId },
+      data: { domainVerifiedAt: new Date() },
+      select: { id: true, domain: true, domainVerifiedAt: true },
+    });
+    await AuditService.logSafe({
+      orgId,
+      action: 'DOMAIN_VERIFIED',
+      entityType: 'Organization',
+      entityId: orgId,
+      payload: { domain: org.domain },
+    });
+    return updated;
   }
 
   static async generateScimToken(orgId: string) {

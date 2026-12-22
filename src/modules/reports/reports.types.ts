@@ -65,4 +65,8 @@ export interface WeeklyDigestData {
   activeBlockersAndFollowUps: DigestFollowUpItem[];
   upcomingTasks: DigestTaskItem[];
   markdown: string;
+  pullRequests?: { merged: any[]; stalled: any[] };
+  incidents?: any[];
+  okrs?: any[];
+  dora?: any;
 }

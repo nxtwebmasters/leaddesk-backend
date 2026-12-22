@@ -22,9 +22,14 @@ import {
   updateProfileSchema,
 } from './intake.types';
 
+// ai_generated_code: Read verified req.orgId populated by tenantContext instead of raw client header
 function orgOf(req: Request): string {
-  const orgId = req.headers['x-org-id'] as string;
-  if (!orgId) throw new Error('Missing x-org-id header');
+  const orgId = req.orgId;
+  if (!orgId) {
+    const err: any = new Error('Active organization context is required.');
+    err.status = 403;
+    throw err;
+  }
   return orgId;
 }
 
@@ -33,7 +38,9 @@ function metaOf(req: Request) {
 }
 
 function fail(res: Response, err: any, status = 400) {
-  return sendError(res, status === 404 ? 'NOT_FOUND' : 'BAD_REQUEST', err?.message || 'Request failed', status);
+  const codeStatus = err?.status || status;
+  const code = codeStatus === 404 ? 'NOT_FOUND' : codeStatus === 403 ? 'FORBIDDEN' : 'BAD_REQUEST';
+  return sendError(res, code, err?.message || 'Request failed', codeStatus);
 }
 
 function invalid(res: Response, error: { errors: Array<{ message: string }> }) {

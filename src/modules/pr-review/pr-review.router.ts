@@ -1,33 +1,67 @@
+import crypto from 'crypto';
 import { NextFunction, Request, Response, Router } from 'express';
 import { authenticateJwt } from '../../common/middleware/auth.middleware';
 import { requirePermission } from '../../common/middleware/tenant.middleware';
-import { sendError } from '../../common/response';
+import { sendError, sendSuccess } from '../../common/response';
+import { prisma } from '../../common/prisma';
 import { PrReviewController } from './pr-review.controller';
-import { SlidingWindowRateLimiter } from './pr-review-utils';
+import { createRateLimiter } from '../../common/middleware/rate-limit.middleware';
+import { DeterministicSastService } from './deterministic-sast.service';
 
 export const prReviewRouter = Router();
 
-const startReviewLimiter = new SlidingWindowRateLimiter(12, 60_000);
-const publishReviewLimiter = new SlidingWindowRateLimiter(20, 60_000);
+const startReviewLimiter = createRateLimiter({ name: 'pr-review-start', maxRequests: 12, windowMs: 60_000 });
+const publishReviewLimiter = createRateLimiter({ name: 'pr-review-publish', maxRequests: 20, windowMs: 60_000 });
 
-function applyRateLimit(limiter: SlidingWindowRateLimiter, scopeName: string) {
+function applyRateLimit(limiter: ReturnType<typeof createRateLimiter>) {
   return (req: Request, res: Response, next: NextFunction): void => {
-    const orgId = req.orgId || (req.headers['x-org-id'] as string) || 'anon-org';
-    const userId = req.user?.userId || req.ip || 'anon-user';
-    const result = limiter.check(`${scopeName}:${orgId}:${userId}`);
-    if (!result.allowed) {
-      res.setHeader('Retry-After', String(result.retryAfterSeconds));
-      sendError(
-        res,
-        'RATE_LIMITED',
-        `Too many ${scopeName} requests. Retry in ${result.retryAfterSeconds}s.`,
-        429
-      );
+    const orgId = req.orgId;
+    if (!orgId) {
+      sendError(res, 'FORBIDDEN', 'Active organization context is required.', 403);
       return;
     }
-    next();
+    void limiter(req, res, next);
   };
 }
+
+function secretsMatch(provided: string, expected: string): boolean {
+  const a = Buffer.from(provided);
+  const b = Buffer.from(expected);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+// ai_generated_code: Optional CI SARIF/ESLint/Semgrep report ingestion authenticated by the integration webhook secret
+prReviewRouter.post('/webhooks/sarif/:integrationId', async (req: Request, res: Response) => {
+  try {
+    const integration = await prisma.integration.findUnique({ where: { id: req.params.integrationId } });
+    if (!integration) return sendError(res, 'NOT_FOUND', 'Integration not found', 404);
+    const provided = String(req.headers['x-webhook-secret'] || req.headers['x-leaddesk-signature'] || '');
+    if (!integration.webhookSecret || !secretsMatch(provided, integration.webhookSecret)) {
+      return sendError(res, 'UNAUTHORIZED', 'Invalid webhook secret', 401);
+    }
+    const sarif = req.body?.sarif || req.body;
+    const facts = DeterministicSastService.parseSarif(sarif);
+    const event = await prisma.integrationEvent.create({
+      data: {
+        orgId: integration.orgId,
+        integrationId: integration.id,
+        provider: integration.provider,
+        eventType: 'SARIF_REPORT',
+        payload: {
+          repository: req.body?.repository || null,
+          prNumber: req.body?.prNumber || null,
+          sarif,
+          factCount: facts.length,
+        },
+        status: 'PROCESSED',
+        processedAt: new Date(),
+      },
+    });
+    return sendSuccess(res, { eventId: event.id, factCount: facts.length });
+  } catch (err: any) {
+    return sendError(res, 'BAD_REQUEST', err.message || 'SARIF ingestion failed', 400);
+  }
+});
 
 prReviewRouter.use(authenticateJwt, requirePermission('integrations:manage'));
 
@@ -46,7 +80,7 @@ prReviewRouter.post('/knowledge/sync-repo', PrReviewController.syncRepoKnowledge
 prReviewRouter.get('/by-pr/:pullRequestWatchId', PrReviewController.getByPullRequest);
 prReviewRouter.post(
   '/by-pr/:pullRequestWatchId/start',
-  applyRateLimit(startReviewLimiter, 'start-review'),
+  applyRateLimit(startReviewLimiter),
   PrReviewController.startReviewForPr
 );
 
@@ -66,7 +100,7 @@ prReviewRouter.post('/:sessionId/jira', PrReviewController.linkJira);
 // Manual single-agent execution (bypasses automatic iteration token budget)
 prReviewRouter.post(
   '/:sessionId/agents/:agentName/run',
-  applyRateLimit(startReviewLimiter, 'run-agent'),
+  applyRateLimit(startReviewLimiter),
   PrReviewController.runSingleAgent
 );
 
@@ -79,6 +113,6 @@ prReviewRouter.post('/:sessionId/draft', PrReviewController.saveDraft);
 prReviewRouter.post('/:sessionId/cancel', PrReviewController.cancelReview);
 prReviewRouter.post(
   '/:sessionId/publish',
-  applyRateLimit(publishReviewLimiter, 'publish-review'),
+  applyRateLimit(publishReviewLimiter),
   PrReviewController.publishDecision
 );

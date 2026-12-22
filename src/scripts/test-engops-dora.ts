@@ -146,7 +146,7 @@ async function runTest() {
   console.log('    ✅ Objective Created:', { id: objective.id, title: objective.title, level: objective.level, progressPercent: objective.progressPercent });
 
   // Add Key Results
-  const kr1 = await OkrService.createKeyResult(objective.id, {
+  const kr1 = await OkrService.createKeyResult(org.id, objective.id, {
     title: 'Reduce MTTR to under 1.0 hour across all services',
     currentValue: 0,
     targetValue: 1,
@@ -155,7 +155,7 @@ async function runTest() {
   });
   console.log('    ✅ Key Result 1 Added:', { id: kr1.id, title: kr1.title, target: kr1.targetValue });
 
-  const kr2 = await OkrService.createKeyResult(objective.id, {
+  const kr2 = await OkrService.createKeyResult(org.id, objective.id, {
     title: 'Increase deployment frequency to >= 5 production releases per week',
     currentValue: 0,
     targetValue: 5,
@@ -166,7 +166,7 @@ async function runTest() {
 
   // Update Key Result progress and verify parent progress rollup
   console.log('\n[8] Updating Key Result progress & checking automatic Objective progress rollup...');
-  const updatedKr1 = await OkrService.updateKeyResult(kr1.id, {
+  const updatedKr1 = await OkrService.updateKeyResult(org.id, kr1.id, {
     currentValue: 0.5, // 50%
   });
   console.log(`    KR1 updated: current = ${updatedKr1.currentValue}/${updatedKr1.targetValue} (50% complete)`);
@@ -177,7 +177,7 @@ async function runTest() {
     throw new Error(`Expected Objective progress 25%, got ${updatedObj1?.progressPercent}`);
   }
 
-  const updatedKr2 = await OkrService.updateKeyResult(kr2.id, {
+  const updatedKr2 = await OkrService.updateKeyResult(org.id, kr2.id, {
     currentValue: 5, // 100%
   });
   console.log(`    KR2 updated: current = ${updatedKr2.currentValue}/${updatedKr2.targetValue} (100% complete)`);

@@ -41,6 +41,7 @@ export class QbrGeneratorService {
         : 0;
 
     const criticalIncidents = incidents.filter((i) => i.severity === 'SEV1_CRITICAL' || i.severity === 'SEV2_HIGH');
+    const evidenceCount = await prisma.memberEvidenceEntry.count({ where: { orgId } }).catch(() => 0);
 
     // Strategic Priorities Formulation
     const strategicPriorities = [
@@ -60,7 +61,7 @@ export class QbrGeneratorService {
     let executiveSummary = `# ${title}\n\n`;
     executiveSummary += `## Executive Summary & Scorecard\n`;
     executiveSummary += `During **${quarter}**, engineering velocity and operational stability achieved an overall **DORA ${dora.overallTier} Performance Tier**. `;
-    executiveSummary += `The engineering organization delivered **${completedOkrs.length} of ${okrs.length}** planned strategic OKRs (${avgOkrProgress}% average completion rate) while sustaining an average developer sentiment score of **${devex.averageScore}/5.0**.\n\n`;
+    executiveSummary += `The engineering organization delivered **${completedOkrs.length} of ${okrs.length}** planned strategic OKRs (${avgOkrProgress}% average completion rate) while sustaining an average developer sentiment score of **${devex.averageScore}/5.0**. Career journal captured **${evidenceCount}** evidence entries.\n\n`;
 
     executiveSummary += `### 1. DORA 4 Throughput & Reliability Pillars (90-Day Rolling Window)\n`;
     executiveSummary += `| DORA Metric | Performance | Google DORA Tier | Benchmark Target |\n`;

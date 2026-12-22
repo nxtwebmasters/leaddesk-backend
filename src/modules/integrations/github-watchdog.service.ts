@@ -10,7 +10,7 @@ import { PrFollowUpLifecycleService } from './pr-followup-lifecycle.service';
 
 function revealSecretSafe(raw?: string | null): string | null {
   if (!raw) return null;
-  if (raw.split(':').length === 3) {
+  if (raw.startsWith('v1:') || raw.split(':').length === 3) {
     try {
       return decryptSensitiveValue(raw);
     } catch {

@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import { prisma } from '../../common/prisma';
 import { orgFilter } from '../../common/utils/org-scope';
+import { safeFetch } from '../../common/security/ssrf';
 import {
   CalendarEventsQuery,
   CreateCalendarEventInput,
@@ -290,9 +291,12 @@ export class CalendarService {
       throw new Error('Please provide an external iCal (.ics) feed URL to sync.');
     }
 
-    const res = await fetch(icsUrl, {
-      headers: { Accept: 'text/calendar, text/plain' },
-    });
+    // ai_generated_code: Fetch external ICS feed through SSRF-protected safeFetch with timeout and size limit
+    const res = await safeFetch(
+      icsUrl,
+      { headers: { Accept: 'text/calendar, text/plain' } },
+      { timeoutMs: 15000, maxBytes: 5 * 1024 * 1024 }
+    );
     if (!res.ok) {
       throw new Error(`Failed to fetch external .ics feed (HTTP ${res.status})`);
     }

@@ -111,4 +111,5 @@ export const testAiConfigSchema = z.object({
 
 export const dailyCoachSchema = z.object({
   focusGoal: z.string().trim().max(300).optional(),
+  regenerate: z.boolean().optional(),
 });

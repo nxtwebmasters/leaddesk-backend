@@ -37,6 +37,9 @@ jobs:
       - name: Build TypeScript application
         run: npm run build
 
+      - name: Run backend unit tests
+        run: npm test
+
       - name: Build Prisma runtime scripts
         run: |
           npx tsc prisma/seed.ts prisma/backfill-tenants.ts prisma/backfill-ai-provider-defaults.ts prisma/backfill-pr-followup-links.ts \

@@ -23,7 +23,10 @@ export const MODEL_CATALOG: Record<string, ModelPricing> = {
   // Groq
   'llama-3.3-70b-versatile': { provider: 'GROQ', inPer1M: 0.59, outPer1M: 0.79, contextTokens: 128000, verified: true },
   'llama-3.1-8b-instant': { provider: 'GROQ', inPer1M: 0.05, outPer1M: 0.08, contextTokens: 128000, verified: true },
-  // Gemini: prices carried over from the previous keyword heuristic; NOT verified against Google's price list
+  // ai_generated_code: Verified Google Gemini 2.5 API model IDs & pricing (legacy 3.x aliases retained for backwards compatibility)
+  'gemini-2.5-flash-lite': { provider: 'GEMINI', inPer1M: 0.1, outPer1M: 0.4, contextTokens: 1000000, verified: true },
+  'gemini-2.5-flash': { provider: 'GEMINI', inPer1M: 0.3, outPer1M: 2.5, contextTokens: 1000000, verified: true },
+  'gemini-2.5-pro': { provider: 'GEMINI', inPer1M: 1.25, outPer1M: 10, contextTokens: 1000000, verified: true },
   'gemini-3.5-flash-lite': { provider: 'GEMINI', inPer1M: 0.15, outPer1M: 0.6, contextTokens: 1000000, verified: false },
   'gemini-3.5-flash': { provider: 'GEMINI', inPer1M: 0.35, outPer1M: 1.05, contextTokens: 1000000, verified: false },
   'gemini-3.8-flash': { provider: 'GEMINI', inPer1M: 0.35, outPer1M: 1.05, contextTokens: 1000000, verified: false },

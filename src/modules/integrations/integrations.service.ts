@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import { prisma } from '../../common/prisma';
 import { encryptSensitiveValue, decryptSensitiveValue } from '../../common/crypto';
+import { safeFetch } from '../../common/security/ssrf';
 import {
   CreateIntegrationInput,
   UpdateIntegrationInput,
@@ -13,6 +14,7 @@ import { JiraLinearSyncService } from './jira-linear-sync.service';
 import { SlackTeamsService } from './slack-teams.service';
 import { IntakeIngestService, canIngest } from '../intake/intake-ingest.service';
 import { IntakeStatusSyncService } from '../intake/intake-status-sync.service';
+import { AuditService } from '../compliance/audit.service';
 import { buildConnectorContext, connectorFetch } from '../intake/connectors/connector.utils';
 import { getSourceConnector } from '../intake/connectors';
 import { readServerInfo } from '../intake/connectors/jira/jira-client';
@@ -20,7 +22,7 @@ import { testOpsToolConnection } from '../intake/connectors/opstool.connector';
 
 function revealSecretSafe(raw?: string | null): string | null {
   if (!raw) return null;
-  if (raw.split(':').length === 3) {
+  if (raw.startsWith('v1:') || raw.split(':').length === 3) {
     try {
       return decryptSensitiveValue(raw);
     } catch {
@@ -31,10 +33,12 @@ function revealSecretSafe(raw?: string | null): string | null {
 }
 
 function sanitizeIntegration(item: any, hostUrl: string) {
-  const { apiKey, ...rest } = item;
+  const { apiKey, webhookSecret, ...rest } = item;
   return {
     ...rest,
     hasApiKey: !!apiKey,
+    // ai_generated_code: Reveal stored inbound webhook secrets so admins can copy them into third-party webhook settings
+    webhookSecret: revealSecretSafe(webhookSecret),
     webhookUrl: `${hostUrl}/api/v1/integrations/webhooks/${item.provider.toLowerCase()}/${item.id}`,
   };
 }
@@ -51,7 +55,8 @@ function verifyHmacHex(rawBody: string | Buffer, sigHex: string, secret: string)
 
 async function fetchExternal(url: string, init: RequestInit, providerLabel: string): Promise<globalThis.Response> {
   try {
-    return await fetch(url, init);
+    // ai_generated_code: Enforce SSRF checks and timeout on all external integration HTTP requests
+    return await safeFetch(url, init, { timeoutMs: 20000 });
   } catch (err: any) {
     const cause = err?.cause;
     const detailParts = [cause?.code, cause?.message].filter(Boolean);
@@ -130,6 +135,13 @@ export class IntegrationsService {
       },
     });
 
+    await AuditService.logSafe({
+      orgId,
+      action: 'INTEGRATION_CREATED',
+      entityType: 'Integration',
+      entityId: integration.id,
+      payload: { provider: integration.provider, name: integration.name },
+    });
     return sanitizeIntegration(integration, hostUrl);
   }
 
@@ -166,6 +178,13 @@ export class IntegrationsService {
       },
     });
 
+    await AuditService.logSafe({
+      orgId,
+      action: 'INTEGRATION_UPDATED',
+      entityType: 'Integration',
+      entityId: updated.id,
+      payload: { provider: updated.provider, name: updated.name },
+    });
     return sanitizeIntegration(updated, hostUrl);
   }
 
@@ -176,7 +195,15 @@ export class IntegrationsService {
     const existing = await prisma.integration.findFirst({ where: { id, orgId } });
     if (!existing) throw new Error('Integration not found');
 
-    return prisma.integration.delete({ where: { id } });
+    const deleted = await prisma.integration.delete({ where: { id } });
+    await AuditService.logSafe({
+      orgId,
+      action: 'INTEGRATION_DELETED',
+      entityType: 'Integration',
+      entityId: id,
+      payload: { provider: existing.provider, name: existing.name },
+    });
+    return deleted;
   }
 
   /**
@@ -375,6 +402,112 @@ export class IntegrationsService {
   }
 
   /**
+   * ai_generated_code: Mandatory cryptographic signature & replay check for all external inbound webhooks
+   */
+  public static verifyInboundWebhookAuth(
+    provider: string,
+    secret: string | null,
+    headers: any,
+    rawBytes: string | Buffer
+  ): void {
+    if (!secret) {
+      throw new Error(`WEBHOOK_AUTH_FAILED: Webhook secret is not configured for ${provider} integration`);
+    }
+
+    const timingSafeEqualString = (a: string, b: string): boolean => {
+      const bufA = Buffer.from(a, 'utf8');
+      const bufB = Buffer.from(b, 'utf8');
+      return bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB);
+    };
+
+    switch (provider) {
+      case 'GITHUB': {
+        const sig = headers['x-hub-signature-256'];
+        if (!sig || !verifyHmacHex(rawBytes, String(sig), secret)) {
+          throw new Error('WEBHOOK_AUTH_FAILED: Missing or invalid X-Hub-Signature-256 on GitHub webhook');
+        }
+        return;
+      }
+      case 'BITBUCKET': {
+        const sig = headers['x-hub-signature'] || headers['x-hub-signature-256'];
+        if (!sig || !verifyHmacHex(rawBytes, String(sig), secret)) {
+          throw new Error('WEBHOOK_AUTH_FAILED: Missing or invalid X-Hub-Signature on Bitbucket webhook');
+        }
+        return;
+      }
+      case 'GITLAB': {
+        const token = headers['x-gitlab-token'];
+        if (!token || !timingSafeEqualString(String(token), secret)) {
+          throw new Error('WEBHOOK_AUTH_FAILED: Missing or invalid X-Gitlab-Token header');
+        }
+        return;
+      }
+      case 'LINEAR': {
+        const sig = headers['linear-signature'];
+        if (!sig || !verifyHmacHex(rawBytes, String(sig), secret)) {
+          throw new Error('WEBHOOK_AUTH_FAILED: Missing or invalid Linear-Signature HMAC');
+        }
+        return;
+      }
+      case 'SLACK': {
+        const sig = headers['x-slack-signature'];
+        const tsRaw = headers['x-slack-request-timestamp'];
+        if (!sig || !tsRaw) {
+          throw new Error('WEBHOOK_AUTH_FAILED: Missing Slack signature or timestamp headers');
+        }
+        // ai_generated_code: Reject Slack webhook replays older than 5 minutes
+        const tsSeconds = Number(tsRaw);
+        const nowSeconds = Math.floor(Date.now() / 1000);
+        if (!Number.isFinite(tsSeconds) || Math.abs(nowSeconds - tsSeconds) > 300) {
+          throw new Error('WEBHOOK_AUTH_FAILED: Slack webhook timestamp outside 5-minute replay window');
+        }
+        const bodyStr = typeof rawBytes === 'string' ? rawBytes : rawBytes.toString('utf8');
+        const basestring = `v0:${tsRaw}:${bodyStr}`;
+        const expected = `v0=${crypto.createHmac('sha256', secret).update(basestring).digest('hex')}`;
+        if (!timingSafeEqualString(String(sig), expected)) {
+          throw new Error('WEBHOOK_AUTH_FAILED: Invalid Slack v0 request signature');
+        }
+        return;
+      }
+      case 'JIRA': {
+        const hmac = headers['x-hub-signature'] || headers['x-leaddesk-signature'];
+        if (hmac && verifyHmacHex(rawBytes, String(hmac), secret)) return;
+        const plain = headers['x-webhook-secret'];
+        if (plain && timingSafeEqualString(String(plain), secret)) return;
+        throw new Error('WEBHOOK_AUTH_FAILED: Missing or invalid Jira webhook signature (X-Hub-Signature, X-LeadDesk-Signature, or X-Webhook-Secret)');
+      }
+      case 'TEAMS': {
+        const authHeader = String(headers['authorization'] || '');
+        if (authHeader.startsWith('HMAC ')) {
+          const provided = authHeader.slice(5).trim();
+          const expected = crypto.createHmac('sha256', Buffer.from(secret, 'base64')).update(rawBytes).digest('base64');
+          if (timingSafeEqualString(provided, expected)) return;
+        }
+        const hmac = headers['x-leaddesk-signature'];
+        if (hmac && verifyHmacHex(rawBytes, String(hmac), secret)) return;
+        const plain = headers['x-webhook-secret'];
+        if (plain && timingSafeEqualString(String(plain), secret)) return;
+        throw new Error('WEBHOOK_AUTH_FAILED: Missing or invalid Microsoft Teams HMAC signature');
+      }
+      case 'GENERIC_REST':
+      case 'CLICKUP':
+      case 'OPSTOOL': {
+        try {
+          this.verifyIntakeWebhookAuth(provider, secret, headers, rawBytes);
+          return;
+        } catch (err: any) {
+          throw new Error(`WEBHOOK_AUTH_FAILED: ${err?.message || 'Invalid intake webhook signature'}`);
+        }
+      }
+      default: {
+        const hmac = headers['x-leaddesk-signature'];
+        if (hmac && verifyHmacHex(rawBytes, String(hmac), secret)) return;
+        throw new Error(`WEBHOOK_AUTH_FAILED: Missing or invalid signature for ${provider} webhook`);
+      }
+    }
+  }
+
+  /**
    * Inbound auth for push-style intake providers. A secret is mandatory because these routes
    * create records from request bodies; the integration id alone must never be enough.
    */
@@ -496,41 +629,9 @@ export class IntegrationsService {
     const rawBytes = rawBody ?? (typeof payload === 'string' ? payload : JSON.stringify(payload));
     const secret = integration.webhookSecret;
 
-    // Verify provider cryptographic signature or token when present
-    if (secret) {
-      if (integration.provider === 'GITHUB' && headers['x-hub-signature-256']) {
-        if (!verifyHmacHex(rawBytes, String(headers['x-hub-signature-256']), secret)) {
-          throw new Error('Invalid HMAC-SHA256 signature on GitHub webhook');
-        }
-      } else if (integration.provider === 'BITBUCKET' && headers['x-hub-signature']) {
-        if (!verifyHmacHex(rawBytes, String(headers['x-hub-signature']), secret)) {
-          throw new Error('Invalid HMAC-SHA256 signature on Bitbucket webhook');
-        }
-      } else if (integration.provider === 'GITLAB' && headers['x-gitlab-token']) {
-        if (String(headers['x-gitlab-token']) !== secret) {
-          throw new Error('Invalid X-Gitlab-Token header');
-        }
-      } else if (integration.provider === 'LINEAR' && headers['linear-signature']) {
-        if (!verifyHmacHex(rawBytes, String(headers['linear-signature']), secret)) {
-          throw new Error('Invalid Linear-Signature HMAC');
-        }
-      } else if (
-        integration.provider === 'SLACK' &&
-        headers['x-slack-signature'] &&
-        headers['x-slack-request-timestamp']
-      ) {
-        const basestring = `v0:${headers['x-slack-request-timestamp']}:${typeof rawBytes === 'string' ? rawBytes : rawBytes.toString('utf8')}`;
-        const expected = `v0=${crypto.createHmac('sha256', secret).update(basestring).digest('hex')}`;
-        const sigBuf = Buffer.from(String(headers['x-slack-signature']), 'utf8');
-        const expBuf = Buffer.from(expected, 'utf8');
-        if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
-          throw new Error('Invalid Slack v0 request signature');
-        }
-      }
-    }
-
-    if ((integration.provider === 'GENERIC_REST' || integration.provider === 'CLICKUP') && !internalTrusted) {
-      this.verifyIntakeWebhookAuth(integration.provider, secret, headers, rawBytes);
+    // ai_generated_code: Enforce mandatory cryptographic signature/token validation & replay protection on all external inbound webhooks
+    if (!internalTrusted) {
+      this.verifyInboundWebhookAuth(integration.provider, secret, headers, rawBytes);
     }
 
     const eventLog = await prisma.integrationEvent.create({
@@ -563,6 +664,17 @@ export class IntegrationsService {
               restoreArchived: !String(deliveryId).startsWith('sim_'),
             }
           );
+          if (canIngest(integration)) {
+            const intake = await IntakeIngestService.handleWebhook(integration, payload).catch((err) => ({
+              error: err.message,
+            }));
+            result = { ...result, intake };
+          }
+          await IntakeStatusSyncService.handleTargetWebhook(integration, payload).catch(() => 0);
+          if (String(eventType).toLowerCase().includes('deploy') || payload?.deployment || payload?.workflow_run) {
+            const { EngOpsWebhookService } = await import('../engops/engops-webhook.service');
+            await EngOpsWebhookService.ingestDeployment(integration.orgId, integration.provider, payload).catch(() => null);
+          }
           break;
 
         case 'JIRA':
@@ -583,6 +695,7 @@ export class IntegrationsService {
         case 'CLICKUP':
         case 'GENERIC_REST':
           result = await IntakeIngestService.handleWebhook(integration, payload);
+          await IntakeStatusSyncService.handleTargetWebhook(integration, payload).catch(() => 0);
           break;
 
         case 'LINEAR':
@@ -591,6 +704,13 @@ export class IntegrationsService {
             integration.orgId,
             payload
           );
+          if (canIngest(integration)) {
+            const intake = await IntakeIngestService.handleWebhook(integration, payload).catch((err) => ({
+              error: err.message,
+            }));
+            result = { ...result, intake };
+          }
+          await IntakeStatusSyncService.handleTargetWebhook(integration, payload).catch(() => 0);
           break;
 
         case 'SLACK':

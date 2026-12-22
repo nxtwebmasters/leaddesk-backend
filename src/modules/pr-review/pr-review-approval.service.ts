@@ -10,6 +10,7 @@ import {
   MergeStrategyType,
   ReviewRecommendationType,
 } from './pr-review.types';
+import { isStaleHeadPure } from './pr-review-utils';
 
 export class PrReviewApprovalService {
   /**
@@ -72,6 +73,32 @@ export class PrReviewApprovalService {
         },
       },
     });
+
+    if (params.status === 'FALSE_POSITIVE' && params.dismissReason?.trim()) {
+      const existing = await prisma.aiPrReviewLearnedRule.findFirst({
+        where: {
+          orgId: params.orgId,
+          repository: session.repository || '*',
+          pattern: finding.title,
+        },
+      });
+      if (existing) {
+        await prisma.aiPrReviewLearnedRule.update({
+          where: { id: existing.id },
+          data: { sourceCount: existing.sourceCount + 1, guidance: params.dismissReason.trim() },
+        });
+      } else {
+        await prisma.aiPrReviewLearnedRule.create({
+          data: {
+            orgId: params.orgId,
+            repository: session.repository || '*',
+            category: finding.category || 'General',
+            pattern: finding.title,
+            guidance: params.dismissReason.trim(),
+          },
+        });
+      }
+    }
 
     return updated;
   }
@@ -398,14 +425,18 @@ export class PrReviewApprovalService {
     }
 
     const expectedSha = params.expectedHeadCommitSha || session.headCommitSha;
-    if (
-      expectedSha &&
-      liveHead.headCommitSha &&
-      expectedSha !== liveHead.headCommitSha &&
-      !params.allowStaleHead
-    ) {
+    // ai_generated_code: compare abbreviated vs full SHAs so Bitbucket 12-char hashes are not treated as a new commit
+    const headMoved = isStaleHeadPure(expectedSha, liveHead.headCommitSha);
+    if (headMoved && params.action === 'APPROVE') {
       const err: any = new Error(
-        `Stale PR version detected: reviewed commit ${expectedSha.slice(0, 8)} differs from current Bitbucket head ${liveHead.headCommitSha.slice(0, 8)}. Re-run review or explicitly allow publishing on stale head.`
+        `PR head changed since review (${expectedSha!.slice(0, 8)} -> ${liveHead.headCommitSha.slice(0, 8)}). Re-run the AI review before approving.`
+      );
+      err.statusCode = 409;
+      throw err;
+    }
+    if (headMoved && !params.allowStaleHead) {
+      const err: any = new Error(
+        `Stale PR version detected: reviewed commit ${expectedSha!.slice(0, 8)} differs from current PR head ${liveHead.headCommitSha.slice(0, 8)}. Comments can still be published on the current commit after confirmation. Re-run the AI review before approving.`
       );
       err.statusCode = 409;
       throw err;
@@ -418,9 +449,9 @@ export class PrReviewApprovalService {
         throw new Error('Merge is only available together with the APPROVE decision.');
       }
       // Never merge a commit the lead did not review, even if stale publishing was allowed for comments
-      if (expectedSha && liveHead.headCommitSha && expectedSha !== liveHead.headCommitSha) {
+      if (isStaleHeadPure(expectedSha, liveHead.headCommitSha)) {
         const err: any = new Error(
-          `Cannot merge: the PR head changed since review (${expectedSha.slice(0, 8)} -> ${liveHead.headCommitSha.slice(0, 8)}). Re-run the review before merging.`
+          `Cannot merge: the PR head changed since review (${expectedSha!.slice(0, 8)} -> ${liveHead.headCommitSha.slice(0, 8)}). Re-run the review before merging.`
         );
         err.statusCode = 409;
         throw err;

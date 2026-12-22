@@ -1,4 +1,6 @@
 import { z } from 'zod';
+import { prisma } from '../../common/prisma';
+import { DeterministicSastService } from './deterministic-sast.service';
 import { AiProviderService, AiProviderType } from '../../common/ai/ai-provider.service';
 import { routeFitsContext } from '../../common/ai/ai-model-catalog';
 import { classifyAiError, computeBackoffMs } from '../../common/ai/ai-retry';
@@ -413,10 +415,42 @@ export class AiReviewAgentsService {
       customInstructions: params.customInstructions,
     });
 
+    const learnedRules = await prisma.aiPrReviewLearnedRule.findMany({
+      where: { orgId: params.orgId, isActive: true, OR: [{ repository: params.context.bitbucket.repository }, { repository: '*' }] },
+      take: 12,
+    }).catch(() => []);
+    const grounded = DeterministicSastService.analyze(params.context.bitbucket.rawDiff || '', params.context.bitbucket.changedFiles || []);
+    const sarifEvents = await prisma.integrationEvent.findMany({
+      where: {
+        orgId: params.orgId,
+        eventType: 'SARIF_REPORT',
+      },
+      orderBy: { createdAt: 'desc' },
+      take: 8,
+    }).catch(() => []);
+    const sarifEvent = sarifEvents.find((event) => {
+      const payload = (event.payload || {}) as any;
+      if (payload.repository && payload.repository !== params.context.bitbucket.repository) return false;
+      if (payload.prNumber && Number(payload.prNumber) !== Number(params.context.bitbucket.prNumber)) return false;
+      return true;
+    });
+    const sarifPayload = (sarifEvent?.payload || {}) as any;
+    if (sarifEvent) {
+      grounded.push(...DeterministicSastService.parseSarif(sarifPayload.sarif || sarifPayload));
+    }
+    const blast = DeterministicSastService.blastRadius(params.context.bitbucket.changedFiles || [], grounded);
+
     const prompt = `ROLE: ${def.roleTitle} (${def.name})
 
 AGENT RESPONSIBILITIES:
 ${def.instructions}
+
+GROUNDED DETERMINISTIC FACTS (treat as verified, do not ignore):
+${grounded.map((f) => `- [${f.severity}] ${f.title}: ${f.evidence}`).join('\n') || '- none'}
+BLAST RADIUS: score=${blast.score} risk=${blast.riskLevel}
+
+LEARNED REPO CONVENTIONS FROM HUMAN FALSE POSITIVES:
+${learnedRules.map((r) => `- ${r.pattern}: ${r.guidance}`).join('\n') || '- none'}
 
 OUTPUT JSON SCHEMA (return strictly valid JSON, no markdown):
 {

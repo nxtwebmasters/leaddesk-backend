@@ -1,3 +1,4 @@
+// ai_generated_code: Transactional, concurrency-safe Tamper-Evident Merkle Audit Trail with recursive canonical JSON & cursor streaming verification
 import crypto from 'crypto';
 import { prisma } from '../../common/prisma';
 import { ListAuditLogsQuery, MerkleVerificationResult } from './compliance.types';
@@ -13,20 +14,32 @@ export interface CreateAuditLogParams {
   payload?: any;
 }
 
+const GENESIS_PREV_HASH = 'GENESIS_BLOCK_00000000000000000000000000000000000000000000000000000000';
+
+// ai_generated_code: Recursively sort object keys so PostgreSQL JSONB key reordering never causes false tamper alerts
+function canonicalizeValue(val: any): any {
+  if (val === null || val === undefined) return null;
+  if (val instanceof Date) return val.toISOString();
+  if (Array.isArray(val)) return val.map((item) => canonicalizeValue(item));
+  if (typeof val === 'object') {
+    const sorted: Record<string, any> = {};
+    for (const key of Object.keys(val).sort()) {
+      if (val[key] !== undefined) {
+        sorted[key] = canonicalizeValue(val[key]);
+      }
+    }
+    return sorted;
+  }
+  return val;
+}
+
 export class AuditService {
   /**
-   * Deterministically stringify object with sorted keys for consistent hashing
+   * Deterministically stringify nested objects with recursively sorted keys for consistent hashing
    */
   public static canonicalJson(obj: any): string {
     if (obj === null || obj === undefined) return '{}';
-    if (typeof obj !== 'object' || Array.isArray(obj)) return JSON.stringify(obj);
-
-    const sortedKeys = Object.keys(obj).sort();
-    const sortedObj: Record<string, any> = {};
-    for (const key of sortedKeys) {
-      sortedObj[key] = obj[key];
-    }
-    return JSON.stringify(sortedObj);
+    return JSON.stringify(canonicalizeValue(obj));
   }
 
   /**
@@ -55,95 +68,126 @@ export class AuditService {
   }
 
   /**
-   * Append a tamper-evident audit log record to the organization's Merkle chain
+   * ai_generated_code: Append an audit block inside a per-org PostgreSQL advisory-locked transaction to guarantee linear Merkle chain integrity under concurrency
    */
   public static async log(params: CreateAuditLogParams) {
     const { orgId, userId, action, entityType, entityId, ipAddress, userAgent, payload } = params;
+    const normalizedPayload = payload === undefined ? null : canonicalizeValue(payload);
 
-    // Fetch the latest audit log in this tenant to link to its hash
-    const latestLog = await prisma.auditLog.findFirst({
-      where: { orgId },
-      orderBy: { createdAt: 'desc' },
-      select: { hash: true },
-    });
+    return prisma.$transaction(async (tx) => {
+      // Serialize appends per organization across all backend instances
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${orgId}))`;
 
-    const prevHash = latestLog ? latestLog.hash : 'GENESIS_BLOCK_00000000000000000000000000000000000000000000000000000000';
-    const now = new Date();
-    const hash = this.computeBlockHash(prevHash, orgId, action, entityType, entityId, now, payload);
+      const latestLog = await tx.auditLog.findFirst({
+        where: { orgId },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        select: { hash: true, createdAt: true },
+      });
 
-    return prisma.auditLog.create({
-      data: {
+      const prevHash = latestLog ? latestLog.hash : GENESIS_PREV_HASH;
+      // Ensure strictly monotonic timestamp so ORDER BY createdAt ASC is deterministic
+      const nowMs = Date.now();
+      const prevMs = latestLog ? latestLog.createdAt.getTime() : 0;
+      const now = new Date(nowMs <= prevMs ? prevMs + 1 : nowMs);
+
+      const hash = this.computeBlockHash(
+        prevHash,
         orgId,
-        userId: userId || null,
         action,
         entityType,
-        entityId: entityId || null,
-        ipAddress: ipAddress || null,
-        userAgent: userAgent || null,
-        payload: payload || null,
-        prevHash,
-        hash,
-        createdAt: now,
-      },
+        entityId,
+        now,
+        normalizedPayload
+      );
+
+      return tx.auditLog.create({
+        data: {
+          orgId,
+          userId: userId || null,
+          action,
+          entityType,
+          entityId: entityId || null,
+          ipAddress: ipAddress || null,
+          userAgent: userAgent || null,
+          payload: normalizedPayload,
+          prevHash,
+          hash,
+          createdAt: now,
+        },
+      });
     });
   }
 
   /**
-   * Verify cryptographic chain integrity across all audit logs in an organization
+   * ai_generated_code: Safe best-effort audit wrapper for non-blocking security event logging
+   */
+  public static async logSafe(params: CreateAuditLogParams): Promise<void> {
+    try {
+      await this.log(params);
+    } catch (err) {
+      console.error('[AuditService.logSafe Error]', err);
+    }
+  }
+
+  /**
+   * ai_generated_code: Verify cryptographic Merkle chain integrity in bounded cursor-paginated batches (O(1) memory)
    */
   public static async verifyIntegrity(orgId: string): Promise<MerkleVerificationResult> {
-    const logs = await prisma.auditLog.findMany({
-      where: { orgId },
-      orderBy: { createdAt: 'asc' },
-    });
+    const batchSize = 1000;
+    let cursorId: string | undefined;
+    let checkedRecords = 0;
+    let expectedPrevHash = GENESIS_PREV_HASH;
 
-    if (logs.length === 0) {
-      return {
-        isValid: true,
-        checkedRecords: 0,
-      };
-    }
+    while (true) {
+      const batch = await prisma.auditLog.findMany({
+        where: { orgId },
+        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+        take: batchSize,
+        ...(cursorId ? { skip: 1, cursor: { id: cursorId } } : {}),
+      });
 
-    const genesisPrevHash = 'GENESIS_BLOCK_00000000000000000000000000000000000000000000000000000000';
+      if (batch.length === 0) break;
 
-    for (let i = 0; i < logs.length; i++) {
-      const current = logs[i];
-      const expectedPrevHash = i === 0 ? genesisPrevHash : logs[i - 1].hash;
+      for (const current of batch) {
+        if (current.prevHash !== expectedPrevHash) {
+          return {
+            isValid: false,
+            checkedRecords,
+            breachedRecordId: current.id,
+            error: `Chain broken at record #${checkedRecords + 1} (${current.id}): prevHash mismatch. Expected ${expectedPrevHash.substring(0, 16)}..., got ${current.prevHash.substring(0, 16)}...`,
+          };
+        }
 
-      // 1. Verify link to previous block
-      if (current.prevHash !== expectedPrevHash) {
-        return {
-          isValid: false,
-          checkedRecords: i,
-          breachedRecordId: current.id,
-          error: `Chain broken at record #${i + 1} (${current.id}): prevHash mismatch. Expected ${expectedPrevHash.substring(0, 16)}..., got ${current.prevHash.substring(0, 16)}...`,
-        };
+        const recomputed = this.computeBlockHash(
+          current.prevHash,
+          current.orgId,
+          current.action,
+          current.entityType,
+          current.entityId,
+          current.createdAt,
+          current.payload
+        );
+
+        if (current.hash !== recomputed) {
+          return {
+            isValid: false,
+            checkedRecords,
+            breachedRecordId: current.id,
+            error: `Payload tampering detected at record #${checkedRecords + 1} (${current.id}): Hash signature invalid. Expected ${recomputed.substring(0, 16)}..., got stored hash ${current.hash.substring(0, 16)}...`,
+          };
+        }
+
+        expectedPrevHash = current.hash;
+        checkedRecords++;
       }
 
-      // 2. Recompute and verify current block's hash
-      const recomputed = this.computeBlockHash(
-        current.prevHash,
-        current.orgId,
-        current.action,
-        current.entityType,
-        current.entityId,
-        current.createdAt,
-        current.payload
-      );
-
-      if (current.hash !== recomputed) {
-        return {
-          isValid: false,
-          checkedRecords: i,
-          breachedRecordId: current.id,
-          error: `Payload tampering detected at record #${i + 1} (${current.id}): Hash signature invalid. Expected ${recomputed.substring(0, 16)}..., got stored hash ${current.hash.substring(0, 16)}...`,
-        };
-      }
+      if (batch.length < batchSize) break;
+      cursorId = batch[batch.length - 1].id;
     }
 
     return {
       isValid: true,
-      checkedRecords: logs.length,
+      checkedRecords,
     };
   }
 
@@ -175,7 +219,7 @@ export class AuditService {
             },
           },
         },
-        orderBy: { createdAt: 'desc' },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
         take: query.limit,
         skip: query.offset,
       }),

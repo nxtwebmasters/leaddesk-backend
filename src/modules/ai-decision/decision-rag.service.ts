@@ -8,7 +8,7 @@ export class DecisionRagService {
    * Performs semantic vector search over architectural decisions, meeting transcripts, and incident records,
    * then synthesizes a grounded answer with direct citations.
    */
-  public static async ask(orgId: string, input: AskRagInput): Promise<RagAnswer> {
+  public static async ask(orgId: string, input: AskRagInput, viewerUserId?: string | null): Promise<RagAnswer> {
     const { question, contextFilter } = input;
 
     // 1. Semantic Retrieval across Vector Memory
@@ -17,7 +17,8 @@ export class DecisionRagService {
       question,
       5,
       0.15,
-      contextFilter
+      contextFilter,
+      viewerUserId
     );
 
     if (retrieved.length === 0) {

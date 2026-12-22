@@ -45,7 +45,8 @@ export class DailyCoachService {
   public static async generateDailyBrief(
     orgId: string,
     userId: string,
-    focusGoal?: string
+    focusGoal?: string,
+    regenerate = false
   ): Promise<DailyCoachBrief> {
     const user = await prisma.user.findUnique({
       where: { id: userId },
@@ -55,24 +56,34 @@ export class DailyCoachService {
     const tz = user?.timezone || 'Asia/Karachi';
     const { startOfDay, endOfDay } = getTimezoneDayBounds(tz);
     const now = new Date();
+    const dateKey = `${startOfDay.getFullYear()}-${String(startOfDay.getMonth() + 1).padStart(2, '0')}-${String(startOfDay.getDate()).padStart(2, '0')}`;
+
+    if (!regenerate && !focusGoal) {
+      const cached = await prisma.dailyCoachCache.findUnique({
+        where: { orgId_userId_dateKey: { orgId, userId, dateKey } },
+      });
+      if (cached?.briefJson) return cached.briefJson as unknown as DailyCoachBrief;
+    }
 
     const [openTasks, openFollowUps, meetingsToday, stalledPrs, recentPulses] = await Promise.all([
       prisma.task.findMany({
         where: {
           userId,
+          orgId,
           status: { in: ['INBOX', 'PLANNED', 'IN_PROGRESS', 'WAITING'] },
         },
         orderBy: [{ dueAt: 'asc' }, { priority: 'desc' }],
         take: 25,
       }),
       prisma.followUp.findMany({
-        where: { userId, status: 'OPEN' },
+        where: { userId, orgId, status: 'OPEN' },
         orderBy: { nextFollowUpAt: 'asc' },
         take: 15,
       }),
       prisma.meeting.findMany({
         where: {
           userId,
+          orgId,
           startedAt: { gte: startOfDay, lte: endOfDay },
         },
         orderBy: { startedAt: 'asc' },
@@ -170,7 +181,7 @@ Return STRICT JSON matching this exact schema:
       });
 
       if (aiRes?.data?.executiveBrief) {
-        return {
+        const brief = {
           generatedAt: now.toISOString(),
           aiProvider: `${aiRes.provider} (${aiRes.model})`,
           executiveBrief: aiRes.data.executiveBrief,
@@ -179,12 +190,23 @@ Return STRICT JSON matching this exact schema:
           delegationNudges: aiRes.data.delegationNudges || fallback.delegationNudges,
           workImprovements: aiRes.data.workImprovements?.length ? aiRes.data.workImprovements : fallback.workImprovements,
         };
+        await this.persistCache(orgId, userId, dateKey, brief);
+        return brief;
       }
     } catch (err: any) {
       console.warn('AI Daily Coach generation failed, using deterministic brief:', err?.message || err);
     }
 
+    await this.persistCache(orgId, userId, dateKey, fallback);
     return fallback;
+  }
+
+  private static async persistCache(orgId: string, userId: string, dateKey: string, brief: DailyCoachBrief) {
+    await prisma.dailyCoachCache.upsert({
+      where: { orgId_userId_dateKey: { orgId, userId, dateKey } },
+      update: { briefJson: brief as any },
+      create: { orgId, userId, dateKey, briefJson: brief as any },
+    }).catch(() => {});
   }
 
   private static buildDeterministicBrief(

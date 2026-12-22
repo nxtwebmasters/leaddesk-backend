@@ -152,6 +152,24 @@ export class MeetingsService {
       },
     });
 
+    if (updated.orgId && updated.notesMarkdown) {
+      const { JobQueueService } = await import('../../common/queue/job-queue.service');
+      await JobQueueService.enqueue({
+        orgId: updated.orgId,
+        type: 'VECTOR_INDEX',
+        payload: {
+          orgId: updated.orgId,
+          entityType: 'MEETING',
+          entityId: updated.id,
+          title: updated.title,
+          content: updated.notesMarkdown,
+          visibility: 'TEAM',
+          ownerUserId: userId,
+        },
+        idempotencyKey: `vector_index:meeting:${updated.id}:${updated.updatedAt.getTime()}`,
+      }).catch(() => {});
+    }
+
     return updated;
   }
 
@@ -192,6 +210,11 @@ export class MeetingsService {
         dueAt: data.dueAt,
       },
     });
+
+    if (meeting.orgId) {
+      const { WorkflowAutomationService } = await import('../lead-automation/workflow-automation.service');
+      await WorkflowAutomationService.onMeetingActionCreated(meeting.orgId, action.id).catch(() => {});
+    }
 
     return action;
   }
@@ -479,6 +502,23 @@ export class MeetingsService {
       },
     });
 
+    if (meeting.orgId) {
+      const { JobQueueService } = await import('../../common/queue/job-queue.service');
+      await JobQueueService.enqueue({
+        orgId: meeting.orgId,
+        type: 'VECTOR_INDEX',
+        payload: {
+          orgId: meeting.orgId,
+          entityType: 'DECISION',
+          entityId: decision.id,
+          title: decision.title,
+          content: decision.description || decision.title,
+          visibility: 'ORG',
+        },
+        idempotencyKey: `vector_index:decision:${decision.id}`,
+      }).catch(() => {});
+    }
+
     return decision;
   }
 
@@ -512,6 +552,23 @@ export class MeetingsService {
         decidedAt: data.decidedAt ?? undefined,
       },
     });
+
+    if (meeting.orgId) {
+      const { JobQueueService } = await import('../../common/queue/job-queue.service');
+      await JobQueueService.enqueue({
+        orgId: meeting.orgId,
+        type: 'VECTOR_INDEX',
+        payload: {
+          orgId: meeting.orgId,
+          entityType: 'DECISION',
+          entityId: updated.id,
+          title: updated.title,
+          content: updated.description || updated.title,
+          visibility: 'ORG',
+        },
+        idempotencyKey: `vector_index:decision:${updated.id}:${Date.now()}`,
+      }).catch(() => {});
+    }
 
     return updated;
   }

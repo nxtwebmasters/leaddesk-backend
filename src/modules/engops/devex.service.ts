@@ -154,4 +154,85 @@ export class DevExService {
       };
     });
   }
+
+  // ai_generated_code: Composite burnout and review-bottleneck radar from PR load, WIP, calendar, and pulses
+  public static async getBurnoutRadar(orgId: string) {
+    const members = await prisma.orgMembership.findMany({
+      where: { orgId, isActive: true },
+      include: { user: { select: { id: true, displayName: true, email: true } } },
+    });
+    const weekAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
+    const rows = [];
+    for (const member of members) {
+      const [openWip, reviewLoad, afterHoursPrs, meetings, pulse, calendarEvents] = await Promise.all([
+        prisma.task.count({
+          where: { orgId, userId: member.userId, status: { in: ['INBOX', 'PLANNED', 'IN_PROGRESS', 'WAITING'] } },
+        }),
+        prisma.pullRequestWatch.count({
+          where: { orgId, status: 'OPEN', authorEmail: member.user.email },
+        }),
+        prisma.pullRequestWatch.count({
+          where: { orgId, authorEmail: member.user.email, lastActivityAt: { gte: weekAgo } },
+        }),
+        prisma.meeting.count({
+          where: { orgId, userId: member.userId, startedAt: { gte: weekAgo } },
+        }),
+        prisma.devExPulse.findFirst({
+          where: { orgId, userId: member.userId },
+          orderBy: { submittedAt: 'desc' },
+        }),
+        prisma.calendarEvent.findMany({
+          where: { userId: member.userId, orgId, startAt: { gte: weekAgo } },
+          select: { startAt: true, endAt: true, allDay: true },
+        }),
+      ]);
+      const meetingHours = calendarEvents.length
+        ? calendarEvents.reduce((sum, event) => {
+            if (event.allDay) return sum + 8;
+            const end = event.endAt || new Date(event.startAt.getTime() + 45 * 60 * 1000);
+            return sum + Math.max(0, (end.getTime() - event.startAt.getTime()) / 3_600_000);
+          }, 0)
+        : meetings * 0.75;
+      let risk: 'LOW' | 'MODERATE' | 'HIGH' = 'LOW';
+      if (openWip >= 12 || meetingHours >= 20 || (pulse && pulse.score <= 2.8) || reviewLoad >= 8) risk = 'HIGH';
+      else if (openWip >= 8 || meetingHours >= 12 || (pulse && pulse.score <= 3.5) || reviewLoad >= 5) risk = 'MODERATE';
+      rows.push({
+        userId: member.userId,
+        displayName: member.user.displayName,
+        openWip,
+        reviewLoad,
+        afterHoursSignals: afterHoursPrs,
+        meetingHours,
+        pulseScore: pulse?.score ?? null,
+        burnoutRisk: risk,
+        bottleneck: reviewLoad >= 6,
+      });
+    }
+    return { members: rows };
+  }
+
+  // ai_generated_code: Sprint delivery confidence from WIP aging, stalled PRs, blockers, and OKR burn
+  public static async getDeliveryRisk(orgId: string) {
+    const [agingWip, blocked, stalledPrs, okrs] = await Promise.all([
+      prisma.task.count({
+        where: {
+          orgId,
+          status: { in: ['IN_PROGRESS', 'WAITING'] },
+          updatedAt: { lt: new Date(Date.now() - 5 * 24 * 60 * 60 * 1000) },
+        },
+      }),
+      prisma.task.count({ where: { orgId, status: 'WAITING' } }),
+      prisma.pullRequestWatch.count({ where: { orgId, status: 'OPEN', isStalled: true } }),
+      prisma.objective.findMany({ where: { orgId, status: { not: 'COMPLETED' } }, take: 20 }),
+    ]);
+    const avgOkr = okrs.length ? okrs.reduce((s, o) => s + o.progressPercent, 0) / okrs.length : 100;
+    let confidence: 'GREEN' | 'AMBER' | 'RED' = 'GREEN';
+    if (agingWip >= 8 || stalledPrs >= 5 || avgOkr < 40) confidence = 'RED';
+    else if (agingWip >= 3 || blocked >= 3 || stalledPrs >= 2 || avgOkr < 70) confidence = 'AMBER';
+    const mitigations = [];
+    if (stalledPrs > 0) mitigations.push('Reassign reviewers on stalled pull requests.');
+    if (blocked > 0) mitigations.push('Split or unblock waiting tickets this week.');
+    if (avgOkr < 70) mitigations.push('Cut scope on lagging OKR key results.');
+    return { confidence, agingWip, blocked, stalledPrs, avgOkrProgress: parseFloat(avgOkr.toFixed(1)), mitigations };
+  }
 }

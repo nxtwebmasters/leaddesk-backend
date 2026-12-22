@@ -1,6 +1,8 @@
 import { prisma } from '../prisma';
 import { env } from '../../config/env';
 import { encryptSensitiveValue, decryptSensitiveValue } from '../crypto';
+import { assertSafeExternalUrl } from '../security/ssrf';
+import { estimateModelCostUsd } from './ai-model-catalog';
 import { AiProviderHttpError, parseRetryAfterMs } from './ai-retry';
 
 export type AiProviderType =
@@ -25,8 +27,8 @@ export const AI_PROVIDER_CATALOG: AiProviderCatalogEntry[] = [
   {
     provider: 'GEMINI',
     label: 'Google Gemini',
-    defaultModel: 'gemini-3.5-flash-lite',
-    suggestedModels: ['gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-3.5-flash', 'gemini-3.8-pro'],
+    defaultModel: 'gemini-2.5-flash',
+    suggestedModels: ['gemini-2.5-flash-lite', 'gemini-2.5-flash', 'gemini-2.5-pro'],
     requiresBaseUrl: false,
     keyPlaceholder: 'AIzaSy...',
   },
@@ -254,6 +256,10 @@ export class AiProviderService {
 
     const model = (input.model || existing?.model || cat.defaultModel).trim();
     const baseUrl = input.baseUrl !== undefined ? (input.baseUrl?.trim() || null) : existing?.baseUrl ?? null;
+    // ai_generated_code: Validate custom AI endpoint baseUrl against SSRF before persisting
+    if (baseUrl) {
+      await assertSafeExternalUrl(baseUrl);
+    }
     // Connected = usable key stored. Several providers can be connected at once.
     const connected = Boolean(apiKeyEncrypted);
     // Saving a key makes this provider the org default unless setActive is explicitly false
@@ -491,6 +497,8 @@ export class AiProviderService {
         if (!resolved.baseUrl) {
           throw new Error('Base URL is required for custom OpenAI-compatible provider');
         }
+        // ai_generated_code: Validate custom OpenAI-compatible endpoint against SSRF before outbound request
+        await assertSafeExternalUrl(resolved.baseUrl);
         endpoint = `${resolved.baseUrl.replace(/\/$/, '')}/chat/completions`;
       }
 
@@ -625,6 +633,181 @@ export class AiProviderService {
           ? `${resolved.provider} (${resolved.model}) timed out after 30s — provider may be experiencing high demand.`
           : err?.message || `${resolved.provider} connection failed.`,
       };
+    }
+  }
+
+  // ai_generated_code: Record per-org AI token & USD spend into AiUsageLog
+  public static async recordUsage(params: {
+    orgId?: string;
+    userId?: string;
+    module: string;
+    provider: string;
+    model: string;
+    promptTokens?: number;
+    completionTokens?: number;
+  }): Promise<void> {
+    if (!params.orgId) return;
+    const promptTokens = Math.max(0, Math.round(params.promptTokens || 0));
+    const completionTokens = Math.max(0, Math.round(params.completionTokens || 0));
+    const estimatedCostUsd = estimateModelCostUsd(params.model, promptTokens, completionTokens);
+    await prisma.aiUsageLog
+      .create({
+        data: {
+          orgId: params.orgId,
+          userId: params.userId || null,
+          module: params.module,
+          provider: params.provider,
+          model: params.model,
+          promptTokens,
+          completionTokens,
+          estimatedCostUsd,
+        },
+      })
+      .catch(() => {});
+  }
+
+  // ai_generated_code: Enforce optional per-org monthly AI USD/token guardrails
+  public static async checkOrgBudget(orgId?: string): Promise<{ allowed: boolean; spentUsd: number; usedTokens: number; budgetUsd: number | null; tokenLimit: number | null }> {
+    if (!orgId) {
+      return { allowed: true, spentUsd: 0, usedTokens: 0, budgetUsd: null, tokenLimit: null };
+    }
+    const startOfMonth = new Date();
+    startOfMonth.setUTCDate(1);
+    startOfMonth.setUTCHours(0, 0, 0, 0);
+
+    const [org, agg] = await Promise.all([
+      prisma.organization.findUnique({
+        where: { id: orgId },
+        select: { monthlyAiBudgetUsd: true, monthlyAiTokenLimit: true },
+      }),
+      prisma.aiUsageLog.aggregate({
+        where: { orgId, createdAt: { gte: startOfMonth } },
+        _sum: { promptTokens: true, completionTokens: true, estimatedCostUsd: true },
+      }),
+    ]);
+
+    const spentUsd = Number((agg._sum.estimatedCostUsd || 0).toFixed(4));
+    const usedTokens = (agg._sum.promptTokens || 0) + (agg._sum.completionTokens || 0);
+    const budgetUsd = org?.monthlyAiBudgetUsd ?? null;
+    const tokenLimit = org?.monthlyAiTokenLimit ?? null;
+    const overUsd = budgetUsd !== null && budgetUsd > 0 && spentUsd >= budgetUsd;
+    const overTokens = tokenLimit !== null && tokenLimit > 0 && usedTokens >= tokenLimit;
+    return {
+      allowed: !overUsd && !overTokens,
+      spentUsd,
+      usedTokens,
+      budgetUsd,
+      tokenLimit,
+    };
+  }
+
+  // ai_generated_code: Aggregate per-org monthly AI spend and usage breakdown by module and provider
+  public static async getUsageSummary(orgId: string, days = 30) {
+    const since = new Date(Date.now() - Math.max(1, days) * 24 * 60 * 60 * 1000);
+    const [budget, byModule, byProvider, totalLogs] = await Promise.all([
+      this.checkOrgBudget(orgId),
+      prisma.aiUsageLog.groupBy({
+        by: ['module'],
+        where: { orgId, createdAt: { gte: since } },
+        _sum: { promptTokens: true, completionTokens: true, estimatedCostUsd: true },
+        _count: { id: true },
+      }),
+      prisma.aiUsageLog.groupBy({
+        by: ['provider', 'model'],
+        where: { orgId, createdAt: { gte: since } },
+        _sum: { promptTokens: true, completionTokens: true, estimatedCostUsd: true },
+        _count: { id: true },
+      }),
+      prisma.aiUsageLog.count({ where: { orgId, createdAt: { gte: since } } }),
+    ]);
+
+    return {
+      days,
+      totalCalls: totalLogs,
+      monthlyBudget: budget,
+      byModule: byModule.map((m) => ({
+        module: m.module,
+        calls: m._count.id,
+        promptTokens: m._sum.promptTokens || 0,
+        completionTokens: m._sum.completionTokens || 0,
+        estimatedCostUsd: Number((m._sum.estimatedCostUsd || 0).toFixed(4)),
+      })),
+      byProvider: byProvider.map((p) => ({
+        provider: p.provider,
+        model: p.model,
+        calls: p._count.id,
+        promptTokens: p._sum.promptTokens || 0,
+        completionTokens: p._sum.completionTokens || 0,
+        estimatedCostUsd: Number((p._sum.estimatedCostUsd || 0).toFixed(4)),
+      })),
+    };
+  }
+
+  // ai_generated_code: Generate real dense semantic embeddings using configured OpenAI, Gemini, or OpenAI-compatible provider
+  public static async generateEmbeddingVector(
+    text: string,
+    orgId?: string
+  ): Promise<{ vector: number[]; model: string } | null> {
+    const cleaned = text.trim().slice(0, 12000);
+    if (!cleaned) return null;
+
+    const resolved = await this.resolveConfig(orgId);
+    if (!resolved.apiKey || resolved.provider === 'NONE') return null;
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15000);
+
+    try {
+      if (resolved.provider === 'GEMINI') {
+        const model = 'text-embedding-004';
+        const url = `${this.GEMINI_BASE_URL}/${model}:embedContent?key=${encodeURIComponent(resolved.apiKey)}`;
+        const resp = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify({
+            content: { parts: [{ text: cleaned }] },
+          }),
+        });
+        if (!resp.ok) return null;
+        const data: any = await resp.json();
+        const values = data?.embedding?.values;
+        if (Array.isArray(values) && values.length > 0) {
+          return { vector: values.map(Number), model };
+        }
+        return null;
+      }
+
+      if (resolved.provider === 'OPENAI' || (resolved.provider === 'OPENAI_COMPATIBLE' && resolved.baseUrl)) {
+        const endpoint =
+          resolved.provider === 'OPENAI'
+            ? 'https://api.openai.com/v1/embeddings'
+            : `${resolved.baseUrl!.replace(/\/$/, '')}/embeddings`;
+        if (resolved.provider === 'OPENAI_COMPATIBLE') {
+          await assertSafeExternalUrl(endpoint);
+        }
+        const model = 'text-embedding-3-small';
+        const resp = await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${resolved.apiKey}`,
+          },
+          signal: controller.signal,
+          body: JSON.stringify({ model, input: cleaned }),
+        });
+        if (!resp.ok) return null;
+        const data: any = await resp.json();
+        const values = data?.data?.[0]?.embedding;
+        if (Array.isArray(values) && values.length > 0) {
+          return { vector: values.map(Number), model };
+        }
+      }
+      return null;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
     }
   }
 }

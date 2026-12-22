@@ -18,6 +18,8 @@ import {
   dailyCoachSchema,
 } from './ai-decision.types';
 import { sendSuccess, sendError } from '../../common/response';
+import { requireVerifiedOrgIdOrSend } from '../../common/utils/org-scope';
+import { AuditService } from '../compliance/audit.service';
 
 export class AiDecisionController {
   /**
@@ -25,8 +27,8 @@ export class AiDecisionController {
    */
   public static async indexDocument(req: Request, res: Response) {
     try {
-      const orgId = req.headers['x-org-id'] as string;
-      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing x-org-id header', 400);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
 
       const parsed = indexDocumentSchema.safeParse(req.body);
       if (!parsed.success) {
@@ -45,8 +47,8 @@ export class AiDecisionController {
    */
   public static async searchVector(req: Request, res: Response) {
     try {
-      const orgId = req.headers['x-org-id'] as string;
-      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing x-org-id header', 400);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
 
       const parsed = searchVectorSchema.safeParse(req.body);
       if (!parsed.success) {
@@ -71,8 +73,8 @@ export class AiDecisionController {
    */
   public static async syncCoreEntities(req: Request, res: Response) {
     try {
-      const orgId = req.headers['x-org-id'] as string;
-      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing x-org-id header', 400);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
 
       const indexedCount = await VectorMemoryService.syncCoreEntities(orgId);
       return sendSuccess(res, { indexedCount, message: `Successfully synchronized ${indexedCount} entities into vector memory.` });
@@ -86,15 +88,15 @@ export class AiDecisionController {
    */
   public static async askRag(req: Request, res: Response) {
     try {
-      const orgId = req.headers['x-org-id'] as string;
-      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing x-org-id header', 400);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
 
       const parsed = askRagSchema.safeParse(req.body);
       if (!parsed.success) {
         return sendError(res, 'VALIDATION_ERROR', parsed.error.errors[0]?.message || 'Invalid question', 400);
       }
 
-      const answer = await DecisionRagService.ask(orgId, parsed.data);
+      const answer = await DecisionRagService.ask(orgId, parsed.data, (req as any).user?.userId);
       return sendSuccess(res, answer);
     } catch (err: any) {
       return sendError(res, 'INTERNAL_ERROR', err.message || 'RAG reasoning failed', 500);
@@ -106,9 +108,10 @@ export class AiDecisionController {
    */
   public static async generate1on1Agenda(req: Request, res: Response) {
     try {
-      const orgId = req.headers['x-org-id'] as string;
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
       const leadId = (req as any).user?.userId;
-      if (!orgId || !leadId) return sendError(res, 'BAD_REQUEST', 'Missing context', 400);
+      if (!leadId) return sendError(res, 'UNAUTHORIZED', 'Authentication required.', 401);
 
       const parsed = generate1on1AgendaSchema.safeParse(req.body);
       if (!parsed.success) {
@@ -127,9 +130,10 @@ export class AiDecisionController {
    */
   public static async list1on1Agendas(req: Request, res: Response) {
     try {
-      const orgId = req.headers['x-org-id'] as string;
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
       const leadId = (req as any).user?.userId;
-      if (!orgId || !leadId) return sendError(res, 'BAD_REQUEST', 'Missing context', 400);
+      if (!leadId) return sendError(res, 'UNAUTHORIZED', 'Authentication required.', 401);
 
       const agendas = await AgendaCopilotService.listAgendas(orgId, leadId);
       return sendSuccess(res, { agendas });
@@ -143,13 +147,17 @@ export class AiDecisionController {
    */
   public static async update1on1Agenda(req: Request, res: Response) {
     try {
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
+      const leadId = (req as any).user?.userId;
+      if (!orgId || !leadId) return sendError(res, 'FORBIDDEN', 'Verified organization context required', 403);
       const { id } = req.params;
       const parsed = update1on1AgendaSchema.safeParse(req.body);
       if (!parsed.success) {
         return sendError(res, 'VALIDATION_ERROR', parsed.error.errors[0]?.message || 'Invalid input', 400);
       }
 
-      const updated = await AgendaCopilotService.updateAgenda(id, parsed.data);
+      const updated = await AgendaCopilotService.updateAgenda(orgId, leadId, id, parsed.data);
       return sendSuccess(res, updated);
     } catch (err: any) {
       return sendError(res, 'BAD_REQUEST', err.message || 'Failed to update agenda', 400);
@@ -161,9 +169,10 @@ export class AiDecisionController {
    */
   public static async generateQbr(req: Request, res: Response) {
     try {
-      const orgId = req.headers['x-org-id'] as string;
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
       const userId = (req as any).user?.userId;
-      if (!orgId || !userId) return sendError(res, 'BAD_REQUEST', 'Missing context', 400);
+      if (!userId) return sendError(res, 'UNAUTHORIZED', 'Authentication required.', 401);
 
       const parsed = generateQbrSchema.safeParse(req.body);
       if (!parsed.success) {
@@ -182,8 +191,8 @@ export class AiDecisionController {
    */
   public static async listQbrs(req: Request, res: Response) {
     try {
-      const orgId = req.headers['x-org-id'] as string;
-      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing x-org-id header', 400);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
 
       const reviews = await QbrGeneratorService.list(orgId);
       return sendSuccess(res, { reviews });
@@ -197,9 +206,9 @@ export class AiDecisionController {
    */
   public static async getQbrByQuarter(req: Request, res: Response) {
     try {
-      const orgId = req.headers['x-org-id'] as string;
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
       const { quarter } = req.params;
-      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing x-org-id header', 400);
 
       const review = await QbrGeneratorService.getByQuarter(orgId, quarter);
       if (!review) return sendError(res, 'NOT_FOUND', `No review found for quarter ${quarter}`, 404);
@@ -215,8 +224,8 @@ export class AiDecisionController {
    */
   public static async getConfig(req: Request, res: Response) {
     try {
-      const orgId = req.headers['x-org-id'] as string;
-      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing x-org-id header', 400);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
 
       const status = await AiProviderService.getOrgConfigStatus(orgId);
       return sendSuccess(res, status);
@@ -230,8 +239,8 @@ export class AiDecisionController {
    */
   public static async updateConfig(req: Request, res: Response) {
     try {
-      const orgId = req.headers['x-org-id'] as string;
-      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing x-org-id header', 400);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
 
       const parsed = updateAiConfigSchema.safeParse(req.body);
       if (!parsed.success) {
@@ -239,6 +248,13 @@ export class AiDecisionController {
       }
 
       const status = await AiProviderService.saveOrgConfig(orgId, parsed.data);
+      await AuditService.logSafe({
+        orgId,
+        userId: req.user?.userId,
+        action: 'AI_PROVIDER_CONFIG_UPDATED',
+        entityType: 'OrganizationAiConfig',
+        payload: { provider: parsed.data.provider, model: parsed.data.model },
+      });
       return sendSuccess(res, status);
     } catch (err: any) {
       return sendError(res, 'INTERNAL_ERROR', err.message || 'Failed to save AI configuration', 500);
@@ -250,8 +266,8 @@ export class AiDecisionController {
    */
   public static async activateProvider(req: Request, res: Response) {
     try {
-      const orgId = req.headers['x-org-id'] as string;
-      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing x-org-id header', 400);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
 
       const parsed = activateAiProviderSchema.safeParse(req.body);
       if (!parsed.success) {
@@ -270,8 +286,8 @@ export class AiDecisionController {
    */
   public static async testConfig(req: Request, res: Response) {
     try {
-      const orgId = req.headers['x-org-id'] as string;
-      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing x-org-id header', 400);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
 
       const parsed = testAiConfigSchema.safeParse(req.body || {});
       if (!parsed.success) {
@@ -290,19 +306,50 @@ export class AiDecisionController {
    */
   public static async generateDailyBrief(req: Request, res: Response) {
     try {
-      const orgId = req.headers['x-org-id'] as string;
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
       const userId = (req as any).user?.userId;
-      if (!orgId || !userId) return sendError(res, 'BAD_REQUEST', 'Missing context', 400);
+      if (!userId) return sendError(res, 'UNAUTHORIZED', 'Authentication required.', 401);
 
       const parsed = dailyCoachSchema.safeParse(req.body || {});
       if (!parsed.success) {
         return sendError(res, 'VALIDATION_ERROR', parsed.error.errors[0]?.message || 'Invalid focus input', 400);
       }
 
-      const brief = await DailyCoachService.generateDailyBrief(orgId, userId, parsed.data.focusGoal);
+      const brief = await DailyCoachService.generateDailyBrief(orgId, userId, parsed.data.focusGoal, Boolean(parsed.data.regenerate));
       return sendSuccess(res, brief);
     } catch (err: any) {
       return sendError(res, 'INTERNAL_ERROR', err.message || 'Failed to generate daily work brief', 500);
+    }
+  }
+
+  public static async getUsage(req: Request, res: Response) {
+    try {
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
+      const summary = await AiProviderService.getUsageSummary(orgId, Number(req.query.days) || 30);
+      return sendSuccess(res, summary);
+    } catch (err: any) {
+      return sendError(res, 'INTERNAL_ERROR', err.message || 'Failed to load AI usage', 500);
+    }
+  }
+
+  public static async updateBudget(req: Request, res: Response) {
+    try {
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
+      const { prisma } = await import('../../common/prisma');
+      const updated = await prisma.organization.update({
+        where: { id: orgId },
+        data: {
+          monthlyAiBudgetUsd: req.body?.monthlyAiBudgetUsd ?? null,
+          monthlyAiTokenLimit: req.body?.monthlyAiTokenLimit ?? null,
+        },
+        select: { monthlyAiBudgetUsd: true, monthlyAiTokenLimit: true },
+      });
+      return sendSuccess(res, updated);
+    } catch (err: any) {
+      return sendError(res, 'BAD_REQUEST', err.message || 'Failed to update AI budget', 400);
     }
   }
 }

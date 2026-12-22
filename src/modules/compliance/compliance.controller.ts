@@ -10,6 +10,7 @@ import {
   gdprForgetSchema,
 } from './compliance.types';
 import { sendSuccess, sendError } from '../../common/response';
+import { requireVerifiedOrgIdOrSend } from '../../common/utils/org-scope';
 
 export class ComplianceController {
   /**
@@ -17,8 +18,8 @@ export class ComplianceController {
    */
   public static async listAuditLogs(req: Request, res: Response) {
     try {
-      const orgId = req.headers['x-org-id'] as string;
-      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing x-org-id header', 400);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
 
       const parsed = listAuditLogsQuerySchema.safeParse(req.query);
       if (!parsed.success) {
@@ -37,8 +38,8 @@ export class ComplianceController {
    */
   public static async verifyMerkleIntegrity(req: Request, res: Response) {
     try {
-      const orgId = req.headers['x-org-id'] as string;
-      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing x-org-id header', 400);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
 
       const result = await AuditService.verifyIntegrity(orgId);
       return sendSuccess(res, result);
@@ -52,8 +53,8 @@ export class ComplianceController {
    */
   public static async listRetentionPolicies(req: Request, res: Response) {
     try {
-      const orgId = req.headers['x-org-id'] as string;
-      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing x-org-id header', 400);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
 
       const policies = await RetentionService.listPolicies(orgId);
       return sendSuccess(res, { policies });
@@ -67,9 +68,9 @@ export class ComplianceController {
    */
   public static async upsertRetentionPolicy(req: Request, res: Response) {
     try {
-      const orgId = req.headers['x-org-id'] as string;
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
       const userId = (req as any).user?.userId;
-      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing x-org-id header', 400);
 
       const parsed = upsertRetentionPolicySchema.safeParse(req.body);
       if (!parsed.success) {
@@ -88,9 +89,9 @@ export class ComplianceController {
    */
   public static async toggleLegalHold(req: Request, res: Response) {
     try {
-      const orgId = req.headers['x-org-id'] as string;
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
       const userId = (req as any).user?.userId;
-      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing x-org-id header', 400);
 
       const parsed = toggleLegalHoldSchema.safeParse(req.body);
       if (!parsed.success) {
@@ -109,9 +110,9 @@ export class ComplianceController {
    */
   public static async runPurge(req: Request, res: Response) {
     try {
-      const orgId = req.headers['x-org-id'] as string;
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
       const userId = (req as any).user?.userId;
-      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing x-org-id header', 400);
 
       const results = await RetentionService.runPurge(orgId, userId);
       return sendSuccess(res, { results });
@@ -120,14 +121,26 @@ export class ComplianceController {
     }
   }
 
+  public static async previewPurge(req: Request, res: Response) {
+    try {
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
+      const results = await RetentionService.previewPurge(orgId);
+      return sendSuccess(res, { results, dryRun: true });
+    } catch (err: any) {
+      return sendError(res, 'INTERNAL_ERROR', err.message || 'Failed to preview retention purge', 500);
+    }
+  }
+
   /**
    * Request Compliance Export (GDPR Takeout or Legal Discovery)
    */
   public static async requestExport(req: Request, res: Response) {
     try {
-      const orgId = req.headers['x-org-id'] as string;
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
       const userId = (req as any).user?.userId;
-      if (!orgId || !userId) return sendError(res, 'BAD_REQUEST', 'Missing context', 400);
+      if (!userId) return sendError(res, 'UNAUTHORIZED', 'Authentication required.', 401);
 
       const parsed = requestExportSchema.safeParse(req.body);
       if (!parsed.success) {
@@ -137,7 +150,26 @@ export class ComplianceController {
       const exportResult = await ComplianceService.requestExport(orgId, userId, parsed.data);
       return sendSuccess(res, exportResult, undefined, 201);
     } catch (err: any) {
-      return sendError(res, 'BAD_REQUEST', err.message || 'Failed to create compliance export', 400);
+      const status = err?.message?.startsWith('FORBIDDEN:') ? 403 : 400;
+      return sendError(res, status === 403 ? 'FORBIDDEN' : 'BAD_REQUEST', err.message || 'Failed to create compliance export', status);
+    }
+  }
+
+  /**
+   * ai_generated_code: Stream decrypted compliance export bundle for authorized organization download
+   */
+  public static async downloadExport(req: Request, res: Response) {
+    try {
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
+
+      const { fileName, content } = await ComplianceService.downloadExport(orgId, req.params.id);
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+      return res.status(200).send(content);
+    } catch (err: any) {
+      const status = err?.message?.includes('not found') ? 404 : 400;
+      return sendError(res, status === 404 ? 'NOT_FOUND' : 'BAD_REQUEST', err.message || 'Failed to download compliance export', status);
     }
   }
 
@@ -146,8 +178,8 @@ export class ComplianceController {
    */
   public static async listExports(req: Request, res: Response) {
     try {
-      const orgId = req.headers['x-org-id'] as string;
-      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing x-org-id header', 400);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
 
       const exportsList = await ComplianceService.listExports(orgId);
       return sendSuccess(res, { exports: exportsList });
@@ -161,9 +193,10 @@ export class ComplianceController {
    */
   public static async executeGdprForget(req: Request, res: Response) {
     try {
-      const orgId = req.headers['x-org-id'] as string;
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
       const userId = (req as any).user?.userId;
-      if (!orgId || !userId) return sendError(res, 'BAD_REQUEST', 'Missing context', 400);
+      if (!userId) return sendError(res, 'UNAUTHORIZED', 'Authentication required.', 401);
 
       const parsed = gdprForgetSchema.safeParse(req.body);
       if (!parsed.success) {
@@ -173,7 +206,8 @@ export class ComplianceController {
       const result = await ComplianceService.executeGdprForget(orgId, userId, parsed.data);
       return sendSuccess(res, result);
     } catch (err: any) {
-      return sendError(res, 'BAD_REQUEST', err.message || 'Failed to execute GDPR erasure', 400);
+      const status = err?.message?.startsWith('FORBIDDEN:') ? 403 : 400;
+      return sendError(res, status === 403 ? 'FORBIDDEN' : 'BAD_REQUEST', err.message || 'Failed to execute GDPR erasure', status);
     }
   }
 }

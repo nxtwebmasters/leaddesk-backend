@@ -3,6 +3,29 @@ import { z } from 'zod';
 import { AuthService } from './auth.service';
 import { sendSuccess, sendError } from '../../common/response';
 import { env } from '../../config/env';
+import { prisma } from '../../common/prisma';
+import { AuditService } from '../compliance/audit.service';
+
+async function auditAuth(email: string, action: string, userId?: string | null) {
+  const user = userId
+    ? { id: userId }
+    : await prisma.user.findUnique({ where: { email }, select: { id: true } });
+  const membership = user
+    ? await prisma.orgMembership.findFirst({
+        where: { userId: user.id, isActive: true },
+        select: { orgId: true },
+      })
+    : null;
+  if (!membership) return;
+  await AuditService.logSafe({
+    orgId: membership.orgId,
+    userId: user?.id || null,
+    action,
+    entityType: 'User',
+    entityId: user?.id || null,
+    payload: { email },
+  });
+}
 
 const loginSchema = z.object({
   email: z.string().email('Please enter a valid email address'),
@@ -51,6 +74,7 @@ export class AuthController {
       const result = await AuthService.login(email, password, req.cookies?.mfaTrustToken);
 
       if (!result) {
+        await auditAuth(email, 'LOGIN_FAILED');
         return sendError(res, 'INVALID_CREDENTIALS', 'Invalid email or password.', 401);
       }
 
@@ -66,6 +90,7 @@ export class AuthController {
       }
 
       res.cookie('refreshToken', result.refreshToken, COOKIE_OPTIONS);
+      await auditAuth(email, 'LOGIN_SUCCESS', result.user.id);
 
       return sendSuccess(res, {
         user: result.user,
@@ -223,6 +248,9 @@ export class AuthController {
     if (!result.success) {
       return sendError(res, result.code || 'BAD_REQUEST', result.message || 'Invalid or expired reset token', 400);
     }
+    if ((result as any).userId) {
+      await auditAuth('', 'PASSWORD_RESET', (result as any).userId);
+    }
 
     return sendSuccess(res, {
       message: 'Password reset successfully. You can now sign in with your new password.',
@@ -250,9 +278,15 @@ export class AuthController {
     const hash = crypto.createHash('sha256').update(rawToken).digest('hex');
     const prefix = `${rawToken.slice(0, 12)}...${rawToken.slice(-4)}`;
 
+    const expiresAt = new Date(Date.now() + 90 * 24 * 60 * 60 * 1000);
     await prisma.user.update({
       where: { id: userId },
-      data: { extensionTokenHash: hash, extensionTokenPrefix: prefix },
+      data: {
+        extensionTokenHash: hash,
+        extensionTokenPrefix: prefix,
+        extensionTokenExpiresAt: expiresAt,
+        extensionTokenScopes: ['capture:write', 'meetings:write', 'tasks:read'],
+      },
     });
 
     const memberships = await prisma.orgMembership.findMany({
@@ -263,6 +297,8 @@ export class AuthController {
     return sendSuccess(res, {
       token: rawToken,
       prefix,
+      expiresAt: expiresAt.toISOString(),
+      scopes: ['capture:write', 'meetings:write', 'tasks:read'],
       organizations: memberships.map((m) => m.organization),
     });
   }

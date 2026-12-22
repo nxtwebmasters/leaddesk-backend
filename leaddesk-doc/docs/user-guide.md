@@ -145,11 +145,22 @@ Configure the backend and database behavior using the following environment vari
 | `INITIAL_OWNER_NAME`| String| `Team Lead` | Default administrator display name |
 | `INITIAL_OWNER_TIMEZONE`| String| `Asia/Karachi` | Default administrator timezone |
 | `CORS_ORIGIN` | String | `http://localhost:4200` | Allowed origin for frontend requests |
-| `STORAGE_DRIVER` | String | `local` | Upload storage driver (`local`, `s3`) |
+| `APP_URL` | String | `http://localhost:4200` | Public app origin used for OAuth/SSO redirects. Docker Nginx proxies `/api` and `/scim` from this origin |
+| `ENCRYPTION_MASTER_KEY` | String | *(32+ char secret)* | Encrypts tenant secrets at rest. Required in production. Set before saving tenant credentials |
+| `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` / `VAPID_SUBJECT` | String | *(generated)* | Web Push keys. Production requires unique values from `npx web-push generate-vapid-keys` |
+| `STORAGE_DRIVER` | String | `local` | Upload storage driver (`local`, `minio`, `s3`) |
 | `STORAGE_LOCAL_PATH`| String| `/app/uploads` | Path to store file attachments inside container |
+| `STORAGE_MINIO_ENDPOINT` / `STORAGE_MINIO_BUCKET` / `STORAGE_MINIO_REGION` / `STORAGE_MINIO_ACCESS_KEY` / `STORAGE_MINIO_SECRET_KEY` | String | empty / `leaddesk` / `us-east-1` | Required only when `STORAGE_DRIVER` is `minio` or `s3` |
+| `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASS` / `SMTP_FROM` | String | empty / `587` | Optional platform SMTP fallback. Tenants configure SMTP at `/settings/email` |
+| `GEMINI_API_KEY` / `GEMINI_MODEL` | String | empty / `gemini-2.5-flash` | Optional platform Gemini fallback. Tenants save AI keys at `/settings/ai` |
+| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` / `GOOGLE_REDIRECT_URI` | String | empty | Platform Google Calendar OAuth app. Redirect: `{APP_URL}/api/v1/calendar/oauth/callback/google` |
+| `MICROSOFT_CLIENT_ID` / `MICROSOFT_CLIENT_SECRET` / `MICROSOFT_TENANT_ID` / `MICROSOFT_REDIRECT_URI` | String | empty / `common` | Platform Microsoft 365 Calendar OAuth app. Redirect: `{APP_URL}/api/v1/calendar/oauth/callback/microsoft` |
+| `ALLOWED_EXTENSION_IDS` | String | empty | Comma-separated browser extension IDs allowed by production CORS |
 | `PR_REVIEW_ENABLE_SANDBOX_TESTS` | Boolean | `false` | Enable isolated Docker sandbox test execution during AI PR reviews |
 | `PR_REVIEW_SANDBOX_TIMEOUT_MS` | Number | `45000` | Timeout in ms for isolated sandbox test execution |
 | `PR_REVIEW_MAX_DIFF_BYTES` | Number | `180000` | Maximum unified diff payload size retrieved per PR review |
+
+Customer tokens (GitHub PAT, Jira API token, Slack webhook URL, tenant AI keys, org SMTP passwords) are **not** deployment environment variables. Configure them in the app UI. Full operator steps: `leaddesk-skeleton-project/SAAS_ENABLEMENT.md`.
 
 ---
 
@@ -245,15 +256,23 @@ cat leaddesk_backup_20261122.sql | docker exec -i leaddesk-postgres psql -U lead
 LeadDesk monitors pull request lifecycles to detect review bottlenecks before sprint milestones slip.
 
 ### GitHub Webhook Configuration
-1. Navigate to your GitHub Repository or Organization Settings &rarr; **Webhooks** &rarr; **Add Webhook**.
-2. **Payload URL:** `http://<your-host>:4000/api/v1/integrations/github/webhook`
-3. **Content type:** Select `application/json`.
-4. **Secret:** Paste your shared webhook secret (must match `GITHUB_WEBHOOK_SECRET` in `.env`).
-5. **Which events would you like to trigger this webhook?:** Choose *Let me select individual events*:
+1. Create a GitHub integration in `/settings/integrations` and copy the generated **Inbound Webhook URL** and **Inbound Webhook Secret**.
+2. Navigate to your GitHub Repository or Organization Settings &rarr; **Webhooks** &rarr; **Add Webhook**.
+3. **Payload URL:** `{APP_URL}/api/v1/integrations/webhooks/github/<integrationId>`
+4. **Content type:** Select `application/json`.
+5. **Secret:** Paste the inbound webhook secret copied from the integration card. There is no `GITHUB_WEBHOOK_SECRET` environment variable.
+6. **Which events would you like to trigger this webhook?:** Choose *Let me select individual events*:
    - Check **Pull requests**
    - Check **Pull request reviews**
    - Check **Workflow runs** / **Check runs**
-6. Click **Add webhook**.
+7. Click **Add webhook**.
+
+### GitLab Webhook Configuration
+1. Create a GitLab integration in `/settings/integrations` and copy the inbound webhook URL and secret.
+2. GitLab project **Settings &rarr; Webhooks**:
+   - URL: `{APP_URL}/api/v1/integrations/webhooks/gitlab/<integrationId>`
+   - Secret token: the integration webhook secret (`X-Gitlab-Token`)
+   - Trigger: Merge request events
 
 ### Review Latency SLA Metrics
 LeadDesk automatically tracks:
@@ -265,12 +284,20 @@ LeadDesk automatically tracks:
 ## 2.2 Jira Cloud & Linear 2-Way Issue Sync Setup
 
 ### Jira Cloud Webhook Setup
-1. In Jira Settings &rarr; **System** &rarr; **Webhooks**.
-2. Click **Create a Webhook**.
-3. **URL:** `http://<your-host>:4000/api/v1/integrations/jira/webhook`
-4. **Issue-related events:** Check `Created`, `Updated`, `Deleted`.
-5. **JQL Filter:** `project = "ENG" AND type in (Story, Bug, Task)`
-6. Save webhook.
+1. Create a Jira integration in `/settings/integrations` with the Atlassian account email, API token, and site URL. Copy the inbound webhook URL and secret.
+2. In Jira Settings &rarr; **System** &rarr; **Webhooks**.
+3. Click **Create a Webhook**.
+4. **URL:** `{APP_URL}/api/v1/integrations/webhooks/jira/<integrationId>`
+5. **Secret:** Paste the integration webhook secret.
+6. **Issue-related events:** Check `Created`, `Updated`, `Deleted`.
+7. **JQL Filter:** `project = "ENG" AND type in (Story, Bug, Task)`
+8. Save webhook.
+
+### Linear Webhook Setup
+1. Create a Linear integration and copy the inbound webhook URL and secret.
+2. Linear **Settings &rarr; API &rarr; Webhooks**:
+   - URL: `{APP_URL}/api/v1/integrations/webhooks/linear/<integrationId>`
+   - Secret: the integration webhook secret
 
 ### Issue Status Mapping Matrix
 
@@ -287,14 +314,12 @@ LeadDesk automatically tracks:
 ## 2.3 Slack & Microsoft Teams Apps & Capture Bot Setup
 
 ### Slack App Configuration
-1. Go to [api.slack.com/apps](https://api.slack.com/apps) &rarr; **Create New App** &rarr; *From an app manifest*.
-2. Add a Slash Command:
-   - **Command:** `/leaddesk`
-   - **Request URL:** `http://<your-host>:4000/api/v1/integrations/slack/events`
-   - **Usage Hint:** `capture <thought, task, or meeting note>`
-3. Add Incoming Webhooks:
-   - Configure channel `#eng-incidents` for P0 production alerts.
-   - Configure channel `#team-leads` for daily focus time digests.
+1. Create a Slack integration in `/settings/integrations`.
+2. Go to [api.slack.com/apps](https://api.slack.com/apps) &rarr; **Create New App**.
+3. Copy the Slack **Signing Secret** into the integration webhook secret so inbound requests can be verified.
+4. Event Request URL: `{APP_URL}/api/v1/integrations/webhooks/slack/<integrationId>`
+5. Interactive actions URL: `{APP_URL}/api/v1/integrations/actions/slack`
+6. Add Incoming Webhooks and paste the Slack webhook URL into the integration outbound webhook field.
 
 ### Omni-Capture via Slack
 Engineers can capture action items without switching out of Slack:
@@ -305,11 +330,15 @@ The item immediately appears in the LeadDesk **Quick Inbox (`/inbox`)** with `NE
 
 ---
 
-## 2.4 External Calendar Hub Sync (ICS & Webhooks)
+## 2.4 External Calendar Hub Sync (OAuth, ICS & iCal)
 
-1. Navigate to **Calendar Hub (`/calendar`)**.
-2. Click **"Sync External Calendar"**.
-3. Paste your corporate calendar ICS feed URL (Google Calendar private address in iCal format or Outlook ICS link).
+Two-way Google Calendar and Microsoft 365 sync uses **platform** OAuth apps. The operator sets `GOOGLE_CLIENT_*` and `MICROSOFT_CLIENT_*` in deployment `.env`. Each user then connects their own account; tokens are stored encrypted per user.
+
+1. Register the OAuth redirect URIs:
+   - Google: `{APP_URL}/api/v1/calendar/oauth/callback/google`
+   - Microsoft: `{APP_URL}/api/v1/calendar/oauth/callback/microsoft`
+2. Open `/settings/calendar-sync` and click **Connect Google** or **Connect Microsoft 365**.
+3. ICS import remains available on the same page for Google/Outlook/Apple feeds that do not use OAuth.
 4. LeadDesk parses recurring meetings, calculates total weekly meeting hours, and highlights protected focus blocks (e.g. Focus Wednesdays).
 
 ---
@@ -323,9 +352,9 @@ LeadDesk supports enterprise identity federation using SAML 2.0.
 2. Select **SAML 2.0** and click **Next**.
 3. **General Settings:** Set App Name to `LeadDesk`.
 4. **Configure SAML:**
-   - **Single Sign-On URL (ACS URL):** `http://<your-host>:4000/api/v1/auth/sso/saml/callback`
+   - **Single Sign-On URL (ACS URL):** `{APP_URL}/api/v1/auth/sso/callback`
    - Check *Use this for Recipient URL and Destination URL*.
-   - **Audience URI (SP Entity ID):** `https://leaddesk.internal/saml/metadata`
+   - **Audience URI (SP Entity ID):** `{APP_URL}/api/v1/auth/sso/metadata/<orgId>`
    - **Name ID format:** `EmailAddress`
    - **Application username:** `Email`
 5. **Attribute Statements (SAML Claims):**
@@ -338,7 +367,7 @@ LeadDesk supports enterprise identity federation using SAML 2.0.
 | `department` | Unspecified | `user.department` |
 
 6. Download the **Identity Provider metadata XML** or copy the **SSO Target URL** and **X.509 Certificate**.
-7. In LeadDesk, navigate to **Org Settings (`/settings/organization`)** as an `OWNER` or `ORG_ADMIN`, paste the IdP credentials, and save.
+7. In LeadDesk, navigate to **SSO & SCIM (`/settings/sso`)** as an `OWNER` or `ORG_ADMIN`, paste the IdP credentials, and save.
 
 ---
 
@@ -347,9 +376,9 @@ LeadDesk supports enterprise identity federation using SAML 2.0.
 1. In the Microsoft Entra admin center &rarr; **Enterprise Applications** &rarr; **New application** &rarr; **Create your own application**.
 2. Select **Set up single sign-on** &rarr; **SAML**.
 3. **Basic SAML Configuration:**
-   - **Identifier (Entity ID):** `https://leaddesk.internal/saml/metadata`
-   - **Reply URL (Assertion Consumer Service URL):** `http://<your-host>:4000/api/v1/auth/sso/saml/callback`
-   - **Sign on URL:** `http://<your-host>:4200/login`
+   - **Identifier (Entity ID):** `{APP_URL}/api/v1/auth/sso/metadata/<orgId>`
+   - **Reply URL (Assertion Consumer Service URL):** `{APP_URL}/api/v1/auth/sso/callback`
+   - **Sign on URL:** `{APP_URL}/login`
 4. **Attributes & Claims:** Map `emailaddress` to `user.mail` and `name` to `user.displayname`.
 5. Download **Certificate (Base64)** and upload into LeadDesk Organization Settings.
 
@@ -361,8 +390,8 @@ LeadDesk supports enterprise identity federation using SAML 2.0.
 2. Enter App Name: `LeadDesk`.
 3. Copy Google SSO URL and download the Google X.509 certificate.
 4. **Service Provider Details:**
-   - **ACS URL:** `http://<your-host>:4000/api/v1/auth/sso/saml/callback`
-   - **Entity ID:** `https://leaddesk.internal/saml/metadata`
+   - **ACS URL:** `{APP_URL}/api/v1/auth/sso/callback`
+   - **Entity ID:** `{APP_URL}/api/v1/auth/sso/metadata/<orgId>`
 5. Set Name ID to **Primary email**.
 6. Map Attributes: `email` &rarr; `Primary email`, `displayName` &rarr; `First name` + `Last name`.
 7. Turn ON service access for your organization units.
@@ -374,10 +403,10 @@ LeadDesk supports enterprise identity federation using SAML 2.0.
 LeadDesk provides an RFC 7644-compliant SCIM 2.0 API allowing Okta or Azure AD to automatically provision and de-provision user accounts.
 
 ### Provisioning Setup
-1. In LeadDesk, navigate to **Org Settings (`/settings/organization`)**.
+1. In LeadDesk, navigate to **SSO & SCIM (`/settings/sso`)**.
 2. Under **SCIM 2.0 Directory Sync**, click **Generate SCIM Bearer Token**. Copy the token.
 3. In Okta / Azure AD &rarr; Application Provisioning Settings:
-   - **SCIM connector base URL:** `http://<your-host>:4000/api/v1/scim/v2`
+   - **SCIM connector base URL:** `{APP_URL}/scim/v2`
    - **Unique user identifier attribute:** `userName` (mapped to email)
    - **Authentication Mode:** `HTTP Header / Bearer Token`
    - Paste your LeadDesk SCIM Bearer Token.
@@ -601,7 +630,7 @@ If the Merkle verifier in `/compliance` reports an integrity failure:
 Every database query is strictly scoped by the active tenant organization via the `x-org-id` header. Data across tasks, notes, members, DORA metrics, audit logs, and vector memory embeddings are partitioned per organization, ensuring zero cross-tenant leakage.
 
 #### Q: How do I configure Enterprise SAML 2.0 SSO?
-Navigate to `/settings/organization` as an `OWNER` or `ORG_ADMIN`. Enter your Identity Provider SSO Target URL, Entity ID / Issuer, and paste your public X.509 certificate. In Okta / Azure AD, set the ACS Callback URL to `http://<your-host>:4000/api/v1/auth/sso/saml/callback`.
+Navigate to `/settings/sso` as an `OWNER` or `ORG_ADMIN`. Enter your Identity Provider SSO Target URL, Entity ID / Issuer, and paste your public X.509 certificate. In Okta / Azure AD, set the ACS Callback URL to `{APP_URL}/api/v1/auth/sso/callback`.
 
 #### Q: How are DORA 4 metrics calculated?
 Deployment Frequency and Lead Time for Changes are computed from CI/CD production deployment logs and merged PR timestamps. Change Failure Rate is the percentage of deployments linked to a production incident. Time to Restore Service (MTTR) is the elapsed time from incident trigger to resolved state.

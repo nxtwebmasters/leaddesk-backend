@@ -105,6 +105,9 @@ model User {
   externalIcsUrl            String?
   extensionTokenHash        String?         @unique
   extensionTokenPrefix      String?
+  // ai_generated_code: Scoped and expiring extension API tokens
+  extensionTokenExpiresAt   DateTime?
+  extensionTokenScopes      String[]        @default(["capture:write", "meetings:write", "tasks:read"])
   externalId                String?
   mfaEnabled                Boolean         @default(false)
   mfaSecretEncrypted        String?         @db.Text
@@ -146,21 +149,32 @@ model User {
   aiReviewDecisions         AiPrReviewDecision[]  @relation("AiReviewDecisionActor")
   aiReviewAuditLogs         AiPrReviewAuditLog[]  @relation("AiReviewAuditActor")
   intakeLinksCreated        IntakeLink[]          @relation("IntakeLinkCreator")
+  // ai_generated_code: Relations for Phase 3 & 4 enterprise features
+  aiUsageLogs               AiUsageLog[]
+  calendarConnections       CalendarConnection[]
+  preMeetingDossiers        PreMeetingDossier[]
+  automationRules           AutomationRule[]
+  evidenceAsLead            MemberEvidenceEntry[] @relation("EvidenceLead")
+  evidenceAsMember          MemberEvidenceEntry[] @relation("EvidenceMember")
 
   @@map("users")
 }
 
 model RefreshToken {
-  id         String    @id @default(uuid()) @db.Uuid
-  tokenHash  String    @unique
-  expiresAt  DateTime
-  revokedAt  DateTime?
-  createdAt  DateTime  @default(now())
+  id                  String    @id @default(uuid()) @db.Uuid
+  tokenHash           String    @unique
+  // ai_generated_code: Refresh token family tracking for reuse detection
+  familyId            String?   @db.Uuid
+  replacedByTokenHash String?
+  expiresAt           DateTime
+  revokedAt           DateTime?
+  createdAt           DateTime  @default(now())
 
-  userId     String    @db.Uuid
-  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId              String    @db.Uuid
+  user                User      @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId])
+  @@index([familyId])
   @@index([expiresAt])
   @@map("refresh_tokens")
 }
@@ -206,6 +220,7 @@ model InboxItem {
   idempotencyKey      String?         @unique
   convertedEntityType String?
   convertedEntityId   String?         @db.Uuid
+  archivedAt          DateTime?
   capturedAt          DateTime        @default(now())
   processedAt         DateTime?
   createdAt           DateTime        @default(now())
@@ -328,6 +343,8 @@ model Meeting {
   notesMarkdown  String?         @db.Text
   sourceSystem   String?
   externalMeetingId String?
+  // ai_generated_code: Retention ARCHIVE marker; meetings have no ARCHIVED status enum
+  archivedAt     DateTime?
   createdAt      DateTime        @default(now())
   updatedAt      DateTime        @updatedAt
 
@@ -468,10 +485,12 @@ model CalendarEvent {
 }
 
 model Reminder {
-  id        String         @id @default(uuid()) @db.Uuid
-  title     String
-  remindAt  DateTime
-  status    ReminderStatus @default(PENDING)
+  id           String         @id @default(uuid()) @db.Uuid
+  title        String
+  // ai_generated_code: Distinguish automated 15m pre-meeting warnings from custom user reminders
+  reminderType String         @default("CUSTOM")
+  remindAt     DateTime
+  status       ReminderStatus @default(PENDING)
   sentAt    DateTime?
   createdAt DateTime       @default(now())
 
@@ -615,6 +634,14 @@ model NotificationPreference {
   quietHoursStart            String   @default("22:00")
   quietHoursEnd              String   @default("08:00")
   bypassQuietForUrgent       Boolean  @default(true)
+  // ai_generated_code: Configurable per-user briefing and weekly digest schedule
+  morningBriefTime           String   @default("09:00")
+  eodSweepTime               String   @default("17:00")
+  workDays                   Int[]    @default([1, 2, 3, 4, 5])
+  weeklyDigestEnabled        Boolean  @default(false)
+  weeklyDigestDay            Int      @default(5)
+  weeklyDigestTime           String   @default("16:00")
+  weeklyDigestAudience       String   @default("CTO")
 
   createdAt                  DateTime @default(now())
   updatedAt                  DateTime @updatedAt
@@ -650,7 +677,13 @@ model Organization {
   name           String
   slug           String          @unique
   domain         String?
+  // ai_generated_code: DNS domain verification fields to prevent unverified SSO lockout
+  domainVerifiedAt        DateTime?
+  domainVerificationToken String?
   logoUrl        String?
+  // ai_generated_code: Per-org monthly AI cost and token guardrails
+  monthlyAiBudgetUsd      Float?
+  monthlyAiTokenLimit     Int?
   createdAt      DateTime        @default(now())
   updatedAt      DateTime        @updatedAt
 
@@ -699,6 +732,15 @@ model Organization {
   aiReviewAuditLogs AiPrReviewAuditLog[]
   intakeItems       IntakeItem[]
   conversionProfiles ConversionProfile[]
+  // ai_generated_code: Enterprise platform, AI governance, calendar, and automation relations
+  backgroundJobs    BackgroundJob[]
+  aiUsageLogs       AiUsageLog[]
+  learnedReviewRules AiPrReviewLearnedRule[]
+  calendarConnections CalendarConnection[]
+  preMeetingDossiers  PreMeetingDossier[]
+  automationRules   AutomationRule[]
+  automationLogs    AutomationExecutionLog[]
+  memberEvidence    MemberEvidenceEntry[]
 
   @@map("organizations")
 }
@@ -776,6 +818,8 @@ model OrgMembership {
   role               OrgRole         @default(MEMBER)
   title              String?
   department         String?
+  // ai_generated_code: Per-organization SCIM external identifier (isolated per tenant)
+  externalId         String?
   isActive           Boolean         @default(true)
   grantedPermissions String[]        @default([])
   revokedPermissions String[]        @default([])
@@ -1045,6 +1089,10 @@ model IntakeItem {
   attachments     Json?              // [{ name, url }]
   raw             Json?              // Original source payload
   triageStatus    IntakeTriageStatus @default(NEW)
+  // ai_generated_code: AI auto-triage recommendations and duplicate detection candidates
+  aiTriageData        Json?
+  aiTriagedAt         DateTime?
+  duplicateCandidates Json?
   sourceCreatedAt DateTime?
   sourceUpdatedAt DateTime?
   lastSyncedAt    DateTime           @default(now())
@@ -1144,6 +1192,9 @@ model Deployment {
 
   workspaceId        String?               @db.Uuid
   workspace          Workspace?            @relation(fields: [workspaceId], references: [id], onDelete: SetNull)
+  // ai_generated_code: Optional team and PR correlation for accurate lead-time tracking
+  teamId             String?               @db.Uuid
+  pullRequestWatchId String?               @db.Uuid
 
   incidents          Incident[]
 
@@ -1179,6 +1230,11 @@ model Incident {
   recoveryTimeMinutes Int?              // MTTR latency
   rootCause           String?           @db.Text
   isChangeFailure     Boolean           @default(true)
+  // ai_generated_code: Team/workspace scoping and external incident source correlation (PagerDuty/Opsgenie/Datadog)
+  workspaceId         String?           @db.Uuid
+  teamId              String?           @db.Uuid
+  externalId          String?
+  sourceSystem        String?
   createdAt           DateTime          @default(now())
   updatedAt           DateTime          @updatedAt
 
@@ -1289,6 +1345,7 @@ model AuditLog {
   payload      Json?        // Change delta / metadata
   prevHash     String       // SHA-256 hash of previous log in this org (or 'GENESIS')
   hash         String       // SHA-256 hash of (prevHash + orgId + action + entityType + entityId + timestamp + JSON(payload))
+  archivedAt   DateTime?
   createdAt    DateTime     @default(now())
 
   orgId        String       @db.Uuid
@@ -1325,6 +1382,8 @@ model ComplianceExport {
   type           String       // "GDPR_TAKEOUT", "LEGAL_DISCOVERY", "AUDIT_REPORT"
   status         String       @default("COMPLETED") // "PENDING", "PROCESSING", "COMPLETED", "FAILED"
   downloadUrl    String?
+  // ai_generated_code: Persisted encrypted storage key for downloadable compliance exports
+  storageKey     String?
   filter         Json?        // Target User / criteria
   fileSizeBytes  Int?
   recordCount    Int          @default(0)
@@ -1346,20 +1405,27 @@ model ComplianceExport {
 // ==========================================
 
 model SemanticMemory {
-  id           String       @id @default(uuid()) @db.Uuid
-  entityType   String       // "DECISION", "NOTE", "INCIDENT", "MEETING", "RFC"
-  entityId     String?
-  title        String
-  content      String       @db.Text
-  embedding    Float[]      // Normalized vector embedding for cosine similarity search
-  metadata     Json?
-  createdAt    DateTime     @default(now())
-  updatedAt    DateTime     @updatedAt
+  id             String       @id @default(uuid()) @db.Uuid
+  entityType     String       // "DECISION", "NOTE", "INCIDENT", "MEETING", "RFC", "PR_REVIEW"
+  entityId       String?
+  title          String
+  content        String       @db.Text
+  embedding      Float[]      // Normalized vector embedding for cosine similarity search
+  // ai_generated_code: Visibility scoping, owner isolation, and embedding metadata for hybrid RAG
+  visibility     String       @default("ORG") // "PERSONAL" | "TEAM" | "ORG"
+  ownerUserId    String?      @db.Uuid
+  embeddingModel String?
+  metadata       Json?
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
 
-  orgId        String       @db.Uuid
-  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  orgId          String       @db.Uuid
+  organization   Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  chunks         SemanticMemoryChunk[]
 
   @@index([orgId, entityType])
+  @@index([orgId, visibility, ownerUserId])
   @@index([orgId, createdAt])
   @@map("semantic_memories")
 }
@@ -1537,6 +1603,10 @@ model AiPrReviewSession {
   draftSummary           String?               @db.Text
   progressPercent        Int                   @default(0)
   currentStage           String?
+  // ai_generated_code: Deterministic blast-radius risk score and recommended reviewers
+  riskScore              Int?
+  riskFactors            Json?
+  recommendedReviewers   Json?
   lastError              String?               @db.Text
   publishedAt            DateTime?
   createdAt              DateTime              @default(now())
@@ -1834,6 +1904,278 @@ model AiPrReviewAuditLog {
   @@index([sessionId, createdAt])
   @@map("ai_pr_review_audit_logs")
 }
+
+// ==========================================
+// V4 ENTERPRISE SECURITY, QUEUE, HYBRID RAG & LEAD AUTOMATION
+// ==========================================
+
+// ai_generated_code: SAML 2.0 AuthnRequest tracking for InResponseTo validation
+model SamlAuthRequest {
+  id        String    @id @default(uuid()) @db.Uuid
+  requestId String    @unique
+  orgId     String    @db.Uuid
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([orgId, expiresAt])
+  @@map("saml_auth_requests")
+}
+
+// ai_generated_code: SAML 2.0 Assertion ID replay protection cache
+model SamlAssertionReplay {
+  id          String   @id @default(uuid()) @db.Uuid
+  assertionId String   @unique
+  orgId       String   @db.Uuid
+  expiresAt   DateTime
+  createdAt   DateTime @default(now())
+
+  @@index([expiresAt])
+  @@map("saml_assertion_replays")
+}
+
+// ai_generated_code: Single-use 60-second SSO auth code exchanged via POST instead of JWT in URL
+model SsoAuthCode {
+  id          String    @id @default(uuid()) @db.Uuid
+  codeHash    String    @unique
+  userId      String    @db.Uuid
+  orgId       String    @db.Uuid
+  accessToken String    @db.Text
+  expiresAt   DateTime
+  usedAt      DateTime?
+  createdAt   DateTime  @default(now())
+
+  @@index([expiresAt])
+  @@map("sso_auth_codes")
+}
+
+// ai_generated_code: Postgres-backed rate limiting buckets for multi-replica safe throttling
+model RateLimitBucket {
+  id        String   @id @default(uuid()) @db.Uuid
+  bucketKey String   @unique
+  count     Int      @default(1)
+  resetAt   DateTime
+  updatedAt DateTime @updatedAt
+
+  @@index([resetAt])
+  @@map("rate_limit_buckets")
+}
+
+// ai_generated_code: Postgres SKIP LOCKED durable background job queue with retries & DLQ
+model BackgroundJob {
+  id             String        @id @default(uuid()) @db.Uuid
+  orgId          String?       @db.Uuid
+  organization   Organization? @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  type           String        // e.g. "PR_REVIEW_RUN", "INTEGRATION_SYNC", "RETENTION_PURGE", "BRIEFING_DELIVER", "DOSSIER_BUILD", "VECTOR_INDEX", "INTAKE_TRIAGE"
+  payload        Json
+  status         String        @default("PENDING") // "PENDING" | "RUNNING" | "COMPLETED" | "FAILED" | "DEAD_LETTER"
+  runAt          DateTime      @default(now())
+  attempts       Int           @default(0)
+  maxAttempts    Int           @default(5)
+  lockedAt       DateTime?
+  lockedBy       String?
+  lastError      String?       @db.Text
+  idempotencyKey String?       @unique
+  completedAt    DateTime?
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+
+  @@index([status, runAt])
+  @@index([orgId, type, status])
+  @@map("background_jobs")
+}
+
+// ai_generated_code: Chunked vector storage for hybrid semantic + BM25 RAG retrieval
+model SemanticMemoryChunk {
+  id         String         @id @default(uuid()) @db.Uuid
+  memoryId   String         @db.Uuid
+  memory     SemanticMemory @relation(fields: [memoryId], references: [id], onDelete: Cascade)
+  chunkIndex Int
+  content    String         @db.Text
+  embedding  Float[]
+  createdAt  DateTime       @default(now())
+
+  @@unique([memoryId, chunkIndex])
+  @@index([memoryId])
+  @@map("semantic_memory_chunks")
+}
+
+// ai_generated_code: Per-org, per-user daily cache for AI Daily Coach briefs
+model DailyCoachCache {
+  id        String   @id @default(uuid()) @db.Uuid
+  orgId     String   @db.Uuid
+  userId    String   @db.Uuid
+  dateKey   String   // YYYY-MM-DD in user timezone
+  briefJson Json
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([orgId, userId, dateKey])
+  @@map("daily_coach_caches")
+}
+
+// ai_generated_code: Per-organization AI token and USD usage metering log
+model AiUsageLog {
+  id               String       @id @default(uuid()) @db.Uuid
+  orgId            String       @db.Uuid
+  organization     Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  userId           String?      @db.Uuid
+  user             User?        @relation(fields: [userId], references: [id], onDelete: SetNull)
+  module           String       // "PR_REVIEW" | "RAG" | "DAILY_COACH" | "INTAKE_TRIAGE" | "AGENDA" | "QBR" | "WEEKLY_DIGEST"
+  provider         String
+  model            String
+  promptTokens     Int          @default(0)
+  completionTokens Int          @default(0)
+  estimatedCostUsd Float        @default(0)
+  createdAt        DateTime     @default(now())
+
+  @@index([orgId, createdAt])
+  @@index([orgId, module])
+  @@map("ai_usage_logs")
+}
+
+// ai_generated_code: Repo-scoped conventions learned from human FALSE_POSITIVE dismissals & edits
+model AiPrReviewLearnedRule {
+  id           String       @id @default(uuid()) @db.Uuid
+  orgId        String       @db.Uuid
+  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  repository   String       // "*" or "owner/repo"
+  category     String
+  pattern      String       @db.Text
+  guidance     String       @db.Text
+  sourceCount  Int          @default(1)
+  isActive     Boolean      @default(true)
+  createdAt    DateTime     @default(now())
+  updatedAt    DateTime     @updatedAt
+
+  @@index([orgId, repository, isActive])
+  @@map("ai_pr_review_learned_rules")
+}
+
+// ai_generated_code: Postgres-backed cache for PR context intelligence (multi-replica safe)
+model AiPrReviewContextCache {
+  id                 String   @id @default(uuid()) @db.Uuid
+  orgId              String   @db.Uuid
+  pullRequestWatchId String   @db.Uuid
+  headCommitSha      String
+  cacheKey           String   @unique
+  contextJson        Json
+  expiresAt          DateTime
+  createdAt          DateTime @default(now())
+
+  @@index([pullRequestWatchId])
+  @@index([expiresAt])
+  @@map("ai_pr_review_context_caches")
+}
+
+// ai_generated_code: 2-way Google Calendar & Microsoft 365 Graph OAuth connections
+model CalendarConnection {
+  id                    String       @id @default(uuid()) @db.Uuid
+  orgId                 String       @db.Uuid
+  organization          Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  userId                String       @db.Uuid
+  user                  User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  provider              String       // "GOOGLE" | "MICROSOFT"
+  accountEmail          String?
+  calendarId            String       @default("primary")
+  accessTokenEncrypted  String       @db.Text
+  refreshTokenEncrypted String?      @db.Text
+  tokenExpiresAt        DateTime?
+  deltaSyncToken        String?      @db.Text
+  autoShieldFocusTime   Boolean      @default(false)
+  focusBlockMinutes     Int          @default(90)
+  lastSyncedAt          DateTime?
+  createdAt             DateTime     @default(now())
+  updatedAt             DateTime     @updatedAt
+
+  @@unique([userId, provider])
+  @@index([orgId, userId])
+  @@map("calendar_connections")
+}
+
+// ai_generated_code: Cached 15-minute Pre-Meeting Prep Dossiers correlating attendees with tasks, PRs, follow-ups & decisions
+model PreMeetingDossier {
+  id           String       @id @default(uuid()) @db.Uuid
+  orgId        String       @db.Uuid
+  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  userId       String       @db.Uuid
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  meetingId    String       @unique @db.Uuid
+  attendees    String[]     @default([])
+  summary      String       @db.Text
+  dossierJson  Json
+  generatedAt  DateTime     @default(now())
+  updatedAt    DateTime     @updatedAt
+
+  @@index([orgId, userId])
+  @@map("pre_meeting_dossiers")
+}
+
+// ai_generated_code: Configurable Smart Delegation & SLA Escalation automation rules
+model AutomationRule {
+  id               String                   @id @default(uuid()) @db.Uuid
+  orgId            String                   @db.Uuid
+  organization     Organization             @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  userId           String                   @db.Uuid
+  user             User                     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  name             String
+  triggerType      String                   // "DELEGATED_OVERDUE" | "FOLLOWUP_DUE" | "PR_STALLED" | "MEETING_ACTION_CREATED"
+  conditionsJson   Json                     // e.g. { hoursOverdue: 24, priorities: ["HIGH", "URGENT"] }
+  actionType       String                   // "SEND_NUDGE" | "ESCALATE_LEAD" | "CREATE_FOLLOWUP" | "SYNC_TICKET"
+  actionConfigJson Json                     // e.g. { channel: "SLACK", messageTemplate: "..." }
+  autopilot        Boolean                  @default(false) // false = draft for human approval, true = auto-execute
+  isEnabled        Boolean                  @default(true)
+  createdAt        DateTime                 @default(now())
+  updatedAt        DateTime                 @updatedAt
+
+  logs             AutomationExecutionLog[]
+
+  @@index([orgId, isEnabled, triggerType])
+  @@map("automation_rules")
+}
+
+// ai_generated_code: Execution history and pending approval drafts for automation rules
+model AutomationExecutionLog {
+  id               String         @id @default(uuid()) @db.Uuid
+  orgId            String         @db.Uuid
+  organization     Organization   @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  ruleId           String         @db.Uuid
+  rule             AutomationRule @relation(fields: [ruleId], references: [id], onDelete: Cascade)
+  targetEntityType String         // "TASK" | "FOLLOWUP" | "PR" | "MEETING_ACTION"
+  targetEntityId   String
+  status           String         @default("DRAFT") // "DRAFT" | "APPROVED" | "EXECUTED" | "DISMISSED" | "FAILED"
+  draftMessage     String?        @db.Text
+  resultJson       Json?
+  executedAt       DateTime       @default(now())
+
+  @@index([orgId, status, executedAt])
+  @@index([ruleId, targetEntityId])
+  @@map("automation_execution_logs")
+}
+
+// ai_generated_code: Private 1:1 continuous performance & career growth evidence log per direct report
+model MemberEvidenceEntry {
+  id           String       @id @default(uuid()) @db.Uuid
+  orgId        String       @db.Uuid
+  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  leadId       String       @db.Uuid
+  lead         User         @relation("EvidenceLead", fields: [leadId], references: [id], onDelete: Cascade)
+  memberId     String       @db.Uuid
+  member       User         @relation("EvidenceMember", fields: [memberId], references: [id], onDelete: Cascade)
+  category     String       // "SHIPPED_PR" | "CODE_REVIEW" | "INCIDENT_RESOLVED" | "DECISION_LED" | "TASK_DELIVERED" | "KUDOS" | "COACHING"
+  title        String
+  description  String?      @db.Text
+  impactLevel  String       @default("MEDIUM") // "LOW" | "MEDIUM" | "HIGH" | "EXCEPTIONAL"
+  sourceType   String?      // "PR" | "TASK" | "INCIDENT" | "DECISION" | "MANUAL"
+  sourceId     String?
+  sourceUrl    String?
+  occurredAt   DateTime     @default(now())
+  createdAt    DateTime     @default(now())
+
+  @@index([orgId, leadId, memberId, occurredAt])
+  @@map("member_evidence_entries")
+}
+
 
 
 

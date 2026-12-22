@@ -11,6 +11,7 @@ import {
   updateKeyResultSchema,
 } from './engops.types';
 import { sendSuccess, sendError } from '../../common/response';
+import { requireVerifiedOrgIdOrSend } from '../../common/utils/org-scope';
 
 export class EngOpsController {
   /**
@@ -18,11 +19,15 @@ export class EngOpsController {
    */
   public static async getDoraScorecard(req: Request, res: Response) {
     try {
-      const orgId = req.headers['x-org-id'] as string;
-      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing x-org-id header', 400);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
 
       const days = req.query.days ? parseInt(req.query.days as string, 10) : 30;
-      const scorecard = await DoraService.getDoraScorecard(orgId, days);
+      const scorecard = await DoraService.getDoraScorecard(orgId, days, {
+        workspaceId: typeof req.query.workspaceId === 'string' ? req.query.workspaceId : undefined,
+        teamId: typeof req.query.teamId === 'string' ? req.query.teamId : undefined,
+        serviceName: typeof req.query.serviceName === 'string' ? req.query.serviceName : undefined,
+      });
       return sendSuccess(res, scorecard);
     } catch (err: any) {
       console.error('[getDoraScorecard Error]', err);
@@ -35,8 +40,8 @@ export class EngOpsController {
    */
   public static async recordDeployment(req: Request, res: Response) {
     try {
-      const orgId = req.headers['x-org-id'] as string;
-      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing x-org-id header', 400);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
 
       const parsed = recordDeploymentSchema.safeParse(req.body);
       if (!parsed.success) {
@@ -55,8 +60,8 @@ export class EngOpsController {
    */
   public static async listDeployments(req: Request, res: Response) {
     try {
-      const orgId = req.headers['x-org-id'] as string;
-      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing x-org-id header', 400);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
 
       const limit = req.query.limit ? parseInt(req.query.limit as string, 10) : 50;
       const deployments = await DoraService.listDeployments(orgId, limit);
@@ -71,8 +76,8 @@ export class EngOpsController {
    */
   public static async recordIncident(req: Request, res: Response) {
     try {
-      const orgId = req.headers['x-org-id'] as string;
-      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing x-org-id header', 400);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
 
       const parsed = recordIncidentSchema.safeParse(req.body);
       if (!parsed.success) {
@@ -91,8 +96,8 @@ export class EngOpsController {
    */
   public static async listIncidents(req: Request, res: Response) {
     try {
-      const orgId = req.headers['x-org-id'] as string;
-      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing x-org-id header', 400);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
 
       const limit = req.query.limit ? parseInt(req.query.limit as string, 10) : 50;
       const incidents = await DoraService.listIncidents(orgId, limit);
@@ -107,8 +112,8 @@ export class EngOpsController {
    */
   public static async getDevExRadar(req: Request, res: Response) {
     try {
-      const orgId = req.headers['x-org-id'] as string;
-      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing x-org-id header', 400);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
 
       const days = req.query.days ? parseInt(req.query.days as string, 10) : 30;
       const radar = await DevExService.getRadar(orgId, days);
@@ -123,7 +128,8 @@ export class EngOpsController {
    */
   public static async submitPulse(req: Request, res: Response) {
     try {
-      const orgId = req.headers['x-org-id'] as string;
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
       const userId = (req as any).user?.userId;
       if (!orgId || !userId) return sendError(res, 'BAD_REQUEST', 'Missing organization or user context', 400);
 
@@ -144,8 +150,8 @@ export class EngOpsController {
    */
   public static async getWorkloadRadar(req: Request, res: Response) {
     try {
-      const orgId = req.headers['x-org-id'] as string;
-      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing x-org-id header', 400);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
 
       const workload = await DevExService.getWorkloadRadar(orgId);
       return sendSuccess(res, { workload });
@@ -159,8 +165,8 @@ export class EngOpsController {
    */
   public static async listObjectives(req: Request, res: Response) {
     try {
-      const orgId = req.headers['x-org-id'] as string;
-      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing x-org-id header', 400);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
 
       const quarter = req.query.quarter as string | undefined;
       const objectives = await OkrService.listObjectives(orgId, quarter);
@@ -175,8 +181,8 @@ export class EngOpsController {
    */
   public static async createObjective(req: Request, res: Response) {
     try {
-      const orgId = req.headers['x-org-id'] as string;
-      if (!orgId) return sendError(res, 'BAD_REQUEST', 'Missing x-org-id header', 400);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
 
       const parsed = createObjectiveSchema.safeParse(req.body);
       if (!parsed.success) {
@@ -195,13 +201,15 @@ export class EngOpsController {
    */
   public static async createKeyResult(req: Request, res: Response) {
     try {
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
       const { id: objectiveId } = req.params;
       const parsed = createKeyResultSchema.safeParse(req.body);
       if (!parsed.success) {
         return sendError(res, 'VALIDATION_ERROR', parsed.error.errors[0]?.message || 'Invalid input', 400);
       }
 
-      const kr = await OkrService.createKeyResult(objectiveId, parsed.data);
+      const kr = await OkrService.createKeyResult(orgId, objectiveId, parsed.data);
       return sendSuccess(res, kr, undefined, 201);
     } catch (err: any) {
       return sendError(res, 'BAD_REQUEST', err.message || 'Failed to create key result', 400);
@@ -213,13 +221,15 @@ export class EngOpsController {
    */
   public static async updateKeyResult(req: Request, res: Response) {
     try {
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
       const { krId } = req.params;
       const parsed = updateKeyResultSchema.safeParse(req.body);
       if (!parsed.success) {
         return sendError(res, 'VALIDATION_ERROR', parsed.error.errors[0]?.message || 'Invalid input', 400);
       }
 
-      const updated = await OkrService.updateKeyResult(krId, parsed.data);
+      const updated = await OkrService.updateKeyResult(orgId, krId, parsed.data);
       return sendSuccess(res, updated);
     } catch (err: any) {
       return sendError(res, 'BAD_REQUEST', err.message || 'Failed to update key result', 400);
@@ -231,7 +241,8 @@ export class EngOpsController {
    */
   public static async deleteObjective(req: Request, res: Response) {
     try {
-      const orgId = req.headers['x-org-id'] as string;
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
       const { id } = req.params;
       await OkrService.deleteObjective(orgId, id);
       return sendSuccess(res, { message: 'Objective deleted successfully' });
@@ -245,8 +256,10 @@ export class EngOpsController {
    */
   public static async deleteKeyResult(req: Request, res: Response) {
     try {
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
       const { krId } = req.params;
-      await OkrService.deleteKeyResult(krId);
+      await OkrService.deleteKeyResult(orgId, krId);
       return sendSuccess(res, { message: 'Key result deleted successfully' });
     } catch (err: any) {
       return sendError(res, 'BAD_REQUEST', err.message || 'Failed to delete key result', 400);
