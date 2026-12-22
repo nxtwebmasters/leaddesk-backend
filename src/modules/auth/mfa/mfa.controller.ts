@@ -13,7 +13,23 @@ async function auditMfa(userId: string, action: string) {
     where: { userId, isActive: true },
     select: { orgId: true },
   });
-  if (!membership) return;
+  if (!membership) {
+    const account = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { platformRole: true },
+    });
+    if (account?.platformRole === 'SUPER_ADMIN') {
+      await prisma.platformAuditLog.create({
+        data: {
+          actorId: userId,
+          action,
+          entityType: 'User',
+          entityId: userId,
+        },
+      });
+    }
+    return;
+  }
   await AuditService.logSafe({
     orgId: membership.orgId,
     userId,

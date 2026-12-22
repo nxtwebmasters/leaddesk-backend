@@ -4,6 +4,7 @@ import { prisma } from '../../common/prisma';
 import { TokenService } from './token.service';
 import { MfaService } from './mfa/mfa.service';
 import { EmailService } from '../email/email.service';
+import { PlatformSettingsService } from '../platform/platform-settings.service';
 
 export class AuthService {
   private static async issueSessionTokens(user: {
@@ -12,6 +13,7 @@ export class AuthService {
     displayName: string;
     timezone: string;
     mfaEnabled: boolean;
+    platformRole?: string;
     createdAt: Date;
   }) {
     const payload = { userId: user.id, email: user.email };
@@ -36,6 +38,7 @@ export class AuthService {
         displayName: user.displayName,
         timezone: user.timezone,
         mfaEnabled: user.mfaEnabled,
+        platformRole: user.platformRole || 'NONE',
         createdAt: user.createdAt,
       },
       accessToken,
@@ -58,6 +61,16 @@ export class AuthService {
 
     const domain = user.email.split('@')[1];
     if (domain) {
+      if (user.platformRole === 'SUPER_ADMIN') {
+        const platform = await PlatformSettingsService.getOrCreate();
+        const platformDomainMatch =
+          platform.domain?.toLowerCase() === domain.toLowerCase() ||
+          (platform.allowedDomains || []).some((d) => d.toLowerCase() === domain.toLowerCase());
+        if (platform.ssoEnabled && platform.enforceSso && platform.domainVerifiedAt && platformDomainMatch) {
+          throw new Error('SSO_ENFORCED:Platform Administration');
+        }
+      }
+
       // ai_generated_code: Only enforce domain-wide SSO lockout for DNS-verified organization domains
       const enforcingOrg = await prisma.organization.findFirst({
         where: {
@@ -269,6 +282,19 @@ export class AuthService {
       return null;
     }
 
+    if (
+      tokenRecord.user.platformRole === 'SUPER_ADMIN' &&
+      tokenRecord.user.mfaEnabled &&
+      tokenRecord.user.mfaVerifiedAt &&
+      tokenRecord.createdAt < tokenRecord.user.mfaVerifiedAt
+    ) {
+      await prisma.refreshToken.updateMany({
+        where: { userId: tokenRecord.userId, revokedAt: null },
+        data: { revokedAt: new Date() },
+      });
+      return null;
+    }
+
     // Token rotation: Revoke old token and create a new one within the same token family
     const { rawToken: newRawToken, tokenHash: newTokenHash, expiresAt } =
       TokenService.generateRefreshToken();
@@ -321,6 +347,7 @@ export class AuthService {
         displayName: true,
         timezone: true,
         mfaEnabled: true,
+        platformRole: true,
         createdAt: true,
         updatedAt: true,
       },

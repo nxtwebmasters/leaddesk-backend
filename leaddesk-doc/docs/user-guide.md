@@ -144,6 +144,9 @@ Configure the backend and database behavior using the following environment vari
 | `INITIAL_OWNER_PASSWORD`| String| `ChangeMeImmediately123!` | Default seed administrator password |
 | `INITIAL_OWNER_NAME`| String| `Team Lead` | Default administrator display name |
 | `INITIAL_OWNER_TIMEZONE`| String| `Asia/Karachi` | Default administrator timezone |
+| `INITIAL_SUPER_ADMIN_EMAIL`| String| `platform@example.com` | Dedicated platform super admin email |
+| `INITIAL_SUPER_ADMIN_PASSWORD`| String| `ChangeMeImmediately123!` | Platform super admin password. Production must not use the default |
+| `INITIAL_SUPER_ADMIN_NAME`| String| `Platform Super Admin` | Platform super admin display name |
 | `CORS_ORIGIN` | String | `http://localhost:4200` | Allowed origin for frontend requests |
 | `APP_URL` | String | `http://localhost:4200` | Public app origin used for OAuth/SSO redirects. Docker Nginx proxies `/api` and `/scim` from this origin |
 | `ENCRYPTION_MASTER_KEY` | String | *(32+ char secret)* | Encrypts tenant secrets at rest. Required in production. Set before saving tenant credentials |
@@ -151,16 +154,12 @@ Configure the backend and database behavior using the following environment vari
 | `STORAGE_DRIVER` | String | `local` | Upload storage driver (`local`, `minio`, `s3`) |
 | `STORAGE_LOCAL_PATH`| String| `/app/uploads` | Path to store file attachments inside container |
 | `STORAGE_MINIO_ENDPOINT` / `STORAGE_MINIO_BUCKET` / `STORAGE_MINIO_REGION` / `STORAGE_MINIO_ACCESS_KEY` / `STORAGE_MINIO_SECRET_KEY` | String | empty / `leaddesk` / `us-east-1` | Required only when `STORAGE_DRIVER` is `minio` or `s3` |
-| `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASS` / `SMTP_FROM` | String | empty / `587` | Optional platform SMTP fallback. Tenants configure SMTP at `/settings/email` |
-| `GEMINI_API_KEY` / `GEMINI_MODEL` | String | empty / `gemini-2.5-flash` | Optional platform Gemini fallback. Tenants save AI keys at `/settings/ai` |
-| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` / `GOOGLE_REDIRECT_URI` | String | empty | Platform Google Calendar OAuth app. Redirect: `{APP_URL}/api/v1/calendar/oauth/callback/google` |
-| `MICROSOFT_CLIENT_ID` / `MICROSOFT_CLIENT_SECRET` / `MICROSOFT_TENANT_ID` / `MICROSOFT_REDIRECT_URI` | String | empty / `common` | Platform Microsoft 365 Calendar OAuth app. Redirect: `{APP_URL}/api/v1/calendar/oauth/callback/microsoft` |
 | `ALLOWED_EXTENSION_IDS` | String | empty | Comma-separated browser extension IDs allowed by production CORS |
 | `PR_REVIEW_ENABLE_SANDBOX_TESTS` | Boolean | `false` | Enable isolated Docker sandbox test execution during AI PR reviews |
 | `PR_REVIEW_SANDBOX_TIMEOUT_MS` | Number | `45000` | Timeout in ms for isolated sandbox test execution |
 | `PR_REVIEW_MAX_DIFF_BYTES` | Number | `180000` | Maximum unified diff payload size retrieved per PR review |
 
-Customer tokens (GitHub PAT, Jira API token, Slack webhook URL, tenant AI keys, org SMTP passwords) are **not** deployment environment variables. Configure them in the app UI. Full operator steps: `leaddesk-skeleton-project/SAAS_ENABLEMENT.md`.
+SMTP, Gemini/AI keys, Google/Microsoft Calendar OAuth apps, GitHub PATs, Jira tokens, and Slack webhook URLs are **not** deployment environment variables. Configure them in the tenant UI. Full operator steps: `leaddesk-skeleton-project/SAAS_ENABLEMENT.md`.
 
 ---
 
@@ -332,14 +331,15 @@ The item immediately appears in the LeadDesk **Quick Inbox (`/inbox`)** with `NE
 
 ## 2.4 External Calendar Hub Sync (OAuth, ICS & iCal)
 
-Two-way Google Calendar and Microsoft 365 sync uses **platform** OAuth apps. The operator sets `GOOGLE_CLIENT_*` and `MICROSOFT_CLIENT_*` in deployment `.env`. Each user then connects their own account; tokens are stored encrypted per user.
+Two-way Google Calendar and Microsoft 365 sync uses **per-organization** OAuth apps. An org admin saves client IDs and secrets at `/settings/calendar-sync`. Redirect URIs are derived from `APP_URL`. Each user then connects their own account; tokens are stored encrypted per user.
 
-1. Register the OAuth redirect URIs:
+1. Register the OAuth redirect URIs on the tenant’s Google/Microsoft apps:
    - Google: `{APP_URL}/api/v1/calendar/oauth/callback/google`
    - Microsoft: `{APP_URL}/api/v1/calendar/oauth/callback/microsoft`
-2. Open `/settings/calendar-sync` and click **Connect Google** or **Connect Microsoft 365**.
-3. ICS import remains available on the same page for Google/Outlook/Apple feeds that do not use OAuth.
-4. LeadDesk parses recurring meetings, calculates total weekly meeting hours, and highlights protected focus blocks (e.g. Focus Wednesdays).
+2. An org admin opens `/settings/calendar-sync` and saves the OAuth app credentials.
+3. Each user clicks **Connect Google** or **Connect Microsoft 365**.
+4. ICS import remains available on the same page for Google/Outlook/Apple feeds that do not use OAuth.
+5. LeadDesk parses recurring meetings, calculates total weekly meeting hours, and highlights protected focus blocks (e.g. Focus Wednesdays).
 
 ---
 

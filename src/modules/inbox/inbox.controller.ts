@@ -28,6 +28,9 @@ export class InboxController {
     } catch (err: any) {
       return sendError(res, 'FORBIDDEN', err.message, 403);
     }
+    if (!orgId) {
+      return sendError(res, 'FORBIDDEN', 'Active organization context is required.', 403);
+    }
 
     const item = await InboxService.create(userId, parseResult.data, orgId);
     return sendSuccess(res, { item }, undefined, 201);
@@ -137,18 +140,17 @@ export class InboxController {
 
       let textToDecompose = parseResult.data.text;
       const userId = req.user!.userId;
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
 
       // If an existing inbox item is referenced and text is short, pull original content
       if (parseResult.data.inboxItemId && textToDecompose.length < 5) {
-        const existing = await InboxService.getById(userId, parseResult.data.inboxItemId);
+        const existing = await InboxService.getById(userId, parseResult.data.inboxItemId, orgId);
         if (existing) {
           textToDecompose = existing.content;
         }
       }
 
-      // ai_generated_code: Use verified req.orgId from tenantContext instead of raw header
-      const orgId = requireVerifiedOrgIdOrSend(req, res);
-      if (!orgId) return;
       const result = await AiDecompositionService.decompose(textToDecompose, 'Asia/Karachi', orgId);
       return sendSuccess(res, result);
     } catch (error: any) {

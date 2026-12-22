@@ -11,7 +11,7 @@
     "prisma:migrate": "prisma migrate dev",
     "prisma:studio": "prisma studio",
     "prisma:seed": "ts-node prisma/seed.ts",
-    "test": "node --require ts-node/register --test src/tests/dora-sast.test.ts src/tests/org-scope.test.ts"
+    "test": "node --require ts-node/register --test src/tests/dora-sast.test.ts src/tests/org-scope.test.ts src/tests/isolation.test.ts"
   },
   "prisma": {
     "seed": "ts-node prisma/seed.ts"

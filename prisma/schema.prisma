@@ -22,6 +22,16 @@ enum OrgRole {
   COMPLIANCE_AUDITOR
 }
 
+enum PlatformRole {
+  NONE
+  SUPER_ADMIN
+}
+
+enum OrganizationStatus {
+  ACTIVE
+  SUSPENDED
+}
+
 enum TaskStatus {
   INBOX
   PLANNED
@@ -101,6 +111,7 @@ model User {
   displayName               String
   timezone                  String          @default("Asia/Karachi")
   isActive                  Boolean         @default(true)
+  platformRole              PlatformRole    @default(NONE)
   calendarFeedToken         String?         @unique
   externalIcsUrl            String?
   extensionTokenHash        String?         @unique
@@ -148,6 +159,7 @@ model User {
   aiReviewCommentsAuthored  AiPrReviewComment[]   @relation("AiReviewCommentAuthor")
   aiReviewDecisions         AiPrReviewDecision[]  @relation("AiReviewDecisionActor")
   aiReviewAuditLogs         AiPrReviewAuditLog[]  @relation("AiReviewAuditActor")
+  platformAuditLogs         PlatformAuditLog[]    @relation("PlatformAuditActor")
   intakeLinksCreated        IntakeLink[]          @relation("IntakeLinkCreator")
   // ai_generated_code: Relations for Phase 3 & 4 enterprise features
   aiUsageLogs               AiUsageLog[]
@@ -217,7 +229,7 @@ model InboxItem {
   type                InboxItemType   @default(NOTE)
   status              InboxItemStatus @default(NEW)
   source              String?         @default("WEB")
-  idempotencyKey      String?         @unique
+  idempotencyKey      String?
   convertedEntityType String?
   convertedEntityId   String?         @db.Uuid
   archivedAt          DateTime?
@@ -230,6 +242,7 @@ model InboxItem {
   user                User            @relation(fields: [userId], references: [id], onDelete: Cascade)
   orgId               String?         @db.Uuid
 
+  @@unique([userId, orgId, idempotencyKey])
   @@index([userId, status, capturedAt])
   @@index([userId, orgId])
   @@map("inbox_items")
@@ -519,6 +532,8 @@ model Attachment {
 
   userId     String   @db.Uuid
   user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  orgId      String?  @db.Uuid
+  organization Organization? @relation(fields: [orgId], references: [id], onDelete: Cascade)
 
   taskId     String?  @db.Uuid
   task       Task?    @relation(fields: [taskId], references: [id], onDelete: Cascade)
@@ -530,6 +545,7 @@ model Attachment {
   meeting    Meeting? @relation(fields: [meetingId], references: [id], onDelete: Cascade)
 
   @@index([userId])
+  @@index([orgId, userId])
   @@map("attachments")
 }
 
@@ -681,6 +697,7 @@ model Organization {
   domainVerifiedAt        DateTime?
   domainVerificationToken String?
   logoUrl        String?
+  status         OrganizationStatus @default(ACTIVE)
   // ai_generated_code: Per-org monthly AI cost and token guardrails
   monthlyAiBudgetUsd      Float?
   monthlyAiTokenLimit     Int?
@@ -710,6 +727,7 @@ model Organization {
 
   // Enterprise Multi-Provider AI Configuration (per-tenant)
   aiConfigs             OrganizationAiConfig[]
+  calendarOAuthConfig   OrganizationCalendarOAuthConfig?
 
   workspaces     Workspace[]
   memberships    OrgMembership[]
@@ -741,6 +759,7 @@ model Organization {
   automationRules   AutomationRule[]
   automationLogs    AutomationExecutionLog[]
   memberEvidence    MemberEvidenceEntry[]
+  attachments       Attachment[]
 
   @@map("organizations")
 }
@@ -763,6 +782,22 @@ model OrganizationAiConfig {
   @@unique([orgId, provider])
   @@index([orgId])
   @@map("organization_ai_configs")
+}
+
+// ai_generated_code: Per-tenant Google / Microsoft Calendar OAuth app credentials
+model OrganizationCalendarOAuthConfig {
+  id                             String       @id @default(uuid()) @db.Uuid
+  orgId                          String       @unique @db.Uuid
+  organization                   Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  googleClientId                 String?
+  googleClientSecretEncrypted    String?      @db.Text
+  microsoftClientId              String?
+  microsoftClientSecretEncrypted String?      @db.Text
+  microsoftTenantId              String       @default("common")
+  createdAt                      DateTime     @default(now())
+  updatedAt                      DateTime     @updatedAt
+
+  @@map("organization_calendar_oauth_configs")
 }
 
 model Workspace {
@@ -926,6 +961,10 @@ model EmailDeliveryLog {
   status       String        // SENT | FAILED
   messageId    String?
   smtpSource   String?
+  smtpHost     String?
+  smtpPort     Int?
+  fromEmail    String?
+  durationMs   Int?
   errorMessage String?
   userId       String?       @db.Uuid
   createdAt    DateTime      @default(now())
@@ -2088,7 +2127,7 @@ model CalendarConnection {
   createdAt             DateTime     @default(now())
   updatedAt             DateTime     @updatedAt
 
-  @@unique([userId, provider])
+  @@unique([userId, orgId, provider])
   @@index([orgId, userId])
   @@map("calendar_connections")
 }
@@ -2174,6 +2213,45 @@ model MemberEvidenceEntry {
 
   @@index([orgId, leadId, memberId, occurredAt])
   @@map("member_evidence_entries")
+}
+
+// Platform operator audit trail, stored outside tenant AuditLog so operational org data stays isolated
+model PlatformAuditLog {
+  id         String   @id @default(uuid()) @db.Uuid
+  actorId    String?  @db.Uuid
+  actor      User?    @relation("PlatformAuditActor", fields: [actorId], references: [id], onDelete: SetNull)
+  action     String
+  entityType String
+  entityId   String?
+  payload    Json?
+  createdAt  DateTime @default(now())
+
+  @@index([createdAt])
+  @@index([actorId])
+  @@map("platform_audit_logs")
+}
+
+// ai_generated_code: Singleton operator-portal SSO and MFA policy, separate from tenant Organization security fields
+model PlatformSettings {
+  id                      String    @id @default(uuid()) @db.Uuid
+  singletonKey            String    @unique @default("platform")
+  domain                  String?
+  domainVerifiedAt        DateTime?
+  domainVerificationToken String?
+  ssoEnabled              Boolean   @default(false)
+  ssoProvider             String?
+  ssoEntityId             String?
+  ssoLoginUrl             String?
+  ssoCert                 String?   @db.Text
+  ssoMetadataUrl          String?
+  enforceSso              Boolean   @default(false)
+  requireMfa              Boolean   @default(false)
+  mfaRememberDays         Int       @default(30)
+  allowedDomains          String[]  @default([])
+  createdAt               DateTime  @default(now())
+  updatedAt               DateTime  @updatedAt
+
+  @@map("platform_settings")
 }
 
 

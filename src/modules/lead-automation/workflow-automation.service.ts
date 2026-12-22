@@ -12,6 +12,12 @@ export class WorkflowAutomationService {
 
   public static async upsertRule(orgId: string, userId: string, input: any) {
     if (input.id) {
+      const existing = await prisma.automationRule.findFirst({
+        where: { id: input.id, orgId },
+      });
+      if (!existing) {
+        throw new Error('Automation rule not found');
+      }
       return prisma.automationRule.update({
         where: { id: input.id },
         data: {

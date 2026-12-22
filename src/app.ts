@@ -30,6 +30,7 @@ import { aiDecisionRouter } from './modules/ai-decision/ai-decision.router';
 import { prReviewRouter } from './modules/pr-review/pr-review.router';
 import { jobsRouter } from './modules/jobs/jobs.router';
 import { leadAutomationRouter } from './modules/lead-automation/lead-automation.router';
+import { platformRouter } from './modules/platform/platform.router';
 import { authenticateJwt } from './common/middleware/auth.middleware';
 import { requirePermission } from './common/middleware/tenant.middleware';
 import { MeetingsController } from './modules/meetings/meetings.controller';
@@ -76,25 +77,30 @@ export function createApp(): Application {
       .filter(Boolean)
   );
 
-  app.use(
-    cors({
-      origin: (origin, callback) => {
-        if (!origin) return callback(null, true);
-        if (allowedOrigins.includes(origin)) {
+  const corsMiddleware = cors({
+    origin: (origin, callback) => {
+      if (!origin) return callback(null, true);
+      if (allowedOrigins.includes(origin)) {
+        return callback(null, true);
+      }
+      const extMatch = origin.match(/^(?:chrome-extension|moz-extension|extension):\/\/([^/]+)$/i);
+      if (extMatch) {
+        const extId = extMatch[1].toLowerCase();
+        if (allowedExtIds.size > 0 ? allowedExtIds.has(extId) : env.NODE_ENV !== 'production') {
           return callback(null, true);
         }
-        const extMatch = origin.match(/^(?:chrome-extension|moz-extension|extension):\/\/([^/]+)$/i);
-        if (extMatch) {
-          const extId = extMatch[1].toLowerCase();
-          if (allowedExtIds.size > 0 ? allowedExtIds.has(extId) : env.NODE_ENV !== 'production') {
-            return callback(null, true);
-          }
-        }
-        return callback(new Error('Not allowed by CORS'));
-      },
-      credentials: true,
-    })
-  );
+      }
+      return callback(new Error('Not allowed by CORS'));
+    },
+    credentials: true,
+  });
+  // ai_generated_code: SAML ACS is a top-level IdP form POST, so its Origin is the identity provider rather than CORS_ORIGIN
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    if (req.path === '/api/v1/auth/sso/callback') {
+      return next();
+    }
+    return corsMiddleware(req, res, next);
+  });
   app.use(
     express.json({
       limit: '10mb',
@@ -159,6 +165,7 @@ export function createApp(): Application {
   app.use('/api/v1/search', searchRouter);
   app.use('/api/v1/reports', reportsRouter);
   app.use('/api/v1/orgs', organizationsRouter);
+  app.use('/api/v1/platform', platformRouter);
   app.use('/api/v1/integrations', integrationsRouter);
   app.use('/api/v1/intake', intakeRouter);
   app.use('/api/v1/engops', engopsRouter);

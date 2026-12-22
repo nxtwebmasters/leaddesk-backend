@@ -8,7 +8,8 @@ import {
   RescheduleEventInputSchema,
 } from './calendar.types';
 import { TokenService } from '../auth/token.service';
-import { extractRequestOrgId, resolveVerifiedOrgId } from '../../common/utils/org-scope';
+import { extractRequestOrgId, resolveVerifiedOrgId, normalizeOrgId } from '../../common/utils/org-scope';
+import { prisma } from '../../common/prisma';
 
 export class CalendarController {
   public static async getEvents(req: Request, res: Response) {
@@ -72,7 +73,20 @@ export class CalendarController {
         return res.status(401).send('Authentication required for iCal feed');
       }
 
-      const ics = await CalendarService.generateIcalFeed(userId);
+      const orgId = normalizeOrgId(typeof req.query.orgId === 'string' ? req.query.orgId : req.orgId);
+      if (!orgId) {
+        return res.status(403).send('Active organization context is required.');
+      }
+
+      const membership = await prisma.orgMembership.findUnique({
+        where: { orgId_userId: { orgId, userId } },
+        include: { organization: { select: { status: true } } },
+      });
+      if (!membership?.isActive || membership.organization.status === 'SUSPENDED') {
+        return res.status(403).send('Access denied for this organization calendar feed');
+      }
+
+      const ics = await CalendarService.generateIcalFeed(userId, orgId);
       res.setHeader('Content-Type', 'text/calendar; charset=utf-8');
       res.setHeader('Content-Disposition', 'attachment; filename="leaddesk-calendar.ics"');
       return res.status(200).send(ics);
@@ -88,7 +102,7 @@ export class CalendarController {
       const baseHost = `${req.protocol}://${req.get('host')}`;
       return sendSuccess(res, {
         token,
-        feedUrl: `${baseHost}/api/v1/calendar/feed.ics?token=${encodeURIComponent(token)}`,
+        feedUrl: `${baseHost}/api/v1/calendar/feed.ics?token=${encodeURIComponent(token)}&orgId=${encodeURIComponent(req.orgId || '')}`,
         externalIcsUrl,
       });
     } catch (error: any) {
@@ -102,7 +116,7 @@ export class CalendarController {
       const baseHost = `${req.protocol}://${req.get('host')}`;
       return sendSuccess(res, {
         token,
-        feedUrl: `${baseHost}/api/v1/calendar/feed.ics?token=${encodeURIComponent(token)}`,
+        feedUrl: `${baseHost}/api/v1/calendar/feed.ics?token=${encodeURIComponent(token)}&orgId=${encodeURIComponent(req.orgId || '')}`,
       });
     } catch (error: any) {
       return sendError(res, 'INTERNAL_ERROR', error.message || 'Failed to rotate feed token', 500);

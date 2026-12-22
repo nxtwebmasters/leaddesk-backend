@@ -5,6 +5,10 @@ import { env } from '../../../config/env';
 import { sendSuccess, sendError } from '../../../common/response';
 import { SamlService } from './saml.service';
 import { AuditService } from '../../compliance/audit.service';
+import { PlatformSettingsService } from '../../platform/platform-settings.service';
+import { AuthService } from '../auth.service';
+import { MfaService } from '../mfa/mfa.service';
+import { TokenService } from '../token.service';
 
 function escapeHtml(value: string): string {
   return value
@@ -35,6 +39,19 @@ export class SsoController {
 
     if (!domain) {
       return sendError(res, 'VALIDATION_ERROR', 'Please provide an email or domain to check SSO status', 400);
+    }
+
+    const platformSso = await PlatformSettingsService.findEnabledSsoForDomain(domain);
+    if (platformSso) {
+      return sendSuccess(res, {
+        ssoAvailable: true,
+        enforceSso: Boolean(platformSso.enforceSso && platformSso.domainVerifiedAt),
+        provider: platformSso.ssoProvider || 'GENERIC_SAML',
+        orgId: platformSso.id,
+        orgName: 'Platform Administration',
+        slug: 'platform',
+        platform: true,
+      });
     }
 
     // Check organizations matching domain or allowedDomains
@@ -85,19 +102,49 @@ export class SsoController {
     const slug = (req.query.slug as string) || (req.body.slug as string);
     const email = (req.query.email as string) || (req.body.email as string);
 
-    let org = null;
-    if (orgId) {
+    const platformSettings = await PlatformSettingsService.getOrCreate();
+    let org: { id: string; slug: string; ssoEnabled: boolean; ssoLoginUrl?: string | null; ssoEntityId?: string | null } | null =
+      null;
+
+    if (orgId && orgId === platformSettings.id) {
+      org = {
+        id: platformSettings.id,
+        slug: 'platform',
+        ssoEnabled: platformSettings.ssoEnabled,
+        ssoLoginUrl: platformSettings.ssoLoginUrl,
+        ssoEntityId: platformSettings.ssoEntityId,
+      };
+    } else if (orgId) {
       org = await prisma.organization.findUnique({ where: { id: orgId } });
+    } else if (slug === 'platform') {
+      org = {
+        id: platformSettings.id,
+        slug: 'platform',
+        ssoEnabled: platformSettings.ssoEnabled,
+        ssoLoginUrl: platformSettings.ssoLoginUrl,
+        ssoEntityId: platformSettings.ssoEntityId,
+      };
     } else if (slug) {
       org = await prisma.organization.findUnique({ where: { slug } });
     } else if (email && email.includes('@')) {
       const domain = email.split('@')[1].toLowerCase();
-      org = await prisma.organization.findFirst({
-        where: {
-          OR: [{ domain }, { allowedDomains: { has: domain } }],
-          ssoEnabled: true,
-        },
-      });
+      const platformSso = await PlatformSettingsService.findEnabledSsoForDomain(domain);
+      if (platformSso) {
+        org = {
+          id: platformSso.id,
+          slug: 'platform',
+          ssoEnabled: platformSso.ssoEnabled,
+          ssoLoginUrl: platformSso.ssoLoginUrl,
+          ssoEntityId: platformSso.ssoEntityId,
+        };
+      } else {
+        org = await prisma.organization.findFirst({
+          where: {
+            OR: [{ domain }, { allowedDomains: { has: domain } }],
+            ssoEnabled: true,
+          },
+        });
+      }
     }
 
     if (!org) {
@@ -145,14 +192,20 @@ export class SsoController {
       }
     }
 
+    const platformSettings = await PlatformSettingsService.getOrCreate();
+
     if (!orgId) {
       // IdP-initiated SSO: resolve organization by assertion Issuer URI
       const assertionIssuer = SamlService.extractIssuerFromResponse(samlResponse);
       if (assertionIssuer) {
-        const matchedOrg = await prisma.organization.findFirst({
-          where: { ssoEnabled: true, ssoEntityId: assertionIssuer },
-        });
-        orgId = matchedOrg?.id || null;
+        if (platformSettings.ssoEnabled && platformSettings.ssoEntityId === assertionIssuer) {
+          orgId = platformSettings.id;
+        } else {
+          const matchedOrg = await prisma.organization.findFirst({
+            where: { ssoEnabled: true, ssoEntityId: assertionIssuer },
+          });
+          orgId = matchedOrg?.id || null;
+        }
       }
       if (!orgId) {
         // Fallback only when a single SSO-enabled org exists
@@ -161,7 +214,7 @@ export class SsoController {
           take: 2,
           select: { id: true },
         });
-        if (enabledOrgs.length === 1) {
+        if (enabledOrgs.length === 1 && !platformSettings.ssoEnabled) {
           orgId = enabledOrgs[0].id;
         }
       }
@@ -177,12 +230,91 @@ export class SsoController {
       .replace(/\/$/, '');
 
     try {
+      const hostUrl = `${req.protocol}://${req.get('host')}`;
+
+      if (orgId === platformSettings.id) {
+        if (!platformSettings.ssoEnabled) {
+          return sendError(res, 'SSO_DISABLED', 'Platform SSO is not enabled', 403);
+        }
+
+        const identity = await SamlService.parseSamlResponse(
+          samlResponse,
+          platformSettings.ssoLoginUrl ? platformSettings.ssoEntityId : null,
+          platformSettings.ssoCert,
+          {
+            orgId: platformSettings.id,
+            expectedAudience: `${hostUrl}/api/v1/auth/sso/metadata/${platformSettings.id}`,
+            expectedRecipient: `${hostUrl}/api/v1/auth/sso/callback`,
+          }
+        );
+        const platformUser = await SamlService.processPlatformSsoIdentity(identity, platformSettings);
+        const trustToken = req.cookies?.mfaTrustToken as string | undefined;
+        const trusted = platformUser.mfaEnabled
+          ? await MfaService.verifyTrustedDevice(platformUser.id, trustToken)
+          : false;
+        const enrollmentRequired = !platformUser.mfaEnabled && platformSettings.requireMfa;
+
+        await prisma.platformAuditLog.create({
+          data: {
+            actorId: platformUser.id,
+            action: 'PLATFORM_SSO_LOGIN',
+            entityType: 'User',
+            entityId: platformUser.id,
+            payload: { email: platformUser.email },
+          },
+        });
+
+        const rawCode = crypto.randomBytes(32).toString('hex');
+        const codeHash = crypto.createHash('sha256').update(rawCode).digest('hex');
+
+        if ((platformUser.mfaEnabled && !trusted) || enrollmentRequired) {
+          const challenge = TokenService.signMfaChallengeToken(
+            platformUser.id,
+            platformUser.email,
+            enrollmentRequired ? 'mfa_enroll' : 'mfa_verify'
+          );
+          await prisma.ssoAuthCode.create({
+            data: {
+              codeHash,
+              userId: platformUser.id,
+              orgId: platformSettings.id,
+              accessToken: challenge,
+              expiresAt: new Date(Date.now() + 60 * 1000),
+            },
+          });
+          return res.redirect(
+            `${frontendUrl}/login/sso-callback?code=${encodeURIComponent(rawCode)}&orgId=${encodeURIComponent(
+              platformSettings.id
+            )}&platform=1&mfa=1`
+          );
+        }
+
+        const session = await AuthService.completeMfaLogin(platformUser.id);
+        if (!session) {
+          throw new Error('Platform super admin account was not found.');
+        }
+        res.cookie('refreshToken', session.refreshToken, COOKIE_OPTIONS);
+        await prisma.ssoAuthCode.create({
+          data: {
+            codeHash,
+            userId: platformUser.id,
+            orgId: platformSettings.id,
+            accessToken: session.accessToken,
+            expiresAt: new Date(Date.now() + 60 * 1000),
+          },
+        });
+        return res.redirect(
+          `${frontendUrl}/login/sso-callback?code=${encodeURIComponent(rawCode)}&orgId=${encodeURIComponent(
+            platformSettings.id
+          )}&platform=1`
+        );
+      }
+
       const org = await prisma.organization.findUnique({ where: { id: orgId } });
       if (!org || !org.ssoEnabled) {
         return sendError(res, 'SSO_DISABLED', 'SSO is not enabled for this organization', 403);
       }
 
-      const hostUrl = `${req.protocol}://${req.get('host')}`;
       const identity = await SamlService.parseSamlResponse(
         samlResponse,
         org.ssoLoginUrl ? org.ssoEntityId : null,
@@ -237,6 +369,13 @@ export class SsoController {
   public static async getSpMetadata(req: Request, res: Response) {
     const { orgId } = req.params;
     const hostUrl = `${req.protocol}://${req.get('host')}`;
+    const platformSettings = await PlatformSettingsService.getOrCreate();
+    if (orgId !== platformSettings.id) {
+      const org = await prisma.organization.findUnique({ where: { id: orgId }, select: { id: true } });
+      if (!org) {
+        return sendError(res, 'NOT_FOUND', 'SSO metadata target not found', 404);
+      }
+    }
 
     const metadataXml = SamlService.generateSpMetadata(orgId, hostUrl);
     res.setHeader('Content-Type', 'application/xml');
@@ -265,9 +404,34 @@ export class SsoController {
       data: { usedAt: new Date() },
     });
 
+    const platformSettings = await PlatformSettingsService.getOrCreate();
+    const isPlatform = record.orgId === platformSettings.id;
+    const user = await prisma.user.findUnique({
+      where: { id: record.userId },
+      select: { id: true, email: true, mfaEnabled: true, platformRole: true },
+    });
+
+    if (isPlatform && user) {
+      const verifyChallenge = TokenService.verifyMfaChallengeToken(record.accessToken, 'mfa_verify');
+      const enrollChallenge = TokenService.verifyMfaChallengeToken(record.accessToken, 'mfa_enroll');
+      const challengePayload = verifyChallenge || enrollChallenge;
+      if (challengePayload) {
+        const rememberDeviceDays = await MfaService.getAllowedRememberDays(user.id);
+        return sendSuccess(res, {
+          mfaRequired: true,
+          mfaEnrollmentRequired: Boolean(enrollChallenge),
+          mfaChallengeToken: record.accessToken,
+          rememberDeviceAllowed: rememberDeviceDays > 0,
+          rememberDeviceDays,
+          platform: true,
+        });
+      }
+    }
+
     return sendSuccess(res, {
       accessToken: record.accessToken,
-      orgId: record.orgId,
+      orgId: isPlatform ? null : record.orgId,
+      platform: isPlatform,
     });
   }
 
@@ -286,7 +450,16 @@ export class SsoController {
       return sendError(res, 'BAD_REQUEST', 'Missing orgId query parameter', 400);
     }
 
-    const org = await prisma.organization.findUnique({ where: { id: orgId } });
+    const platformSettings = await PlatformSettingsService.getOrCreate();
+    const org =
+      orgId === platformSettings.id
+        ? {
+            id: platformSettings.id,
+            name: 'Platform Administration',
+            domain: platformSettings.domain,
+            allowedDomains: platformSettings.allowedDomains,
+          }
+        : await prisma.organization.findUnique({ where: { id: orgId } });
     if (!org) {
       return sendError(res, 'NOT_FOUND', 'Organization not found', 404);
     }

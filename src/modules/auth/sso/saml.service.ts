@@ -479,4 +479,39 @@ export class SamlService {
       refreshToken: refreshDetails.rawToken,
     };
   }
+
+  // ai_generated_code: Platform SSO may only sign in an existing active SUPER_ADMIN; never JIT-create users or tenant memberships
+  public static async processPlatformSsoIdentity(
+    identity: SamlIdentity,
+    settings: { id: string; allowedDomains: string[]; domain?: string | null }
+  ) {
+    const emailDomain = identity.email.split('@')[1]?.toLowerCase();
+    const allowed = [
+      ...(settings.domain ? [settings.domain.toLowerCase()] : []),
+      ...(settings.allowedDomains || []).map((d) => d.toLowerCase()),
+    ];
+    if (allowed.length > 0 && (!emailDomain || !allowed.includes(emailDomain))) {
+      throw new Error(`Domain @${emailDomain || 'unknown'} is not authorized for platform SSO.`);
+    }
+
+    const user = await prisma.user.findUnique({
+      where: { email: identity.email.toLowerCase().trim() },
+    });
+
+    if (!user || user.platformRole !== 'SUPER_ADMIN') {
+      throw new Error('Platform SSO is limited to the existing platform super admin account.');
+    }
+    if (!user.isActive) {
+      throw new Error('Account has been deactivated. Please contact your Enterprise Administrator.');
+    }
+
+    if (!user.externalId && identity.externalId) {
+      await prisma.user.update({
+        where: { id: user.id },
+        data: { externalId: identity.externalId },
+      });
+    }
+
+    return user;
+  }
 }

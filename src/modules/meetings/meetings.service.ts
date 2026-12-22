@@ -602,14 +602,8 @@ export class MeetingsService {
   // ----------------------------------------------------
 
   public static async findDecisions(userId: string, filters: DecisionFilters, orgId?: string) {
-    const where: Prisma.DecisionWhereInput = orgId
-      ? { meeting: { userId, orgId } }
-      : {
-          OR: [
-            { userId },
-            { meeting: { userId } },
-          ],
-        };
+    const scoped = orgFilter(orgId);
+    const where: Prisma.DecisionWhereInput = { meeting: { userId, orgId: scoped.orgId } };
 
     if (filters.search) {
       where.AND = [

@@ -3,6 +3,7 @@ import { sendSuccess, sendError } from '../../common/response';
 import { AttachmentsService } from './attachments.service';
 import { AttachmentQuerySchema, UploadAttachmentBodySchema } from './attachments.types';
 import { TokenService } from '../auth/token.service';
+import { requireVerifiedOrgIdOrSend } from '../../common/utils/org-scope';
 
 export class AttachmentsController {
   public static async upload(req: Request, res: Response) {
@@ -17,10 +18,13 @@ export class AttachmentsController {
       }
 
       const userId = req.user!.userId;
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
       const attachment = await AttachmentsService.createAttachment(
         userId,
         req.file,
-        bodyResult.data
+        bodyResult.data,
+        orgId
       );
 
       return sendSuccess(res, attachment, undefined, 201);
@@ -38,7 +42,9 @@ export class AttachmentsController {
       }
 
       const userId = req.user!.userId;
-      const attachments = await AttachmentsService.getAttachments(userId, queryResult.data);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
+      const attachments = await AttachmentsService.getAttachments(userId, queryResult.data, orgId);
       return sendSuccess(res, attachments);
     } catch (error: any) {
       console.error('Error listing attachments:', error);
@@ -49,7 +55,9 @@ export class AttachmentsController {
   public static async getById(req: Request, res: Response) {
     try {
       const userId = req.user!.userId;
-      const attachment = await AttachmentsService.getAttachmentById(userId, req.params.id);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
+      const attachment = await AttachmentsService.getAttachmentById(userId, req.params.id, orgId);
       return sendSuccess(res, attachment);
     } catch (error: any) {
       console.error('Error getting attachment:', error);
@@ -74,7 +82,8 @@ export class AttachmentsController {
 
       const { stream, fileName, mimeType, sizeBytes } = await AttachmentsService.getAttachmentStream(
         userId,
-        req.params.id
+        req.params.id,
+        req.orgId
       );
 
       res.setHeader('Content-Type', mimeType || 'application/octet-stream');
@@ -105,7 +114,8 @@ export class AttachmentsController {
 
       const { stream, fileName, mimeType, sizeBytes } = await AttachmentsService.getAttachmentStream(
         userId,
-        req.params.id
+        req.params.id,
+        req.orgId
       );
 
       res.setHeader('Content-Type', mimeType || 'application/octet-stream');
@@ -122,7 +132,9 @@ export class AttachmentsController {
   public static async delete(req: Request, res: Response) {
     try {
       const userId = req.user!.userId;
-      await AttachmentsService.deleteAttachment(userId, req.params.id);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
+      await AttachmentsService.deleteAttachment(userId, req.params.id, orgId);
       return sendSuccess(res, { deleted: true });
     } catch (error: any) {
       console.error('Error deleting attachment:', error);

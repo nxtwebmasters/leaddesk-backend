@@ -359,6 +359,13 @@ export class TasksService {
       return null;
     }
 
+    const subtask = await prisma.subtask.findFirst({
+      where: { id: subtaskId, taskId },
+    });
+    if (!subtask) {
+      return null;
+    }
+
     return prisma.subtask.update({
       where: { id: subtaskId },
       data,
@@ -371,6 +378,13 @@ export class TasksService {
     });
 
     if (!task) {
+      return false;
+    }
+
+    const subtask = await prisma.subtask.findFirst({
+      where: { id: subtaskId, taskId },
+    });
+    if (!subtask) {
       return false;
     }
 

@@ -31,9 +31,9 @@ describe('org-scope-pure helpers', () => {
     assert.equal(pickTargetOrgId(null, null), undefined);
   });
 
-  it('orgFilter returns strict { orgId } clause for valid UUID and {} otherwise', () => {
+  it('orgFilter returns strict { orgId } clause for valid UUID and throws otherwise', () => {
     assert.deepEqual(orgFilter(ORG_A), { orgId: ORG_A });
-    assert.deepEqual(orgFilter(undefined), {});
-    assert.deepEqual(orgFilter('bad-id'), {});
+    assert.throws(() => orgFilter(undefined), /Active organization context is required/);
+    assert.throws(() => orgFilter('bad-id'), /Active organization context is required/);
   });
 });

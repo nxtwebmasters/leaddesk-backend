@@ -5,9 +5,14 @@ import { orgFilter } from '../../common/utils/org-scope';
 
 export class InboxService {
   public static async create(userId: string, data: CreateInboxInput, orgId?: string) {
+    const scoped = orgFilter(orgId);
     if (data.idempotencyKey) {
-      const existing = await prisma.inboxItem.findUnique({
-        where: { idempotencyKey: data.idempotencyKey },
+      const existing = await prisma.inboxItem.findFirst({
+        where: {
+          idempotencyKey: data.idempotencyKey,
+          userId,
+          orgId: scoped.orgId,
+        },
       });
       if (existing) {
         return existing;
@@ -17,7 +22,7 @@ export class InboxService {
     return prisma.inboxItem.create({
       data: {
         userId,
-        orgId: orgId ?? null,
+        orgId: scoped.orgId,
         content: data.content,
         type: data.type,
         source: data.source || 'WEB',

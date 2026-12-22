@@ -21,6 +21,9 @@ const envSchema = z.object({
   INITIAL_OWNER_PASSWORD: z.string().min(8).default('ChangeMeImmediately123!'),
   INITIAL_OWNER_NAME: z.string().default('Team Lead'),
   INITIAL_OWNER_TIMEZONE: z.string().default('Asia/Karachi'),
+  INITIAL_SUPER_ADMIN_EMAIL: z.string().email().default('platform@example.com'),
+  INITIAL_SUPER_ADMIN_PASSWORD: z.string().min(8).default('ChangeMeImmediately123!'),
+  INITIAL_SUPER_ADMIN_NAME: z.string().default('Platform Super Admin'),
   STORAGE_DRIVER: z.enum(['local', 'minio', 's3']).default('local'),
   STORAGE_LOCAL_PATH: z.string().default('./uploads'),
   // ai_generated_code: Self-hosted MinIO/S3-compatible object storage configuration (no AWS required)
@@ -39,22 +42,6 @@ const envSchema = z.object({
   VAPID_PUBLIC_KEY: z.string().default('BJOGCNTZjCBaU70HIeXw47o5Y0aXDEYgm-vizoICOrUvIYf6g0uJEo_mEBHzbrNQeDE92fu1Ka5b8Gc7vq6cw84'),
   VAPID_PRIVATE_KEY: z.string().default('93QNPZcybAmqHolE4Q-L3S-MqkihvtlHdscP4CjBF0g'),
   VAPID_SUBJECT: z.string().default('mailto:lead@example.com'),
-  SMTP_HOST: z.string().optional(),
-  SMTP_PORT: z.coerce.number().default(587),
-  SMTP_SECURE: z.coerce.boolean().default(false),
-  SMTP_USER: z.string().optional(),
-  SMTP_PASS: z.string().optional(),
-  SMTP_FROM: z.string().optional(),
-  GEMINI_API_KEY: z.string().optional(),
-  GEMINI_MODEL: z.string().default('gemini-2.5-flash'),
-  // ai_generated_code: 2-way Google Calendar & Microsoft 365 Graph API OAuth credentials
-  GOOGLE_CLIENT_ID: z.string().optional(),
-  GOOGLE_CLIENT_SECRET: z.string().optional(),
-  GOOGLE_REDIRECT_URI: z.string().optional(),
-  MICROSOFT_CLIENT_ID: z.string().optional(),
-  MICROSOFT_CLIENT_SECRET: z.string().optional(),
-  MICROSOFT_TENANT_ID: z.string().default('common'),
-  MICROSOFT_REDIRECT_URI: z.string().optional(),
   PR_REVIEW_ENABLE_SANDBOX_TESTS: z.coerce.boolean().default(false),
   PR_REVIEW_SANDBOX_TIMEOUT_MS: z.coerce.number().default(45000),
   PR_REVIEW_MAX_DIFF_BYTES: z.coerce.number().default(180000),
@@ -72,6 +59,9 @@ if (parsed.data.NODE_ENV === 'production') {
   const insecureIssues: string[] = [];
   if (parsed.data.INITIAL_OWNER_PASSWORD === 'ChangeMeImmediately123!') {
     insecureIssues.push('INITIAL_OWNER_PASSWORD must not use the hardcoded default in production.');
+  }
+  if (parsed.data.INITIAL_SUPER_ADMIN_PASSWORD === 'ChangeMeImmediately123!') {
+    insecureIssues.push('INITIAL_SUPER_ADMIN_PASSWORD must not use the hardcoded default in production.');
   }
   if (parsed.data.VAPID_PRIVATE_KEY === '93QNPZcybAmqHolE4Q-L3S-MqkihvtlHdscP4CjBF0g') {
     insecureIssues.push('VAPID_PRIVATE_KEY must be explicitly configured in production.');

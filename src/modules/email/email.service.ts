@@ -10,7 +10,7 @@ import {
 } from './email.types';
 
 export interface ResolvedSmtpConfig {
-  source: 'PERSONAL_OVERRIDE' | 'ORGANIZATION_SMTP' | 'SYSTEM_DEFAULT_SMTP' | 'ENVIRONMENT_SMTP';
+  source: 'PERSONAL_OVERRIDE' | 'ORGANIZATION_SMTP' | 'SYSTEM_DEFAULT_SMTP';
   host: string;
   port: number;
   secure: boolean;
@@ -26,6 +26,19 @@ export interface EmailSendResult {
   messageId?: string;
   error?: string;
   source?: string;
+}
+
+function parseLogDateRange(startDate?: string, endDate?: string): { gte?: Date; lte?: Date } | undefined {
+  const range: { gte?: Date; lte?: Date } = {};
+  if (startDate) {
+    range.gte = /^\d{4}-\d{2}-\d{2}$/.test(startDate) ? new Date(`${startDate}T00:00:00.000Z`) : new Date(startDate);
+  }
+  if (endDate) {
+    range.lte = /^\d{4}-\d{2}-\d{2}$/.test(endDate) ? new Date(`${endDate}T23:59:59.999Z`) : new Date(endDate);
+  }
+  if (range.gte && Number.isNaN(range.gte.getTime())) delete range.gte;
+  if (range.lte && Number.isNaN(range.lte.getTime())) delete range.lte;
+  return range.gte || range.lte ? range : undefined;
 }
 
 function escapeHtml(text: string): string {
@@ -100,7 +113,6 @@ export class EmailService {
    * 2. Target Organization's centralized SMTP config (when enabled)
    * 3. User's primary Organization centralized SMTP config (when enabled)
    * 4. Solution-wide Default SMTP config (`isSystemDefault = true && isEnabled = true`)
-   * 5. Environment variables (`SMTP_HOST`, `SMTP_PORT`, etc.)
    */
   public static async resolveSmtpConfig(params: {
     orgId?: string | null;
@@ -152,8 +164,10 @@ export class EmailService {
       }
     }
 
+    // ai_generated_code: Deployment-wide fallback is the platform mailbox only, never another tenant's SMTP
     const systemDefault = await prisma.emailConfiguration.findFirst({
       where: {
+        orgId: null,
         isEnabled: true,
         isSystemDefault: true,
         smtpHost: { not: null },
@@ -181,19 +195,6 @@ export class EmailService {
       };
     }
 
-    if (env.SMTP_HOST) {
-      return {
-        source: 'ENVIRONMENT_SMTP',
-        host: env.SMTP_HOST,
-        port: env.SMTP_PORT || 587,
-        secure: !!env.SMTP_SECURE,
-        user: env.SMTP_USER || undefined,
-        pass: env.SMTP_PASS || undefined,
-        from: env.SMTP_FROM || formatFromAddress('Nxt Work Suite', env.SMTP_USER),
-        orgId: effectiveOrgId,
-      };
-    }
-
     return null;
   }
 
@@ -204,15 +205,23 @@ export class EmailService {
       return { sent: false, error: 'No recipient email address specified' };
     }
 
+    const startedAt = Date.now();
     const resolved = await this.resolveSmtpConfig({
       orgId: options.orgId,
       userId: options.userId,
       personalOverride: options.personalOverride,
     });
 
+    const diagnosticFields = {
+      smtpHost: resolved?.host || null,
+      smtpPort: resolved?.port || null,
+      fromEmail: resolved?.from || null,
+      durationMs: Date.now() - startedAt,
+    };
+
     if (!resolved) {
       const msg =
-        'Centralized Email SMTP is not configured or enabled. Enable it in Organization Settings -> Email & SMTP.';
+        'Centralized Email SMTP is not configured or enabled. Enable it in Organization Settings -> Email & SMTP, or in Platform Settings -> Email & SMTP.';
       if (!options.skipLog) {
         await prisma.emailDeliveryLog
           .create({
@@ -224,6 +233,8 @@ export class EmailService {
               subject: options.subject,
               status: 'FAILED',
               errorMessage: msg,
+              ...diagnosticFields,
+              durationMs: Date.now() - startedAt,
             },
           })
           .catch(() => {});
@@ -262,6 +273,8 @@ export class EmailService {
               status: 'SENT',
               messageId: info.messageId || null,
               smtpSource: resolved.source,
+              ...diagnosticFields,
+              durationMs: Date.now() - startedAt,
             },
           })
           .catch(() => {});
@@ -286,6 +299,8 @@ export class EmailService {
               status: 'FAILED',
               smtpSource: resolved.source,
               errorMessage: errorMsg,
+              ...diagnosticFields,
+              durationMs: Date.now() - startedAt,
             },
           })
           .catch(() => {});
@@ -323,7 +338,7 @@ export class EmailService {
       lastTestedAt: config?.lastTestedAt || null,
       lastTestStatus: config?.lastTestStatus || null,
       lastTestError: config?.lastTestError || null,
-      hasEnvSmtp: !!env.SMTP_HOST,
+      hasEnvSmtp: false,
       presets: EMAIL_PRESET_CATALOG,
     };
   }
@@ -333,7 +348,6 @@ export class EmailService {
 
     const directFields: Array<keyof UpdateOrgEmailConfigInput> = [
       'isEnabled',
-      'isSystemDefault',
       'providerPreset',
       'smtpHost',
       'smtpPort',
@@ -359,13 +373,6 @@ export class EmailService {
     }
 
     await prisma.$transaction(async (tx) => {
-      if (input.isSystemDefault === true) {
-        await tx.emailConfiguration.updateMany({
-          where: { orgId: { not: orgId }, isSystemDefault: true },
-          data: { isSystemDefault: false },
-        });
-      }
-
       await tx.emailConfiguration.upsert({
         where: { orgId },
         create: { orgId, ...data },
@@ -383,7 +390,7 @@ export class EmailService {
     });
 
     const orgConfig = await prisma.emailConfiguration.findUnique({ where: { orgId } });
-    if (!orgConfig?.smtpHost && !env.SMTP_HOST) {
+    if (!orgConfig?.smtpHost) {
       throw new Error('Please configure and save an SMTP Host before sending a test email.');
     }
 
@@ -452,12 +459,206 @@ export class EmailService {
 
   public static async getEmailLogs(orgId: string, limit = 50) {
     return prisma.emailDeliveryLog.findMany({
-      where: {
-        OR: [{ orgId }, { orgId: null }],
-      },
+      where: { orgId },
       orderBy: { createdAt: 'desc' },
       take: limit,
     });
+  }
+
+  private static async findPlatformEmailConfig() {
+    const existing = await prisma.emailConfiguration.findFirst({
+      where: { orgId: null },
+      orderBy: { updatedAt: 'desc' },
+    });
+    if (existing) return existing;
+    return prisma.emailConfiguration.create({
+      data: { orgId: null, isSystemDefault: true },
+    });
+  }
+
+  public static async getPlatformEmailConfig() {
+    const config = await this.findPlatformEmailConfig();
+    return {
+      isEnabled: config.isEnabled ?? false,
+      isSystemDefault: true,
+      providerPreset: config.providerPreset ?? 'CUSTOM',
+      smtpHost: config.smtpHost || '',
+      smtpPort: config.smtpPort ?? 587,
+      smtpSecure: config.smtpSecure ?? false,
+      smtpUser: config.smtpUser || '',
+      hasSmtpPass: !!config.smtpPassEncrypted,
+      smtpFromName: config.smtpFromName || 'Nxt Work Suite',
+      smtpFromEmail: config.smtpFromEmail || '',
+      replyTo: config.replyTo || '',
+      lastTestedAt: config.lastTestedAt || null,
+      lastTestStatus: config.lastTestStatus || null,
+      lastTestError: config.lastTestError || null,
+      hasEnvSmtp: false,
+      presets: EMAIL_PRESET_CATALOG,
+    };
+  }
+
+  public static async upsertPlatformEmailConfig(input: UpdateOrgEmailConfigInput) {
+    const current = await this.findPlatformEmailConfig();
+    const data: Record<string, any> = {
+      isSystemDefault: true,
+    };
+
+    const directFields: Array<keyof UpdateOrgEmailConfigInput> = [
+      'isEnabled',
+      'providerPreset',
+      'smtpHost',
+      'smtpPort',
+      'smtpSecure',
+      'smtpUser',
+      'smtpFromName',
+      'smtpFromEmail',
+      'replyTo',
+    ];
+
+    for (const field of directFields) {
+      if (input[field] !== undefined) {
+        data[field] = input[field] === '' ? null : input[field];
+      }
+    }
+
+    if (input.smtpPass !== undefined) {
+      if (input.smtpPass === null || input.smtpPass === '') {
+        if (input.smtpPass === null) data.smtpPassEncrypted = null;
+      } else {
+        data.smtpPassEncrypted = encryptSensitiveValue(input.smtpPass);
+      }
+    }
+
+    await prisma.$transaction(async (tx) => {
+      await tx.emailConfiguration.updateMany({
+        where: { orgId: { not: null }, isSystemDefault: true },
+        data: { isSystemDefault: false },
+      });
+      await tx.emailConfiguration.update({
+        where: { id: current.id },
+        data,
+      });
+      const extras = await tx.emailConfiguration.findMany({
+        where: { orgId: null, id: { not: current.id } },
+        select: { id: true },
+      });
+      if (extras.length > 0) {
+        await tx.emailConfiguration.deleteMany({
+          where: { id: { in: extras.map((row) => row.id) } },
+        });
+      }
+    });
+
+    return this.getPlatformEmailConfig();
+  }
+
+  public static async testPlatformEmailConfig(toEmail: string, userId?: string | null) {
+    const platformConfig = await this.findPlatformEmailConfig();
+    if (!platformConfig.smtpHost) {
+      throw new Error('Please configure and save an SMTP Host before sending a test email.');
+    }
+
+    const override = {
+      smtpHost: platformConfig.smtpHost,
+      smtpPort: platformConfig.smtpPort,
+      smtpSecure: platformConfig.smtpSecure,
+      smtpUser: platformConfig.smtpUser,
+      smtpPass: platformConfig.smtpPassEncrypted
+        ? decryptSensitiveValue(platformConfig.smtpPassEncrypted)
+        : undefined,
+      smtpFrom: formatFromAddress(
+        platformConfig.smtpFromName,
+        platformConfig.smtpFromEmail,
+        platformConfig.smtpUser
+      ),
+    };
+
+    const appUrl = getAppBaseUrl();
+    const result = await this.sendEmail({
+      to: toEmail,
+      subject: '[Nxt Work Suite] Platform SMTP Test',
+      textBody: `Your Nxt Work Suite platform SMTP relay is working properly. Open Nxt Work Suite: ${appUrl}`,
+      htmlBody: renderBrandedEmail({
+        badge: 'SMTP Verification',
+        heading: 'Platform Email Relay Verified',
+        bodyHtml:
+          '<p style="margin:0;">This configuration powers tenant owner invitations, password resets, and other operator mail.</p>',
+        ctaLabel: 'Open Platform Settings',
+        ctaUrl: `${appUrl}/platform/settings`,
+      }),
+      orgId: null,
+      userId,
+      templateType: 'TEST',
+      personalOverride: override,
+    });
+
+    await prisma.emailConfiguration.update({
+      where: { id: platformConfig.id },
+      data: {
+        lastTestedAt: new Date(),
+        lastTestStatus: result.sent ? 'SUCCESS' : 'FAILED',
+        lastTestError: result.sent ? null : result.error || 'Unknown error',
+      },
+    });
+
+    if (!result.sent) {
+      throw new Error(result.error || 'SMTP test failed');
+    }
+
+    return {
+      sent: true,
+      messageId: result.messageId,
+      toEmail,
+    };
+  }
+
+  public static async getPlatformEmailLogs(query: {
+    q?: string;
+    status?: 'SENT' | 'FAILED';
+    templateType?: string;
+    failedOnly?: boolean;
+    limit?: number;
+    offset?: number;
+    startDate?: string;
+    endDate?: string;
+  } = {}) {
+    const limit = query.limit ?? 10;
+    const offset = query.offset ?? 0;
+    const where: any = {
+      OR: [{ smtpSource: 'SYSTEM_DEFAULT_SMTP' }, { orgId: null }],
+    };
+
+    if (query.failedOnly) where.status = 'FAILED';
+    else if (query.status) where.status = query.status;
+    if (query.templateType) where.templateType = query.templateType;
+    if (query.q) {
+      where.AND = [
+        {
+          OR: [
+            { toEmail: { contains: query.q, mode: 'insensitive' } },
+            { subject: { contains: query.q, mode: 'insensitive' } },
+            { errorMessage: { contains: query.q, mode: 'insensitive' } },
+            { templateType: { contains: query.q, mode: 'insensitive' } },
+            { smtpHost: { contains: query.q, mode: 'insensitive' } },
+          ],
+        },
+      ];
+    }
+    const createdAt = parseLogDateRange(query.startDate, query.endDate);
+    if (createdAt) where.createdAt = createdAt;
+
+    const [logs, total] = await Promise.all([
+      prisma.emailDeliveryLog.findMany({
+        where,
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        take: limit,
+        skip: offset,
+      }),
+      prisma.emailDeliveryLog.count({ where }),
+    ]);
+
+    return { logs, total, limit, offset };
   }
 
   // =========================================================================

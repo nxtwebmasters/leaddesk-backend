@@ -2,7 +2,7 @@ import { Request, Response } from 'express';
 import { SearchService } from './search.service';
 import { SearchQuerySchema } from './search.types';
 import { sendSuccess, sendError } from '../../common/response';
-import { extractRequestOrgId } from '../../common/utils/org-scope';
+import { requireVerifiedOrgIdOrSend } from '../../common/utils/org-scope';
 
 export class SearchController {
   static async search(req: Request, res: Response) {
@@ -18,7 +18,8 @@ export class SearchController {
       }
 
       const userId = req.user?.userId || (req as any).user.id;
-      const orgId = extractRequestOrgId(req);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
       const { q, limit } = parsed.data;
 
       const result = await SearchService.searchAll(userId, q, limit, orgId);

@@ -20,6 +20,10 @@ export async function backfillTenants(client: PrismaClient = prisma) {
   });
 
   for (const user of users) {
+    if ((user as any).platformRole === 'SUPER_ADMIN') {
+      console.log(`ℹ️ Skipping tenant backfill for platform super admin: ${user.email}`);
+      continue;
+    }
     if (user.orgMemberships.length === 0) {
       console.log(`🏢 Creating default organization for user: ${user.email} (${user.displayName})...`);
       

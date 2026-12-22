@@ -16,7 +16,26 @@ async function auditAuth(email: string, action: string, userId?: string | null) 
         select: { orgId: true },
       })
     : null;
-  if (!membership) return;
+  if (!membership) {
+    if (user?.id) {
+      const account = await prisma.user.findUnique({
+        where: { id: user.id },
+        select: { platformRole: true },
+      });
+      if (account?.platformRole === 'SUPER_ADMIN') {
+        await prisma.platformAuditLog.create({
+          data: {
+            actorId: user.id,
+            action,
+            entityType: 'User',
+            entityId: user.id,
+            payload: { email },
+          },
+        });
+      }
+    }
+    return;
+  }
   await AuditService.logSafe({
     orgId: membership.orgId,
     userId: user?.id || null,

@@ -75,6 +75,10 @@ export async function authenticateJwt(req: Request, res: Response, next: NextFun
     return;
   }
 
-  req.user = payload;
+  req.user = {
+    userId: payload.userId,
+    email: payload.email,
+    iat: payload.iat,
+  };
   next();
 }

@@ -2,13 +2,14 @@ import { Request, Response } from 'express';
 import { sendSuccess, sendError } from '../../common/response';
 import { DashboardService } from './dashboard.service';
 import { DashboardQuerySchema } from './dashboard.types';
-import { extractRequestOrgId } from '../../common/utils/org-scope';
+import { requireVerifiedOrgIdOrSend } from '../../common/utils/org-scope';
 
 export class DashboardController {
   public static async getMetrics(req: Request, res: Response) {
     try {
       const userId = req.user!.userId;
-      const orgId = extractRequestOrgId(req);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
       const metrics = await DashboardService.getMetrics(userId, orgId);
       return sendSuccess(res, metrics);
     } catch (error) {
@@ -20,7 +21,8 @@ export class DashboardController {
   public static async getMyDay(req: Request, res: Response) {
     try {
       const userId = req.user!.userId;
-      const orgId = extractRequestOrgId(req);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
       const parsed = DashboardQuerySchema.safeParse(req.query);
       const date = parsed.success ? parsed.data.date : undefined;
 

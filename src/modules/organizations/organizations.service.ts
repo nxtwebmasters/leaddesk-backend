@@ -212,7 +212,14 @@ export class OrganizationsService {
     });
   }
 
-  static async createTeam(workspaceId: string, input: CreateTeamInput) {
+  static async createTeam(orgId: string, workspaceId: string, input: CreateTeamInput) {
+    const workspace = await prisma.workspace.findFirst({
+      where: { id: workspaceId, orgId },
+      select: { id: true },
+    });
+    if (!workspace) {
+      throw new Error('Workspace not found in this organization');
+    }
     return prisma.team.create({
       data: {
         name: input.name,
@@ -739,9 +746,11 @@ export class OrganizationsService {
 
     if (!org) throw new Error('Organization not found');
 
+    const { scimApiKey, ...safeOrg } = org;
     const baseHost = hostUrl || 'http://localhost:4000';
     return {
-      ...org,
+      ...safeOrg,
+      hasScimApiKey: Boolean(scimApiKey),
       spEntityId: `${baseHost}/api/v1/auth/sso/metadata/${org.id}`,
       spAcsUrl: `${baseHost}/api/v1/auth/sso/callback`,
       spMetadataUrl: `${baseHost}/api/v1/auth/sso/metadata/${org.id}`,

@@ -95,7 +95,8 @@ export class OrganizationsController {
         return sendError(res, 'VALIDATION_ERROR', parsed.error.errors[0]?.message || 'Invalid input', 400);
       }
 
-      const team = await OrganizationsService.createTeam(parsed.data.workspaceId, parsed.data);
+      const orgId = req.orgId || req.params.id;
+      const team = await OrganizationsService.createTeam(orgId, parsed.data.workspaceId, parsed.data);
       return sendSuccess(res, { team }, undefined, 201);
     } catch (error: any) {
       console.error('createTeam error:', error);
@@ -351,11 +352,11 @@ export class OrganizationsController {
           400
         );
       }
-      if (parsed.data.isSystemDefault !== undefined && req.orgRole !== 'OWNER') {
+      if (parsed.data.isSystemDefault !== undefined) {
         return sendError(
           res,
           'FORBIDDEN',
-          'Only an Organization Owner can toggle the solution-wide default SMTP setting',
+          'The solution-wide default SMTP setting can only be changed by a platform super admin.',
           403
         );
       }

@@ -16,8 +16,8 @@ export class DashboardService {
       },
     });
     const { startOfDay, endOfDay, now } = getTimezoneDayBounds(user?.timezone || 'UTC');
-    const orgIds = orgId ? [orgId] : user?.orgMemberships.map((m) => m.orgId) || [];
     const scoped = orgFilter(orgId);
+    const orgIds = [scoped.orgId];
 
     const activeTaskStatuses: TaskStatus[] = [
       TaskStatus.INBOX,

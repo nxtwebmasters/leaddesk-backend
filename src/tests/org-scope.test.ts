@@ -17,6 +17,10 @@ describe('org-scope isolation helpers', () => {
   it('scopes prisma filters to a verified org id', () => {
     const orgId = '11111111-1111-4111-8111-111111111111';
     assert.deepEqual(orgFilter(orgId), { orgId });
-    assert.deepEqual(orgFilter('bad'), {});
+  });
+
+  it('fails closed when org id is missing or invalid', () => {
+    assert.throws(() => orgFilter(undefined), /Active organization context is required/);
+    assert.throws(() => orgFilter('bad'), /Active organization context is required/);
   });
 });

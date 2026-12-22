@@ -189,6 +189,18 @@ export class MfaService {
   }
 
   public static async userOrgRequiresMfa(userId: string): Promise<boolean> {
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { platformRole: true },
+    });
+    if (user?.platformRole === 'SUPER_ADMIN') {
+      const platform = await prisma.platformSettings.findUnique({
+        where: { singletonKey: 'platform' },
+        select: { requireMfa: true },
+      });
+      if (platform?.requireMfa) return true;
+    }
+
     const membership = await prisma.orgMembership.findFirst({
       where: {
         userId,
@@ -211,6 +223,19 @@ export class MfaService {
     });
 
     if (memberships.length === 0) {
+      const user = await prisma.user.findUnique({
+        where: { id: userId },
+        select: { platformRole: true },
+      });
+      if (user?.platformRole === 'SUPER_ADMIN') {
+        const platform = await prisma.platformSettings.findUnique({
+          where: { singletonKey: 'platform' },
+          select: { mfaRememberDays: true },
+        });
+        const days = platform?.mfaRememberDays ?? DEFAULT_REMEMBER_DAYS;
+        if (days <= 0) return 0;
+        return Math.min(Math.max(days, 1), MAX_REMEMBER_DAYS);
+      }
       return DEFAULT_REMEMBER_DAYS;
     }
 

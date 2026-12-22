@@ -25,46 +25,32 @@ leadAutomationRouter.get('/calendar/oauth/callback/:provider', async (req: Reque
   }
 });
 
-leadAutomationRouter.post('/integrations/actions/slack', async (req: Request, res: Response) => {
-  try {
-    const payload = typeof req.body?.payload === 'string' ? JSON.parse(req.body.payload) : req.body;
-    const action = payload?.actions?.[0]?.action_id || payload?.action || 'OPEN_DASHBOARD';
-    const targetId = payload?.actions?.[0]?.value || payload?.targetId;
-    const userId = payload?.userId || req.body?.userId;
-    const orgId = payload?.orgId || req.body?.orgId;
-    if (!userId || !orgId) return sendError(res, 'VALIDATION_ERROR', 'userId and orgId are required', 400);
-    const result = await LeadBriefingService.handleInteractiveAction({ userId, orgId, action, targetId });
-    return sendSuccess(res, result);
-  } catch (err: any) {
-    return sendError(res, 'BAD_REQUEST', err.message || 'Slack action failed', 400);
-  }
-});
-
-leadAutomationRouter.post('/integrations/actions/teams', async (req: Request, res: Response) => {
-  try {
-    const userId = req.body?.userId;
-    const orgId = req.body?.orgId;
-    if (!userId || !orgId) return sendError(res, 'VALIDATION_ERROR', 'userId and orgId are required', 400);
-    const result = await LeadBriefingService.handleInteractiveAction({
-      userId,
-      orgId,
-      action: req.body?.action || 'OPEN_DASHBOARD',
-      targetId: req.body?.targetId,
-    });
-    return sendSuccess(res, result);
-  } catch (err: any) {
-    return sendError(res, 'BAD_REQUEST', err.message || 'Teams action failed', 400);
-  }
-});
-
 leadAutomationRouter.use(authenticateJwt);
+
+leadAutomationRouter.get('/calendar/oauth/config', requirePermission('calendar:access'), async (req: Request, res: Response) => {
+  const orgId = requireVerifiedOrgIdOrSend(req, res);
+  if (!orgId) return;
+  const config = await CalendarOAuthService.getOrgOAuthConfig(orgId);
+  return sendSuccess(res, config);
+});
+
+leadAutomationRouter.put('/calendar/oauth/config', requirePermission('org:settings'), async (req: Request, res: Response) => {
+  try {
+    const orgId = requireVerifiedOrgIdOrSend(req, res);
+    if (!orgId) return;
+    const config = await CalendarOAuthService.upsertOrgOAuthConfig(orgId, req.body || {});
+    return sendSuccess(res, config);
+  } catch (err: any) {
+    return sendError(res, 'BAD_REQUEST', err.message || 'Failed to save calendar OAuth config', 400);
+  }
+});
 
 leadAutomationRouter.get('/calendar/oauth/:provider/start', requirePermission('calendar:access'), async (req: Request, res: Response) => {
   try {
     const orgId = requireVerifiedOrgIdOrSend(req, res);
     if (!orgId) return;
     const provider = String(req.params.provider || '').toUpperCase() === 'MICROSOFT' ? 'MICROSOFT' : 'GOOGLE';
-    const url = CalendarOAuthService.buildAuthUrl(provider, req.user!.userId, orgId);
+    const url = await CalendarOAuthService.buildAuthUrl(provider, req.user!.userId, orgId);
     return sendSuccess(res, { url });
   } catch (err: any) {
     return sendError(res, 'BAD_REQUEST', err.message || 'OAuth is not configured', 400);
@@ -81,7 +67,9 @@ leadAutomationRouter.get('/calendar/connections', requirePermission('calendar:ac
 leadAutomationRouter.post('/calendar/connections/:provider/sync', requirePermission('calendar:access'), async (req: Request, res: Response) => {
   try {
     const provider = String(req.params.provider || '').toUpperCase() === 'MICROSOFT' ? 'MICROSOFT' : 'GOOGLE';
-    const result = await CalendarOAuthService.syncConnection(req.user!.userId, provider);
+    const orgId = requireVerifiedOrgIdOrSend(req, res);
+    if (!orgId) return;
+    const result = await CalendarOAuthService.syncConnection(req.user!.userId, orgId, provider);
     return sendSuccess(res, result);
   } catch (err: any) {
     return sendError(res, 'BAD_REQUEST', err.message || 'Calendar sync failed', 400);
@@ -91,8 +79,11 @@ leadAutomationRouter.post('/calendar/connections/:provider/sync', requirePermiss
 leadAutomationRouter.post('/calendar/connections/:provider/shield', requirePermission('calendar:access'), async (req: Request, res: Response) => {
   try {
     const provider = String(req.params.provider || '').toUpperCase() === 'MICROSOFT' ? 'MICROSOFT' : 'GOOGLE';
+    const orgId = requireVerifiedOrgIdOrSend(req, res);
+    if (!orgId) return;
     const updated = await CalendarOAuthService.updateShield(
       req.user!.userId,
+      orgId,
       provider,
       Boolean(req.body?.autoShieldFocusTime),
       req.body?.focusBlockMinutes

@@ -7,14 +7,105 @@ import { safeFetch } from '../../common/security/ssrf';
 
 type Provider = 'GOOGLE' | 'MICROSOFT';
 
+type TenantOAuthApp = {
+  googleClientId: string | null;
+  googleClientSecret: string | null;
+  microsoftClientId: string | null;
+  microsoftClientSecret: string | null;
+  microsoftTenantId: string;
+};
+
 export class CalendarOAuthService {
-  public static buildAuthUrl(provider: Provider, userId: string, orgId: string): string {
+  public static redirectUri(provider: Provider): string {
+    const base = (env.APP_URL || env.CORS_ORIGIN || 'http://localhost:4200')
+      .split(',')[0]
+      .trim()
+      .replace(/\/$/, '');
+    const slug = provider === 'GOOGLE' ? 'google' : 'microsoft';
+    return `${base}/api/v1/calendar/oauth/callback/${slug}`;
+  }
+
+  public static async getOrgOAuthConfig(orgId: string) {
+    const row = await prisma.organizationCalendarOAuthConfig.findUnique({ where: { orgId } });
+    const googleClientId = row?.googleClientId || '';
+    const microsoftClientId = row?.microsoftClientId || '';
+    const hasGoogleClientSecret = !!row?.googleClientSecretEncrypted;
+    const hasMicrosoftClientSecret = !!row?.microsoftClientSecretEncrypted;
+    return {
+      googleClientId,
+      hasGoogleClientSecret,
+      googleConfigured: Boolean(googleClientId && hasGoogleClientSecret),
+      googleRedirectUri: this.redirectUri('GOOGLE'),
+      microsoftClientId,
+      hasMicrosoftClientSecret,
+      microsoftTenantId: row?.microsoftTenantId || 'common',
+      microsoftConfigured: Boolean(microsoftClientId && hasMicrosoftClientSecret),
+      microsoftRedirectUri: this.redirectUri('MICROSOFT'),
+    };
+  }
+
+  public static async upsertOrgOAuthConfig(
+    orgId: string,
+    input: {
+      googleClientId?: string | null;
+      googleClientSecret?: string | null;
+      microsoftClientId?: string | null;
+      microsoftClientSecret?: string | null;
+      microsoftTenantId?: string | null;
+    }
+  ) {
+    const existing = await prisma.organizationCalendarOAuthConfig.findUnique({ where: { orgId } });
+    const data: Record<string, any> = {};
+
+    if (input.googleClientId !== undefined) {
+      data.googleClientId = (input.googleClientId || '').trim() || null;
+    }
+    if (input.microsoftClientId !== undefined) {
+      data.microsoftClientId = (input.microsoftClientId || '').trim() || null;
+    }
+    if (input.microsoftTenantId !== undefined) {
+      data.microsoftTenantId = (input.microsoftTenantId || '').trim() || 'common';
+    }
+
+    if (input.googleClientSecret !== undefined) {
+      if (input.googleClientSecret === null) {
+        data.googleClientSecretEncrypted = null;
+      } else if (String(input.googleClientSecret).trim() !== '') {
+        data.googleClientSecretEncrypted = encryptSensitiveValue(String(input.googleClientSecret).trim());
+      }
+    }
+    if (input.microsoftClientSecret !== undefined) {
+      if (input.microsoftClientSecret === null) {
+        data.microsoftClientSecretEncrypted = null;
+      } else if (String(input.microsoftClientSecret).trim() !== '') {
+        data.microsoftClientSecretEncrypted = encryptSensitiveValue(String(input.microsoftClientSecret).trim());
+      }
+    }
+
+    await prisma.organizationCalendarOAuthConfig.upsert({
+      where: { orgId },
+      create: {
+        orgId,
+        googleClientId: data.googleClientId ?? existing?.googleClientId ?? null,
+        googleClientSecretEncrypted: data.googleClientSecretEncrypted ?? existing?.googleClientSecretEncrypted ?? null,
+        microsoftClientId: data.microsoftClientId ?? existing?.microsoftClientId ?? null,
+        microsoftClientSecretEncrypted: data.microsoftClientSecretEncrypted ?? existing?.microsoftClientSecretEncrypted ?? null,
+        microsoftTenantId: data.microsoftTenantId ?? existing?.microsoftTenantId ?? 'common',
+      },
+      update: data,
+    });
+
+    return this.getOrgOAuthConfig(orgId);
+  }
+
+  public static async buildAuthUrl(provider: Provider, userId: string, orgId: string): Promise<string> {
+    const app = await this.requireTenantApp(orgId, provider);
     const state = this.signState({ userId, orgId, provider, nonce: crypto.randomBytes(8).toString('hex') });
+    const redirectUri = this.redirectUri(provider);
     if (provider === 'GOOGLE') {
-      if (!env.GOOGLE_CLIENT_ID || !env.GOOGLE_REDIRECT_URI) throw new Error('Google Calendar OAuth is not configured.');
       const params = new URLSearchParams({
-        client_id: env.GOOGLE_CLIENT_ID,
-        redirect_uri: env.GOOGLE_REDIRECT_URI,
+        client_id: app.googleClientId || '',
+        redirect_uri: redirectUri,
         response_type: 'code',
         access_type: 'offline',
         prompt: 'consent',
@@ -23,25 +114,26 @@ export class CalendarOAuthService {
       });
       return `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`;
     }
-    if (!env.MICROSOFT_CLIENT_ID || !env.MICROSOFT_REDIRECT_URI) throw new Error('Microsoft 365 OAuth is not configured.');
     const params = new URLSearchParams({
-      client_id: env.MICROSOFT_CLIENT_ID,
-      redirect_uri: env.MICROSOFT_REDIRECT_URI,
+      client_id: app.microsoftClientId || '',
+      redirect_uri: redirectUri,
       response_type: 'code',
       response_mode: 'query',
       scope: 'offline_access Calendars.ReadWrite User.Read',
       state,
     });
-    return `https://login.microsoftonline.com/${env.MICROSOFT_TENANT_ID}/oauth2/v2.0/authorize?${params.toString()}`;
+    return `https://login.microsoftonline.com/${encodeURIComponent(app.microsoftTenantId)}/oauth2/v2.0/authorize?${params.toString()}`;
   }
 
   public static async handleCallback(provider: Provider, code: string, state: string) {
     const parsed = this.verifyState(state);
     if (parsed.provider !== provider) throw new Error('OAuth state provider mismatch.');
-    const tokens = provider === 'GOOGLE' ? await this.exchangeGoogle(code) : await this.exchangeMicrosoft(code);
+    const tokens = provider === 'GOOGLE'
+      ? await this.exchangeGoogle(parsed.orgId, code)
+      : await this.exchangeMicrosoft(parsed.orgId, code);
     const email = provider === 'GOOGLE' ? await this.googleEmail(tokens.accessToken) : await this.microsoftEmail(tokens.accessToken);
     const existing = await prisma.calendarConnection.findUnique({
-      where: { userId_provider: { userId: parsed.userId, provider } },
+      where: { userId_orgId_provider: { userId: parsed.userId, orgId: parsed.orgId, provider } },
     });
     const data = {
       orgId: parsed.orgId,
@@ -57,7 +149,7 @@ export class CalendarOAuthService {
     } else {
       await prisma.calendarConnection.create({ data });
     }
-    await this.syncConnection(parsed.userId, provider);
+    await this.syncConnection(parsed.userId, parsed.orgId, provider);
     return { provider, accountEmail: email };
   }
 
@@ -79,12 +171,14 @@ export class CalendarOAuthService {
   public static async syncAllDue() {
     const connections = await prisma.calendarConnection.findMany({ take: 50, orderBy: { lastSyncedAt: 'asc' } });
     for (const conn of connections) {
-      await this.syncConnection(conn.userId, conn.provider as Provider).catch(() => {});
+      await this.syncConnection(conn.userId, conn.orgId, conn.provider as Provider).catch(() => {});
     }
   }
 
-  public static async syncConnection(userId: string, provider: Provider) {
-    const conn = await prisma.calendarConnection.findUnique({ where: { userId_provider: { userId, provider } } });
+  public static async syncConnection(userId: string, orgId: string, provider: Provider) {
+    const conn = await prisma.calendarConnection.findUnique({
+      where: { userId_orgId_provider: { userId, orgId, provider } },
+    });
     if (!conn) throw new Error('Calendar connection not found');
     const accessToken = await this.ensureAccessToken(conn);
     const now = new Date();
@@ -139,9 +233,9 @@ export class CalendarOAuthService {
     return { imported: events.length, pushed: localMeetings.length };
   }
 
-  public static async updateShield(userId: string, provider: Provider, autoShieldFocusTime: boolean, focusBlockMinutes?: number) {
+  public static async updateShield(userId: string, orgId: string, provider: Provider, autoShieldFocusTime: boolean, focusBlockMinutes?: number) {
     return prisma.calendarConnection.update({
-      where: { userId_provider: { userId, provider } },
+      where: { userId_orgId_provider: { userId, orgId, provider } },
       data: {
         autoShieldFocusTime,
         ...(focusBlockMinutes ? { focusBlockMinutes } : {}),
@@ -236,6 +330,7 @@ export class CalendarOAuthService {
 
   private static async ensureAccessToken(conn: {
     id: string;
+    orgId: string;
     provider: string;
     accessTokenEncrypted: string;
     refreshTokenEncrypted: string | null;
@@ -247,7 +342,9 @@ export class CalendarOAuthService {
     if (!conn.refreshTokenEncrypted) return decryptSensitiveValue(conn.accessTokenEncrypted);
     const refreshToken = decryptSensitiveValue(conn.refreshTokenEncrypted);
     const tokens =
-      conn.provider === 'GOOGLE' ? await this.refreshGoogle(refreshToken) : await this.refreshMicrosoft(refreshToken);
+      conn.provider === 'GOOGLE'
+        ? await this.refreshGoogle(conn.orgId, refreshToken)
+        : await this.refreshMicrosoft(conn.orgId, refreshToken);
     await prisma.calendarConnection.update({
       where: { id: conn.id },
       data: {
@@ -258,15 +355,57 @@ export class CalendarOAuthService {
     return tokens.accessToken;
   }
 
-  private static async exchangeGoogle(code: string) {
+  private static async loadTenantApp(orgId: string): Promise<TenantOAuthApp> {
+    const row = await prisma.organizationCalendarOAuthConfig.findUnique({ where: { orgId } });
+    let googleClientSecret: string | null = null;
+    let microsoftClientSecret: string | null = null;
+    if (row?.googleClientSecretEncrypted) {
+      try {
+        googleClientSecret = decryptSensitiveValue(row.googleClientSecretEncrypted);
+      } catch {
+        googleClientSecret = null;
+      }
+    }
+    if (row?.microsoftClientSecretEncrypted) {
+      try {
+        microsoftClientSecret = decryptSensitiveValue(row.microsoftClientSecretEncrypted);
+      } catch {
+        microsoftClientSecret = null;
+      }
+    }
+    return {
+      googleClientId: row?.googleClientId || null,
+      googleClientSecret,
+      microsoftClientId: row?.microsoftClientId || null,
+      microsoftClientSecret,
+      microsoftTenantId: (row?.microsoftTenantId || 'common').trim() || 'common',
+    };
+  }
+
+  private static async requireTenantApp(orgId: string, provider: Provider): Promise<TenantOAuthApp> {
+    const app = await this.loadTenantApp(orgId);
+    if (provider === 'GOOGLE') {
+      if (!app.googleClientId || !app.googleClientSecret) {
+        throw new Error('Google Calendar OAuth is not configured for this organization.');
+      }
+      return app;
+    }
+    if (!app.microsoftClientId || !app.microsoftClientSecret) {
+      throw new Error('Microsoft 365 OAuth is not configured for this organization.');
+    }
+    return app;
+  }
+
+  private static async exchangeGoogle(orgId: string, code: string) {
+    const app = await this.requireTenantApp(orgId, 'GOOGLE');
     const res = await fetch('https://oauth2.googleapis.com/token', {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({
         code,
-        client_id: env.GOOGLE_CLIENT_ID || '',
-        client_secret: env.GOOGLE_CLIENT_SECRET || '',
-        redirect_uri: env.GOOGLE_REDIRECT_URI || '',
+        client_id: app.googleClientId || '',
+        client_secret: app.googleClientSecret || '',
+        redirect_uri: this.redirectUri('GOOGLE'),
         grant_type: 'authorization_code',
       }),
     });
@@ -275,15 +414,16 @@ export class CalendarOAuthService {
     return { accessToken: json.access_token, refreshToken: json.refresh_token, expiresIn: json.expires_in };
   }
 
-  private static async exchangeMicrosoft(code: string) {
-    const res = await fetch(`https://login.microsoftonline.com/${env.MICROSOFT_TENANT_ID}/oauth2/v2.0/token`, {
+  private static async exchangeMicrosoft(orgId: string, code: string) {
+    const app = await this.requireTenantApp(orgId, 'MICROSOFT');
+    const res = await fetch(`https://login.microsoftonline.com/${encodeURIComponent(app.microsoftTenantId)}/oauth2/v2.0/token`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({
         code,
-        client_id: env.MICROSOFT_CLIENT_ID || '',
-        client_secret: env.MICROSOFT_CLIENT_SECRET || '',
-        redirect_uri: env.MICROSOFT_REDIRECT_URI || '',
+        client_id: app.microsoftClientId || '',
+        client_secret: app.microsoftClientSecret || '',
+        redirect_uri: this.redirectUri('MICROSOFT'),
         grant_type: 'authorization_code',
       }),
     });
@@ -292,14 +432,15 @@ export class CalendarOAuthService {
     return { accessToken: json.access_token, refreshToken: json.refresh_token, expiresIn: json.expires_in };
   }
 
-  private static async refreshGoogle(refreshToken: string) {
+  private static async refreshGoogle(orgId: string, refreshToken: string) {
+    const app = await this.requireTenantApp(orgId, 'GOOGLE');
     const res = await fetch('https://oauth2.googleapis.com/token', {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({
         refresh_token: refreshToken,
-        client_id: env.GOOGLE_CLIENT_ID || '',
-        client_secret: env.GOOGLE_CLIENT_SECRET || '',
+        client_id: app.googleClientId || '',
+        client_secret: app.googleClientSecret || '',
         grant_type: 'refresh_token',
       }),
     });
@@ -308,14 +449,15 @@ export class CalendarOAuthService {
     return { accessToken: json.access_token, expiresIn: json.expires_in };
   }
 
-  private static async refreshMicrosoft(refreshToken: string) {
-    const res = await fetch(`https://login.microsoftonline.com/${env.MICROSOFT_TENANT_ID}/oauth2/v2.0/token`, {
+  private static async refreshMicrosoft(orgId: string, refreshToken: string) {
+    const app = await this.requireTenantApp(orgId, 'MICROSOFT');
+    const res = await fetch(`https://login.microsoftonline.com/${encodeURIComponent(app.microsoftTenantId)}/oauth2/v2.0/token`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({
         refresh_token: refreshToken,
-        client_id: env.MICROSOFT_CLIENT_ID || '',
-        client_secret: env.MICROSOFT_CLIENT_SECRET || '',
+        client_id: app.microsoftClientId || '',
+        client_secret: app.microsoftClientSecret || '',
         grant_type: 'refresh_token',
       }),
     });

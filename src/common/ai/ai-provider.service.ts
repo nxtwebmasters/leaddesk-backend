@@ -1,5 +1,4 @@
 import { prisma } from '../prisma';
-import { env } from '../../config/env';
 import { encryptSensitiveValue, decryptSensitiveValue } from '../crypto';
 import { assertSafeExternalUrl } from '../security/ssrf';
 import { estimateModelCostUsd } from './ai-model-catalog';
@@ -12,7 +11,7 @@ export type AiProviderType =
   | 'GROQ'
   | 'OPENAI_COMPATIBLE';
 
-export type AiKeySource = 'ORG_DB' | 'ENV' | 'NONE';
+export type AiKeySource = 'ORG_DB' | 'NONE';
 
 export interface AiProviderCatalogEntry {
   provider: AiProviderType;
@@ -163,20 +162,10 @@ export class AiProviderService {
       }
     }
 
-    const envKey = (env.GEMINI_API_KEY || '').trim();
-    if (envKey.length > 10) {
-      return {
-        provider: 'GEMINI',
-        apiKey: envKey,
-        model: env.GEMINI_MODEL || 'gemini-3.8-flash',
-        source: 'ENV',
-      };
-    }
-
     return {
       provider: 'NONE',
       apiKey: null,
-      model: env.GEMINI_MODEL || 'gemini-3.8-flash',
+      model: 'gemini-2.5-flash',
       source: 'NONE',
     };
   }

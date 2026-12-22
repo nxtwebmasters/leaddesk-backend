@@ -5,7 +5,7 @@ import { WeeklyDigestQuerySchema } from './reports.types';
 import { EmailService } from '../email/email.service';
 import { prisma } from '../../common/prisma';
 import { sendSuccess, sendError } from '../../common/response';
-import { extractRequestOrgId } from '../../common/utils/org-scope';
+import { requireVerifiedOrgIdOrSend } from '../../common/utils/org-scope';
 
 const EmailDigestBodySchema = z.object({
   recipients: z.array(z.string().trim().email()).optional(),
@@ -27,7 +27,8 @@ export class ReportsController {
       }
 
       const userId = (req as any).user.userId || (req as any).user.id;
-      const orgId = extractRequestOrgId(req);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
       const { startDate, endDate } = parsed.data;
 
       const digest = await ReportsService.generateWeeklyDigest(userId, startDate, endDate, orgId);
@@ -67,7 +68,8 @@ export class ReportsController {
         return sendError(res, 'VALIDATION_ERROR', 'At least one recipient email is required', 400);
       }
 
-      const orgId = extractRequestOrgId(req);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
       const digest = await ReportsService.generateWeeklyDigest(
         userId,
         parsed.data.startDate,
@@ -96,8 +98,8 @@ export class ReportsController {
   static async publishWeeklyDigest(req: Request, res: Response) {
     try {
       const userId = (req as any).user.userId || (req as any).user.id;
-      const orgId = extractRequestOrgId(req);
-      if (!orgId) return sendError(res, 'FORBIDDEN', 'Active organization context is required.', 403);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
       const result = await ReportsService.publishWeeklyDigest(userId, orgId, req.body?.audience || 'CTO');
       return sendSuccess(res, result);
     } catch (error: any) {
@@ -108,7 +110,8 @@ export class ReportsController {
   static async exportWeeklyDigest(req: Request, res: Response) {
     try {
       const userId = (req as any).user.userId || (req as any).user.id;
-      const orgId = extractRequestOrgId(req);
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
       const digest = await ReportsService.generateWeeklyDigest(userId, req.query.startDate as string, req.query.endDate as string, orgId);
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       return res.send(`<!doctype html><html><body><h1>Weekly Digest</h1><pre>${digest.markdown.replace(/</g, '&lt;')}</pre></body></html>`);

@@ -374,14 +374,14 @@ export class CalendarService {
     return { importedCount, icsUrl };
   }
 
-  public static async generateIcalFeed(userId: string): Promise<string> {
+  public static async generateIcalFeed(userId: string, orgId: string): Promise<string> {
     const from = new Date();
     from.setDate(from.getDate() - 14); // 2 weeks in past
 
     const to = new Date();
     to.setDate(to.getDate() + 90); // 3 months in future
 
-    const events = await this.getEvents(userId, { from, to });
+    const events = await this.getEvents(userId, { from, to }, orgId);
 
     const formatIcalDate = (d: Date): string => {
       return new Date(d)
