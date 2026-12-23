@@ -43,10 +43,11 @@ jobs:
       - name: Build Prisma runtime scripts
         run: |
           npx tsc prisma/seed.ts prisma/backfill-tenants.ts prisma/backfill-ai-provider-defaults.ts prisma/backfill-pr-followup-links.ts \
+            --ignoreConfig \
             --outDir dist-prisma \
             --module CommonJS \
             --target ES2022 \
-            --moduleResolution node \
+            --moduleResolution bundler \
             --esModuleInterop \
             --skipLibCheck \
             --strict

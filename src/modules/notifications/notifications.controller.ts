@@ -10,6 +10,12 @@ import {
   TestNotificationBodySchema,
 } from './notifications.types';
 
+function parseNotificationPageValue(raw: unknown, fallback: number, min: number, max: number): number {
+  const parsed = typeof raw === 'string' ? Number.parseInt(raw, 10) : Number.NaN;
+  if (!Number.isInteger(parsed) || parsed < min || parsed > max) return fallback;
+  return parsed;
+}
+
 export class NotificationsController {
   public static async getPublicKey(_req: Request, res: Response) {
     try {
@@ -176,8 +182,16 @@ export class NotificationsController {
     try {
       const userId = req.user!.userId;
       const unreadOnly = req.query['unreadOnly'] === 'true';
-      const notifications = await NotificationsService.getUserNotifications(userId, unreadOnly);
-      return sendSuccess(res, notifications);
+      const limit = parseNotificationPageValue(req.query['limit'], 10, 1, 50);
+      const offset = parseNotificationPageValue(req.query['offset'], 0, 0, Number.MAX_SAFE_INTEGER);
+      const page = await NotificationsService.getUserNotifications(userId, { unreadOnly, limit, offset });
+      return sendSuccess(res, page.items, {
+        total: page.total,
+        unreadCount: page.unreadCount,
+        hasMore: page.hasMore,
+        limit,
+        offset,
+      });
     } catch (error: any) {
       console.error('Error retrieving notifications:', error);
       return sendError(res, 'INTERNAL_SERVER_ERROR', 'Failed to retrieve notifications', 500);

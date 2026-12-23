@@ -442,28 +442,41 @@ export class NotificationsService {
 
   public static async getUserNotifications(
     userId: string,
-    unreadOnly: boolean = false
-  ): Promise<AppNotificationDto[]> {
-    const where: any = { userId };
+    options: { unreadOnly?: boolean; limit?: number; offset?: number } = {}
+  ): Promise<{ items: AppNotificationDto[]; total: number; unreadCount: number; hasMore: boolean }> {
+    const unreadOnly = options.unreadOnly === true;
+    const limit = options.limit ?? 10;
+    const offset = options.offset ?? 0;
+    const where: { userId: string; isRead?: boolean } = { userId };
     if (unreadOnly) {
       where.isRead = false;
     }
 
-    const list = await prisma.appNotification.findMany({
-      where,
-      orderBy: { createdAt: 'desc' },
-      take: 50,
-    });
+    const [list, total, unreadCount] = await Promise.all([
+      prisma.appNotification.findMany({
+        where,
+        orderBy: { createdAt: 'desc' },
+        take: limit,
+        skip: offset,
+      }),
+      prisma.appNotification.count({ where }),
+      prisma.appNotification.count({ where: { userId, isRead: false } }),
+    ]);
 
-    return list.map((n) => ({
-      id: n.id,
-      title: n.title,
-      body: n.body,
-      type: n.type,
-      isRead: n.isRead,
-      actionUrl: n.actionUrl,
-      createdAt: n.createdAt,
-    }));
+    return {
+      items: list.map((n) => ({
+        id: n.id,
+        title: n.title,
+        body: n.body,
+        type: n.type,
+        isRead: n.isRead,
+        actionUrl: n.actionUrl,
+        createdAt: n.createdAt,
+      })),
+      total,
+      unreadCount,
+      hasMore: offset + list.length < total,
+    };
   }
 
   public static async markAsRead(userId: string, notificationId: string): Promise<void> {
