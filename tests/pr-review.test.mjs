@@ -17,6 +17,12 @@ import {
   splitBitbucketDiffByFilePure,
 } from '../src/modules/pr-review/pr-review-utils.ts';
 import { evaluateReviewDecision } from '../src/modules/pr-review/decision-engine.service.ts';
+import {
+  buildPublishedFollowUpSummary,
+  matchPublishedFindingByLocation,
+  outcomeForFindingStatus,
+  summarizeFollowUpRows,
+} from '../src/modules/pr-review/pr-review-followup.ts';
 
 test('extractJiraKeysPure extracts unique uppercase Jira keys across PR title, branch, commits, and explicit links', () => {
   const keys = extractJiraKeysPure(
@@ -303,4 +309,84 @@ test('scoreKnowledgeRelevancePure boosts matching repo, pinned solution plans, a
 
   assert.ok(matchingPlan > 0.9, `expected matchingPlan > 0.9, got ${matchingPlan}`);
   assert.equal(otherRepoNote, 0);
+});
+
+test('follow-up matching links a rephrased finding to the only published finding on the same file and category', () => {
+  const published = [
+    {
+      id: 'finding-1',
+      fingerprint: 'old-fp',
+      category: 'security',
+      title: 'SQL injection in lookup',
+      filePath: 'src/db.ts',
+      status: 'OPEN',
+      severity: 'HIGH',
+      evidence: 'raw query',
+    },
+  ];
+
+  const matched = matchPublishedFindingByLocation(
+    { category: 'security', filePath: 'src/db.ts', fingerprint: 'new-fp' },
+    published,
+    new Set()
+  );
+  assert.equal(matched?.id, 'finding-1');
+
+  const ambiguous = matchPublishedFindingByLocation(
+    { category: 'security', filePath: 'src/db.ts', fingerprint: 'new-fp' },
+    [...published, { ...published[0], id: 'finding-2', fingerprint: 'other-fp' }],
+    new Set()
+  );
+  assert.equal(ambiguous, null);
+});
+
+test('follow-up summary treats a resolved provider thread as a claim and keeps approval outcomes separate', () => {
+  const summary = buildPublishedFollowUpSummary(
+    [
+      {
+        id: 'comment-1',
+        findingId: 'finding-1',
+        filePath: 'src/auth.ts',
+        lineNumber: 18,
+        body: 'Validate the token expiry.',
+        providerResolved: true,
+        providerResolvedBy: 'dev1',
+      },
+    ],
+    [
+      {
+        id: 'finding-1',
+        fingerprint: 'fp',
+        category: 'security',
+        title: 'Missing expiry check',
+        filePath: 'src/auth.ts',
+        status: 'OPEN',
+        severity: 'HIGH',
+        evidence: 'expiry ignored',
+      },
+    ],
+    [{ hash: 'abcdef123456', message: 'fix expiry check', author: 'dev1' }]
+  );
+
+  assert.match(summary, /developer marked resolved by dev1/);
+  assert.match(summary, /resolved thread is not proof/);
+  assert.match(summary, /abcdef12/);
+  assert.equal(outcomeForFindingStatus('RESOLVED', false), 'FIXED');
+  assert.equal(outcomeForFindingStatus('REOPENED', true), 'REOPENED');
+
+  const counts = summarizeFollowUpRows(
+    [
+      { providerResolved: true, outcome: 'FIXED' },
+      { providerResolved: true, outcome: 'STILL_OPEN' },
+      { providerResolved: false, outcome: 'REOPENED' },
+    ],
+    2,
+    'abcdef123456'
+  );
+  assert.equal(counts.published, 3);
+  assert.equal(counts.claimedResolved, 2);
+  assert.equal(counts.verifiedFixed, 1);
+  assert.equal(counts.stillOpen, 1);
+  assert.equal(counts.reopened, 1);
+  assert.equal(counts.newFindings, 2);
 });

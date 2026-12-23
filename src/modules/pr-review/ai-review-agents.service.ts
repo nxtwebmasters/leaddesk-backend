@@ -209,7 +209,7 @@ function buildContextPromptBlock(
     customInstructions?: string | null;
   }
 ): string {
-  const { bitbucket, jiraIssues, repositoryFiles, standardsSummary, dependencySignals, historicalSummary } = context;
+  const { bitbucket, jiraIssues, repositoryFiles, standardsSummary, dependencySignals, historicalSummary, publishedFollowUpSummary } = context;
 
   const jiraBlock = jiraIssues.length
     ? jiraIssues
@@ -324,6 +324,7 @@ REPOSITORY STANDARDS & DEPENDENCIES:
 ${standardsSummary}
 ${dependencySignals.join('\n')}
 HISTORICAL CONTEXT: ${historicalSummary}
+${publishedFollowUpSummary ? `\n${sanitizeUntrustedContent('PUBLISHED_FOLLOW_UP', publishedFollowUpSummary, 8000)}\n` : ''}
 ${policyInstructionsBlock}
 ${criteriaBlock}
 ${priorFindingsBlock}

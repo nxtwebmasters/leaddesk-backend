@@ -176,6 +176,43 @@ export class GithubWatchdogService {
       };
     }
 
+    // GitHub review thread resolved/unresolved is a developer claim, not a verified fix.
+    if (eventType === 'pull_request_review_thread') {
+      const pr = payload.pull_request;
+      const repo = payload.repository?.full_name || 'unknown-repo';
+      const prNumber = pr?.number;
+      if (!prNumber) {
+        return { handled: false, message: 'GitHub review thread event missing pull request number' };
+      }
+      const watchRecord = await prisma.pullRequestWatch.findUnique({
+        where: {
+          integrationId_repository_prNumber: {
+            integrationId,
+            repository: repo,
+            prNumber,
+          },
+        },
+      });
+      if (!watchRecord) {
+        return { handled: true, message: `GitHub PR #${prNumber} review thread ignored; PR is not watched` };
+      }
+      const resolved = payload.action === 'resolved';
+      const threadComments = Array.isArray(payload.thread?.comments) ? payload.thread.comments : [];
+      for (const threadComment of threadComments) {
+        await PrReviewOrchestratorService.notifyReviewCommentResolution({
+          prWatchId: watchRecord.id,
+          commentId: threadComment?.id,
+          resolved,
+          resolvedBy: payload.sender?.login || null,
+        }).catch(() => false);
+      }
+      return {
+        handled: true,
+        message: `GitHub PR #${prNumber} review thread ${payload.action || 'updated'}`,
+        prRecord: watchRecord,
+      };
+    }
+
     // 2. GitHub Pull Request Review Event
     if (eventType === 'pull_request_review') {
       const pr = payload.pull_request;
@@ -331,6 +368,41 @@ export class GithubWatchdogService {
       };
     }
 
+    if (eventType === 'Note Hook' || payload.object_kind === 'note') {
+      const note = payload.object_attributes || {};
+      if (note.noteable_type && note.noteable_type !== 'MergeRequest') {
+        return { handled: false, message: `Ignored GitLab note on ${note.noteable_type}` };
+      }
+      const repo = payload.project?.path_with_namespace || 'unknown-gitlab-repo';
+      const prNumber = payload.merge_request?.iid || note.noteable_iid;
+      if (!prNumber || note.resolved === undefined) {
+        return { handled: false, message: 'GitLab note event did not include merge request resolution state' };
+      }
+      const watchRecord = await prisma.pullRequestWatch.findUnique({
+        where: {
+          integrationId_repository_prNumber: {
+            integrationId,
+            repository: repo,
+            prNumber: Number(prNumber),
+          },
+        },
+      });
+      if (!watchRecord) {
+        return { handled: true, message: `GitLab MR !${prNumber} note ignored; MR is not watched` };
+      }
+      await PrReviewOrchestratorService.notifyReviewCommentResolution({
+        prWatchId: watchRecord.id,
+        commentId: note.id,
+        resolved: Boolean(note.resolved),
+        resolvedBy: payload.user?.username || null,
+      }).catch(() => false);
+      return {
+        handled: true,
+        message: `GitLab MR !${prNumber} discussion resolution recorded`,
+        prRecord: watchRecord,
+      };
+    }
+
     // 4. Bitbucket Pull Request Events (Cloud & Server)
     if (eventType.startsWith('pullrequest:') || (payload.pullrequest && integration.provider === 'BITBUCKET')) {
       const pr = payload.pullrequest;
@@ -429,9 +501,20 @@ export class GithubWatchdogService {
       }).catch(() => false);
 
       if (eventType === 'pullrequest:comment_resolved') {
-        await PrReviewOrchestratorService.notifyReviewCommentResolved({
+        await PrReviewOrchestratorService.notifyReviewCommentResolution({
           prWatchId: record.id,
           commentId: payload.comment?.id,
+          resolved: true,
+          resolvedBy: payload.actor?.display_name || payload.actor?.nickname || null,
+        }).catch(() => false);
+      }
+
+      if (eventType === 'pullrequest:comment_reopened') {
+        await PrReviewOrchestratorService.notifyReviewCommentResolution({
+          prWatchId: record.id,
+          commentId: payload.comment?.id,
+          resolved: false,
+          resolvedBy: payload.actor?.display_name || payload.actor?.nickname || null,
         }).catch(() => false);
       }
 

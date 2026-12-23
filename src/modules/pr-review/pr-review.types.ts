@@ -96,6 +96,8 @@ export interface BitbucketExistingComment {
   filePath?: string | null;
   lineNumber?: number | null;
   createdOn: string;
+  resolved?: boolean;
+  resolvedBy?: string | null;
 }
 
 export interface BitbucketPrContext {
@@ -172,6 +174,7 @@ export interface FullReviewContext {
   standardsSummary: string;
   dependencySignals: string[];
   historicalSummary: string;
+  publishedFollowUpSummary?: string;
   overflowDiffSummary?: string;
   cachedAt: string;
 }

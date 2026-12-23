@@ -3,6 +3,7 @@ import { Integration, PullRequestWatch } from '@prisma/client';
 import { prisma } from '../../common/prisma';
 import { JiraContextService, extractJiraKeys } from './jira-context.service';
 import { extractExportedSymbolsPure } from './pr-review-utils';
+import { PrReviewFollowUpService } from './pr-review-followup.service';
 import { SolutionKnowledgeService } from './solution-knowledge.service';
 import { VcsProviderService } from './vcs-provider.service';
 import {
@@ -307,6 +308,18 @@ export class ContextIntelligenceService {
       historicalSummary = `Previous iterations: ${existingSession.currentIterationNumber}. Tracked findings: ${openCount} open/active, ${resolvedCount} resolved, ${dismissedCount} dismissed/false-positive. Last human decision: ${existingSession.humanDecision || 'None yet'}.`;
     }
 
+    let publishedFollowUpSummary = '';
+    if (existingSession) {
+      await PrReviewFollowUpService.syncProviderResolution(existingSession.id).catch(() => undefined);
+      publishedFollowUpSummary = await PrReviewFollowUpService.buildPublishedFollowUpSummary({
+        sessionId: existingSession.id,
+        previousHeadSha: existingSession.headCommitSha,
+        currentHeadSha: bitbucket.headCommitSha,
+        integration,
+        repository: prWatch.repository,
+      }).catch(() => '');
+    }
+
     // Retrieve Business Plans, Solution Plans, RFCs, Decisions & Synced Repo Docs from Knowledge Base
     const solutionDocs = await SolutionKnowledgeService.retrieveForPrReview(orgId, {
       repository: prWatch.repository,
@@ -336,6 +349,7 @@ export class ContextIntelligenceService {
         : 'No root README/tsconfig/package.json detected at repository root.',
       dependencySignals,
       historicalSummary,
+      publishedFollowUpSummary: publishedFollowUpSummary || undefined,
       cachedAt: new Date().toISOString(),
     };
 

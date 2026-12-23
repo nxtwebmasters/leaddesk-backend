@@ -6,6 +6,7 @@ import { AiReviewAgentsService } from './ai-review-agents.service';
 import { ContextIntelligenceService } from './context-intelligence.service';
 import { evaluateReviewDecision } from './decision-engine.service';
 import { FindingsEngineService } from './findings-engine.service';
+import { PrReviewFollowUpService } from './pr-review-followup.service';
 import { TestExecutionEngineService } from './test-execution-engine.service';
 import { VcsProviderService } from './vcs-provider.service';
 import {
@@ -113,7 +114,7 @@ export class PrReviewOrchestratorService {
     orgId: string;
     pullRequestWatchId: string;
     userId?: string;
-    triggerType?: 'MANUAL' | 'WEBHOOK' | 'JIRA_LINKED' | 'RE_RUN';
+    triggerType?: 'MANUAL' | 'WEBHOOK' | 'JIRA_LINKED' | 'RE_RUN' | 'FOLLOW_UP';
     explicitJiraKeys?: string[];
     reviewDepth?: 'LIGHT' | 'STANDARD' | 'DEEP';
     headCommitShaHint?: string;
@@ -584,6 +585,10 @@ export class PrReviewOrchestratorService {
 
       // Stage 5: Findings Consolidation & Proposed Comments
       await this.updateProgress(sessionId, iterationId, 90, 'Consolidating Findings & Preparing Review Proposal');
+      const publishedCommentCount = await prisma.aiPrReviewComment.count({
+        where: { sessionId, isPublished: true },
+      });
+      const isFollowUp = publishedCommentCount > 0;
       const { findings: currentFindings, stats: findingStats } =
         await FindingsEngineService.reconcileAndPersistFindings({
           orgId,
@@ -593,7 +598,19 @@ export class PrReviewOrchestratorService {
           changedFilesInIteration: context.bitbucket.changedFiles,
           rawDiff: context.bitbucket.rawDiff,
           agentResults: completedAgents,
+          followUp: isFollowUp,
         });
+      const followUpSummary = isFollowUp
+        ? await PrReviewFollowUpService.verifyPublishedComments({
+            orgId,
+            sessionId,
+            iterationNumber,
+            headCommitSha: context.bitbucket.headCommitSha,
+            changedFiles: context.bitbucket.changedFiles,
+            rawDiff: context.bitbucket.rawDiff,
+            rediscoveredFindingIds: new Set(currentFindings.map((finding) => finding.id)),
+          })
+        : null;
 
       // Load all session findings for full decision evaluation
       const allSessionFindings = await prisma.aiPrReviewFinding.findMany({
@@ -726,6 +743,7 @@ export class PrReviewOrchestratorService {
         blockingReasons: decisionEval.blockingReasons,
         recommendedActions: synthesis.recommendedActions,
         findingDelta: findingStats,
+        followUp: followUpSummary,
       };
 
       const defaultGeneralReviewComment = [
@@ -987,9 +1005,9 @@ export class PrReviewOrchestratorService {
   }
 
   /**
-   * Notify-only: when the developer pushes new commits to an OPEN PR whose review was already
-   * published, tell the reviewer to re-review. Does NOT queue a re-review. Idempotent per commit,
-   * because both the webhook and the pull sync can report the same push.
+   * When the developer pushes new commits to an OPEN PR whose review was already published,
+   * tell the reviewer. A follow-up review is queued separately when webhook auto-review is on.
+   * Idempotent per commit, because both the webhook and the pull sync can report the same push.
    */
   public static async notifyPrUpdatedAfterReview(params: {
     prWatchId: string;
@@ -1050,10 +1068,18 @@ export class PrReviewOrchestratorService {
 
     const reviewerId = await this.resolveReviewerUserId(session);
     if (reviewerId) {
+      const policy = await this.getEffectivePolicy(session.orgId, session.repository);
       const afterChangeRequest = session.humanDecision === 'REQUEST_CHANGES';
+      const followUpQueued = policy.autoReviewOnWebhook;
       await NotificationsService.sendToUser(reviewerId, {
         title: `New commits on reviewed PR: ${session.repository} #${session.prNumber}`,
-        body: `${changeSummary} ${afterChangeRequest ? 'Re-run the AI review to verify the fixes.' : 'Re-run the AI review before approving or merging.'}`,
+        body: `${changeSummary} ${
+          followUpQueued
+            ? 'A follow-up AI review was queued to verify the fixes.'
+            : afterChangeRequest
+              ? 'Re-run the AI review to verify the fixes.'
+              : 'Re-run the AI review before approving or merging.'
+        }`,
         type: 'GENERAL',
         actionUrl: `/integrations/pr-reviews/${params.prWatchId}`,
       }).catch(() => { });
@@ -1065,9 +1091,31 @@ export class PrReviewOrchestratorService {
    * Notify-only: the developer marked one of Nxt Work Suite's published review comments as resolved on
    * the provider. Further resolutions within 10 minutes are logged without another alert.
    */
+  public static async notifyReviewCommentResolution(params: {
+    prWatchId: string;
+    commentId?: string | number | null;
+    resolved: boolean;
+    resolvedBy?: string | null;
+  }): Promise<boolean> {
+    if (!params.resolved) {
+      return PrReviewFollowUpService.recordProviderClaim({
+        prWatchId: params.prWatchId,
+        commentId: params.commentId,
+        resolved: false,
+        resolvedBy: params.resolvedBy,
+      });
+    }
+    return this.notifyReviewCommentResolved({
+      prWatchId: params.prWatchId,
+      commentId: params.commentId,
+      resolvedBy: params.resolvedBy,
+    });
+  }
+
   public static async notifyReviewCommentResolved(params: {
     prWatchId: string;
     commentId?: string | number | null;
+    resolvedBy?: string | null;
   }): Promise<boolean> {
     if (params.commentId === undefined || params.commentId === null) return false;
 
@@ -1076,6 +1124,14 @@ export class PrReviewOrchestratorService {
       include: { pullRequestWatch: true },
     });
     if (!session || session.pullRequestWatch.status !== 'OPEN') return false;
+
+    const recorded = await PrReviewFollowUpService.recordProviderClaim({
+      prWatchId: params.prWatchId,
+      commentId: params.commentId,
+      resolved: true,
+      resolvedBy: params.resolvedBy,
+    });
+    if (!recorded) return false;
 
     const comment = await prisma.aiPrReviewComment.findFirst({
       where: { sessionId: session.id, bitbucketCommentId: String(params.commentId) },
@@ -1150,24 +1206,28 @@ export class PrReviewOrchestratorService {
       where: { pullRequestWatchId: prWatchId },
     });
 
-    // Reviewer opted for notify-only once a review is published: new commits notify
-    // (see notifyPrUpdatedAfterReview) instead of auto-queuing a re-review.
-    if (existingSession?.status === 'PUBLISHED' && existingSession.currentIterationNumber > 0) return;
+    const publishedFollowUp =
+      existingSession?.status === 'PUBLISHED' && existingSession.currentIterationNumber > 0;
 
     if (
       existingSession &&
       headCommitSha &&
-      existingSession.headCommitSha === headCommitSha &&
-      existingSession.currentIterationNumber > 0
+      existingSession.headCommitSha &&
+      existingSession.currentIterationNumber > 0 &&
+      (existingSession.headCommitSha === headCommitSha ||
+        existingSession.headCommitSha.toLowerCase().startsWith(headCommitSha.toLowerCase()) ||
+        headCommitSha.toLowerCase().startsWith(existingSession.headCommitSha.toLowerCase()))
     ) {
       // Duplicate webhook / unchanged commit SHA
       return;
     }
 
+    if (publishedFollowUp && !headCommitSha) return;
+
     await this.enqueueReview({
       orgId,
       pullRequestWatchId: prWatchId,
-      triggerType: 'WEBHOOK',
+      triggerType: publishedFollowUp ? 'FOLLOW_UP' : 'WEBHOOK',
       headCommitShaHint: headCommitSha || undefined,
     }).catch((err) => {
       console.warn(`[Webhook Auto-Review Skipped] ${prWatch.repository}#${prWatch.prNumber}: ${err.message}`);
@@ -1385,6 +1445,7 @@ export class PrReviewOrchestratorService {
         changedFilesInIteration: context.bitbucket.changedFiles,
         rawDiff: context.bitbucket.rawDiff,
         agentResults: completedAgentResults,
+        followUp: (await prisma.aiPrReviewComment.count({ where: { sessionId, isPublished: true } })) > 0,
       });
 
     // Create proposed comments for newly detected findings not already commented on
@@ -1471,6 +1532,17 @@ export class PrReviewOrchestratorService {
       decisionReasons: decisionEval.reasons,
       blockingReasons: decisionEval.blockingReasons,
       findingDelta: findingStats,
+      followUp: (await prisma.aiPrReviewComment.count({ where: { sessionId, isPublished: true } })) > 0
+        ? await PrReviewFollowUpService.verifyPublishedComments({
+            orgId,
+            sessionId,
+            iterationNumber: iteration.iterationNumber,
+            headCommitSha: context.bitbucket.headCommitSha,
+            changedFiles: context.bitbucket.changedFiles,
+            rawDiff: context.bitbucket.rawDiff,
+            rediscoveredFindingIds: new Set(currentFindings.map((finding) => finding.id)),
+          })
+        : prevAssessments.followUp ?? null,
     };
 
     const totalTokens = allExecutions.reduce(

@@ -3,6 +3,7 @@ import { Prisma } from '@prisma/client';
 import { prisma } from '../../common/prisma';
 import { sendError, sendSuccess } from '../../common/response';
 import { PrReviewApprovalService } from './pr-review-approval.service';
+import { PrReviewFollowUpService } from './pr-review-followup.service';
 import { PrReviewOrchestratorService } from './pr-review-orchestrator.service';
 import { isStaleHeadPure, splitBitbucketDiffByFilePure } from './pr-review-utils';
 import { SolutionKnowledgeService } from './solution-knowledge.service';
@@ -61,6 +62,10 @@ async function loadFullReviewWorkspace(orgId: string, sessionId: string) {
   if (pending) {
     await Promise.race([
       PrReviewOrchestratorService.refreshExternalPrState(orgId, pending.pullRequestWatchId),
+      new Promise((resolve) => setTimeout(resolve, 4000)),
+    ]).catch(() => undefined);
+    await Promise.race([
+      PrReviewFollowUpService.syncProviderResolution(sessionId),
       new Promise((resolve) => setTimeout(resolve, 4000)),
     ]).catch(() => undefined);
   }

@@ -1,5 +1,6 @@
 import { prisma } from '../../common/prisma';
 import { AiReviewAgentsService } from './ai-review-agents.service';
+import { matchPublishedFindingByLocation } from './pr-review-followup';
 import {
   computeFindingFingerprintPure,
   consolidateAgentFindingsPure,
@@ -41,14 +42,27 @@ export class FindingsEngineService {
     changedFilesInIteration: string[];
     rawDiff: string;
     agentResults: AgentExecutionResult[];
+    followUp?: boolean;
   }) {
-    const { orgId, sessionId, iterationId, iterationNumber, changedFilesInIteration, rawDiff, agentResults } = params;
+    const { orgId, sessionId, iterationId, iterationNumber, changedFilesInIteration, rawDiff, agentResults, followUp } = params;
     const consolidated = consolidateAgentFindings(agentResults);
     const existingFindings = await prisma.aiPrReviewFinding.findMany({
       where: { sessionId },
     });
 
     const existingByFp = new Map(existingFindings.map((f) => [f.fingerprint, f]));
+    const publishedFindingIds = new Set(
+      (
+        await prisma.aiPrReviewComment.findMany({
+          where: { sessionId, isPublished: true, findingId: { not: null } },
+          select: { findingId: true },
+        })
+      )
+        .map((comment) => comment.findingId)
+        .filter((id): id is string => Boolean(id))
+    );
+    const publishedFindings = existingFindings.filter((finding) => publishedFindingIds.has(finding.id));
+    const matchedPublishedIds = new Set<string>();
     const detectedFpSet = new Set<string>();
     const changedSet = new Set(changedFilesInIteration.map((p) => p.toLowerCase()));
     const diffChunksByPath = new Map(
@@ -62,7 +76,15 @@ export class FindingsEngineService {
 
     for (const candidate of consolidated) {
       detectedFpSet.add(candidate.fingerprint);
-      const prev = existingByFp.get(candidate.fingerprint);
+      let prev = existingByFp.get(candidate.fingerprint);
+      if (!prev && followUp) {
+        const relocated = matchPublishedFindingByLocation(candidate, publishedFindings, matchedPublishedIds);
+        if (relocated) {
+          prev = relocated;
+          detectedFpSet.add(relocated.fingerprint);
+        }
+      }
+      if (prev && publishedFindingIds.has(prev.id)) matchedPublishedIds.add(prev.id);
 
       if (!prev) {
         newCount++;
@@ -132,7 +154,9 @@ export class FindingsEngineService {
       const fileWasTouched = Boolean(lowerFile && changedSet.has(lowerFile));
       const fileDiffChunk = lowerFile ? diffChunksByPath.get(lowerFile) : undefined;
 
-      if (fileWasTouched && fileDiffChunk && verifiedCount < 10) {
+      const verifyLimit = followUp ? Number.POSITIVE_INFINITY : 10;
+      const shouldVerifyPublished = Boolean(followUp && publishedFindingIds.has(prev.id));
+      if (fileWasTouched && fileDiffChunk && (verifiedCount < verifyLimit || shouldVerifyPublished)) {
         verifiedCount++;
         const verification = await AiReviewAgentsService.verifyFindingResolution({
           orgId,

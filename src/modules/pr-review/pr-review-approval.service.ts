@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import { prisma } from '../../common/prisma';
 import { AuditService } from '../compliance/audit.service';
+import { PrReviewFollowUpService } from './pr-review-followup.service';
 import { PrReviewOrchestratorService } from './pr-review-orchestrator.service';
 import { VcsProviderService } from './vcs-provider.service';
 import { PrFollowUpLifecycleService } from '../integrations/pr-followup-lifecycle.service';
@@ -637,6 +638,14 @@ export class PrReviewApprovalService {
         },
       }),
     ]);
+
+    // Verified fixes close their provider threads. A provider failure must not undo the recorded decision.
+    await PrReviewFollowUpService.resolveVerifiedThreads({
+      orgId: params.orgId,
+      sessionId: session.id,
+      actorId: params.userId,
+      iterationId: latestIteration.id,
+    }).catch(() => ({ resolved: 0, failed: 0 }));
 
     // A published review answers the SLA breach: close its follow-up and mark the alert read
     await PrFollowUpLifecycleService.resolveForPr(session.pullRequestWatchId, 'REVIEWED').catch(() => 0);

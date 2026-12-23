@@ -363,6 +363,19 @@ export class VcsProviderService {
       const bodyText = params.filePath
         ? `**\`${params.filePath}${params.lineNumber ? `:${params.lineNumber}` : ''}\`**\n\n${params.body}`
         : params.body;
+      const discussionRes = await vcsFetch(
+        `${baseUrl}/api/v4/projects/${encodeURIComponent(repository)}/merge_requests/${prNumber}/discussions`,
+        {
+          method: 'POST',
+          headers: { 'PRIVATE-TOKEN': token, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ body: bodyText }),
+        }
+      );
+      if (discussionRes.ok) {
+        const discussion: any = await discussionRes.json();
+        const noteId = discussion?.notes?.[0]?.id || discussion?.id || '';
+        return { id: String(noteId), raw: discussion };
+      }
       const res = await vcsFetch(
         `${baseUrl}/api/v4/projects/${encodeURIComponent(repository)}/merge_requests/${prNumber}/notes`,
         {
@@ -755,6 +768,8 @@ export class VcsProviderService {
             author: n.author?.username || 'user',
             body: n.body || '',
             createdOn: n.created_at || '',
+            resolved: Boolean(n.resolved),
+            resolvedBy: n.resolved_by?.username || null,
           }))
       : [];
 
@@ -781,5 +796,178 @@ export class VcsProviderService {
       existingComments,
       prUrl: mr.web_url || '',
     };
+  }
+
+  public static async listCommentResolutions(
+    integration: Integration,
+    repository: string,
+    prNumber: number
+  ): Promise<Array<{ commentId: string; resolved: boolean; resolvedBy: string | null }>> {
+    if (integration.provider === 'BITBUCKET') {
+      return BitbucketClientService.listCommentResolutions(integration, repository, prNumber);
+    }
+
+    const token = revealSecretSafe(integration.apiKey);
+    if (!token) return [];
+    const config = (integration.config as any) || {};
+
+    if (integration.provider === 'GITHUB') {
+      const apiBase = (config.baseApiUrl || 'https://api.github.com').replace(/\/$/, '');
+      const [owner, repo] = repository.split('/');
+      if (!owner || !repo) return [];
+      const res = await vcsFetch(`${apiBase}/graphql`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/vnd.github+json',
+          'Content-Type': 'application/json',
+          'User-Agent': 'Nxt Work Suite-AiReview/1.0',
+        },
+        body: JSON.stringify({
+          query: `query($owner:String!, $repo:String!, $number:Int!) {
+            repository(owner:$owner, name:$repo) {
+              pullRequest(number:$number) {
+                reviewThreads(first: 100) {
+                  nodes {
+                    isResolved
+                    resolvedBy { login }
+                    comments(first: 30) { nodes { databaseId } }
+                  }
+                }
+              }
+            }
+          }`,
+          variables: { owner, repo, number: prNumber },
+        }),
+      });
+      if (!res.ok) return [];
+      const json: any = await res.json().catch(() => null);
+      const threads = json?.data?.repository?.pullRequest?.reviewThreads?.nodes || [];
+      const rows: Array<{ commentId: string; resolved: boolean; resolvedBy: string | null }> = [];
+      for (const thread of threads) {
+        for (const comment of thread.comments?.nodes || []) {
+          if (comment?.databaseId == null) continue;
+          rows.push({
+            commentId: String(comment.databaseId),
+            resolved: Boolean(thread.isResolved),
+            resolvedBy: thread.resolvedBy?.login || null,
+          });
+        }
+      }
+      return rows;
+    }
+
+    if (integration.provider === 'GITLAB') {
+      const baseUrl = (config.baseApiUrl || 'https://gitlab.com').replace(/\/$/, '');
+      const res = await vcsFetch(
+        `${baseUrl}/api/v4/projects/${encodeURIComponent(repository)}/merge_requests/${prNumber}/discussions?per_page=100`,
+        { headers: { 'PRIVATE-TOKEN': token } }
+      );
+      if (!res.ok) return [];
+      const discussions = (await res.json().catch(() => [])) as any[];
+      const rows: Array<{ commentId: string; resolved: boolean; resolvedBy: string | null }> = [];
+      for (const discussion of discussions) {
+        const resolved = Boolean(discussion.resolved) || (discussion.notes || []).some((note: any) => note.resolved);
+        const resolvedBy = (discussion.notes || []).find((note: any) => note.resolved_by)?.resolved_by?.username || null;
+        for (const note of discussion.notes || []) {
+          if (note?.id == null) continue;
+          rows.push({ commentId: String(note.id), resolved, resolvedBy });
+        }
+        if (discussion.id) {
+          rows.push({ commentId: String(discussion.id), resolved, resolvedBy });
+        }
+      }
+      return rows;
+    }
+
+    return [];
+  }
+
+  public static async resolveReviewComment(
+    integration: Integration,
+    repository: string,
+    prNumber: number,
+    commentId: string
+  ): Promise<void> {
+    if (integration.provider === 'BITBUCKET') {
+      await BitbucketClientService.resolvePullRequestComment(integration, repository, prNumber, commentId);
+      return;
+    }
+
+    const token = revealSecretSafe(integration.apiKey);
+    if (!token) throw new Error(`${integration.provider} API token is not configured.`);
+    const config = (integration.config as any) || {};
+
+    if (integration.provider === 'GITHUB') {
+      const apiBase = (config.baseApiUrl || 'https://api.github.com').replace(/\/$/, '');
+      const [owner, repo] = repository.split('/');
+      const lookup = await vcsFetch(`${apiBase}/graphql`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/vnd.github+json',
+          'Content-Type': 'application/json',
+          'User-Agent': 'Nxt Work Suite-AiReview/1.0',
+        },
+        body: JSON.stringify({
+          query: `query($owner:String!, $repo:String!, $number:Int!) {
+            repository(owner:$owner, name:$repo) {
+              pullRequest(number:$number) {
+                reviewThreads(first: 100) {
+                  nodes { id comments(first: 30) { nodes { databaseId } } }
+                }
+              }
+            }
+          }`,
+          variables: { owner, repo, number: prNumber },
+        }),
+      });
+      if (!lookup.ok) throw new Error(`GitHub review thread lookup failed (${lookup.status})`);
+      const json: any = await lookup.json();
+      const threads = json?.data?.repository?.pullRequest?.reviewThreads?.nodes || [];
+      const thread = threads.find((item: any) =>
+        (item.comments?.nodes || []).some((comment: any) => String(comment.databaseId) === String(commentId))
+      );
+      if (!thread?.id) throw new Error('GitHub review thread was not found for this comment.');
+      const resolved = await vcsFetch(`${apiBase}/graphql`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/vnd.github+json',
+          'Content-Type': 'application/json',
+          'User-Agent': 'Nxt Work Suite-AiReview/1.0',
+        },
+        body: JSON.stringify({
+          query: `mutation($id:ID!) { resolveReviewThread(input:{threadId:$id}) { thread { isResolved } } }`,
+          variables: { id: thread.id },
+        }),
+      });
+      if (!resolved.ok) throw new Error(`GitHub review thread resolve failed (${resolved.status})`);
+      return;
+    }
+
+    if (integration.provider === 'GITLAB') {
+      const baseUrl = (config.baseApiUrl || 'https://gitlab.com').replace(/\/$/, '');
+      const listRes = await vcsFetch(
+        `${baseUrl}/api/v4/projects/${encodeURIComponent(repository)}/merge_requests/${prNumber}/discussions?per_page=100`,
+        { headers: { 'PRIVATE-TOKEN': token } }
+      );
+      if (!listRes.ok) throw new Error(`GitLab discussion lookup failed (${listRes.status})`);
+      const discussions = (await listRes.json().catch(() => [])) as any[];
+      const discussion = discussions.find(
+        (item) =>
+          String(item.id) === String(commentId) ||
+          (item.notes || []).some((note: any) => String(note.id) === String(commentId))
+      );
+      if (!discussion?.id) throw new Error('GitLab discussion was not found for this comment.');
+      const res = await vcsFetch(
+        `${baseUrl}/api/v4/projects/${encodeURIComponent(repository)}/merge_requests/${prNumber}/discussions/${encodeURIComponent(discussion.id)}?resolved=true`,
+        { method: 'PUT', headers: { 'PRIVATE-TOKEN': token } }
+      );
+      if (!res.ok) throw new Error(`GitLab discussion resolve failed (${res.status})`);
+      return;
+    }
+
+    throw new Error(`Unsupported VCS provider: ${integration.provider}`);
   }
 }

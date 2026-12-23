@@ -201,6 +201,8 @@ export class BitbucketClientService {
           filePath: cm.inline?.path || null,
           lineNumber: cm.inline?.to || cm.inline?.from || null,
           createdOn: cm.created_on || '',
+          resolved: Boolean(cm.resolution),
+          resolvedBy: cm.resolution?.user?.display_name || cm.resolution?.user?.nickname || null,
         });
       }
     }
@@ -716,5 +718,46 @@ export class BitbucketClientService {
       branchDeleted,
       branchDeleteError,
     };
+  }
+
+  public static async listCommentResolutions(
+    integration: Integration,
+    repository: string,
+    prNumber: number
+  ): Promise<Array<{ commentId: string; resolved: boolean; resolvedBy: string | null }>> {
+    const { baseUrl, isCloud, headers } = buildBitbucketAuth(integration);
+    if (!isCloud) return [];
+    const res = await bbFetch(
+      `${baseUrl}/repositories/${repository}/pullrequests/${prNumber}/comments?pagelen=100`,
+      { headers }
+    );
+    if (!res.ok) return [];
+    const json: any = await res.json();
+    return (json.values || [])
+      .filter((cm: any) => !cm.deleted)
+      .map((cm: any) => ({
+        commentId: String(cm.id),
+        resolved: Boolean(cm.resolution),
+        resolvedBy: cm.resolution?.user?.display_name || cm.resolution?.user?.nickname || null,
+      }));
+  }
+
+  public static async resolvePullRequestComment(
+    integration: Integration,
+    repository: string,
+    prNumber: number,
+    commentId: string
+  ): Promise<void> {
+    const { baseUrl, isCloud, headers } = buildBitbucketAuth(integration);
+    if (!isCloud) {
+      throw new Error('Resolving Bitbucket Server review comments is not supported.');
+    }
+    const res = await bbFetch(
+      `${baseUrl}/repositories/${repository}/pullrequests/${prNumber}/comments/${encodeURIComponent(commentId)}/resolve`,
+      { method: 'POST', headers }
+    );
+    if (!res.ok) {
+      throw new Error(`Bitbucket comment resolve failed (${res.status}): ${await parseErrorDetail(res)}`);
+    }
   }
 }

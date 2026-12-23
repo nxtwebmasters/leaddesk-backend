@@ -672,3 +672,13 @@ LeadDesk includes an autonomous, human-in-the-loop **AI Engineering PR Review En
 
 ### Mandatory Human Approval
 AI agents never publish comments or review decisions autonomously. Every generated summary, inline comment, and recommendation (`APPROVE`, `REQUEST_CHANGES`, `COMMENT_ONLY`, `NEEDS_MORE_INFORMATION`) remains inside LeadDesk until explicitly reviewed, edited, and confirmed by a human reviewer.
+
+### Follow-up After Published Change Requests
+After a human publishes comments or `REQUEST_CHANGES`, LeadDesk tracks each published comment separately from the finding status:
+
+- If the developer marks the provider thread resolved, LeadDesk records that as a claim. The finding stays open until a follow-up review verifies the code.
+- New commits on a published review queue a `FOLLOW_UP` AI review when webhook auto-review is enabled. The reviewer is notified that the follow-up review was queued.
+- The follow-up review re-checks every previously published comment, including Medium comments, and records `Verified fixed`, `Still open`, or `Reopened` with evidence.
+- The PR review workspace shows a Fix Verification board with published, claimed resolved, verified fixed, still open, reopened, and new finding counts.
+- Approval stays blocked until the review covers the current PR head. A human still confirms the next `APPROVE`, `REQUEST_CHANGES`, or `COMMENT_ONLY`.
+- After that human publish, LeadDesk resolves only the provider threads whose findings were verified fixed. A provider resolve failure does not undo the recorded decision.

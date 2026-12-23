@@ -1875,6 +1875,14 @@ model AiPrReviewComment {
   isPublished        Boolean             @default(false)
   bitbucketCommentId String?
   publishedAt        DateTime?
+  // Developer marked the provider thread resolved. This is a claim, not a verified fix.
+  providerResolved   Boolean             @default(false)
+  providerResolvedAt DateTime?
+  providerResolvedBy String?
+  // Follow-up review outcome for this published comment: FIXED | STILL_OPEN | REOPENED
+  followUpOutcome    String?
+  followUpEvidence   String?             @db.Text
+  followUpHeadSha    String?
   createdAt          DateTime            @default(now())
   updatedAt          DateTime            @updatedAt
 
