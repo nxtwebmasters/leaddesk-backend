@@ -11,6 +11,8 @@ import {
 } from './connector.types';
 import { coerceItemType, coercePriority, connectorFetch, toDateOrNull } from './connector.utils';
 
+const MAX_PAGES = 10;
+
 function headers(ctx: ConnectorContext): Record<string, string> {
   if (!ctx.apiKey) throw new Error('GitHub token is not configured on this integration.');
   return {
@@ -49,11 +51,22 @@ function mapIssue(issue: any): NormalizedIntakeItem | null {
 
 export const githubIssuesSourceConnector: SourceConnector = {
   async pull(ctx, since) {
-    const url = `https://api.github.com/repos/${repo(ctx)}/issues?state=all&per_page=50${since ? `&since=${encodeURIComponent(since.toISOString())}` : ''}`;
-    const res = await connectorFetch(url, { headers: headers(ctx) });
-    if (!res.ok) throw new Error(`GitHub Issues pull failed (${res.status})`);
-    const json: any = await res.json();
-    return (Array.isArray(json) ? json : []).map(mapIssue).filter(Boolean) as NormalizedIntakeItem[];
+    // The first import takes the newest 50; later syncs read every change since the last one, oldest first
+    const query = since
+      ? `state=all&per_page=100&sort=updated&direction=asc&since=${encodeURIComponent(since.toISOString())}`
+      : 'state=all&per_page=50';
+    const issues: any[] = [];
+    for (let page = 1; page <= MAX_PAGES; page++) {
+      const res = await connectorFetch(`https://api.github.com/repos/${repo(ctx)}/issues?${query}&page=${page}`, {
+        headers: headers(ctx),
+      });
+      if (!res.ok) throw new Error(`GitHub Issues pull failed (${res.status})`);
+      const json: any = await res.json();
+      const rows = Array.isArray(json) ? json : [];
+      issues.push(...rows);
+      if (!since || rows.length < 100) break;
+    }
+    return issues.map(mapIssue).filter(Boolean) as NormalizedIntakeItem[];
   },
   async parseWebhook(_ctx, payload) {
     const item = mapIssue(payload?.issue);

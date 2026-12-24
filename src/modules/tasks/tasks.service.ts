@@ -1,14 +1,44 @@
 import { prisma } from '../../common/prisma';
+import { AttachmentsService } from '../attachments/attachments.service';
 import { CreateTaskInput, UpdateTaskInput, TaskQueryInput } from './tasks.types';
-import { TaskStatus, Prisma } from '@prisma/client';
+import { Task, TaskStatus, Prisma } from '@prisma/client';
 import { EmailService } from '../email/email.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { JiraLinearSyncService } from '../integrations/jira-linear-sync.service';
 import { orgFilter } from '../../common/utils/org-scope';
 
+const DEFAULT_LIST_LIMIT = 500;
+const RESTORE_DAYS = 30;
+
+// ai_generated_code: the owner manages a task; its assignee can view it and update its status and subtasks
+function accessibleBy(userId: string): Prisma.TaskWhereInput {
+  return { OR: [{ userId }, { assigneeUserId: userId }] };
+}
+
+// Only an active member of the task's organization gets access; other addresses stay plain contact details
+export async function resolveAssigneeUserId(
+  orgId: string | null | undefined,
+  email: string | null | undefined,
+  ownerId: string
+): Promise<string | null> {
+  if (!orgId || !email?.trim()) return null;
+  const member = await prisma.orgMembership.findFirst({
+    where: {
+      orgId,
+      isActive: true,
+      userId: { not: ownerId },
+      user: { isActive: true, email: { equals: email.trim(), mode: 'insensitive' } },
+    },
+    select: { userId: true },
+  });
+  return member?.userId ?? null;
+}
+
 async function dispatchTaskAssignmentNotice(
   assignerUserId: string,
   task: {
+    orgId?: string | null;
+    assigneeUserId?: string | null;
     title: string;
     description?: string | null;
     priority: string;
@@ -19,13 +49,10 @@ async function dispatchTaskAssignmentNotice(
 ) {
   if (!task.assigneeEmail) return;
   try {
-    const [assigner, assigneeUser] = await Promise.all([
-      prisma.user.findUnique({ where: { id: assignerUserId }, select: { displayName: true, email: true } }),
-      prisma.user.findUnique({
-        where: { email: task.assigneeEmail.toLowerCase().trim() },
-        select: { id: true },
-      }),
-    ]);
+    const assigner = await prisma.user.findUnique({
+      where: { id: assignerUserId },
+      select: { displayName: true, email: true },
+    });
 
     if (assigner?.email.toLowerCase() === task.assigneeEmail.toLowerCase().trim()) {
       return;
@@ -40,14 +67,15 @@ async function dispatchTaskAssignmentNotice(
       priority: task.priority,
       dueAt: task.dueAt,
       userId: assignerUserId,
+      orgId: task.orgId,
     });
 
-    if (assigneeUser && assigneeUser.id !== assignerUserId) {
-      await NotificationsService.sendToUser(assigneeUser.id, {
+    if (task.assigneeUserId) {
+      await NotificationsService.sendToUser(task.assigneeUserId, {
         title: `Task Assigned: ${task.title}`,
         body: `${assigner?.displayName || 'Team Lead'} assigned "${task.title}" (${task.priority}) to you.`,
         type: 'TASK_ASSIGNED',
-        actionUrl: '/tasks',
+        actionUrl: '/tasks?view=assigned',
       });
     }
   } catch (err) {
@@ -69,6 +97,7 @@ export class TasksService {
         dueAt: data.dueAt ? new Date(data.dueAt) : null,
         assigneeName: data.assigneeName,
         assigneeEmail: data.assigneeEmail,
+        assigneeUserId: await resolveAssigneeUserId(orgId, data.assigneeEmail, userId),
         sourceUrl: data.sourceUrl,
         sourceSystem: data.sourceSystem,
       },
@@ -86,7 +115,7 @@ export class TasksService {
 
   public static async list(userId: string, query: TaskQueryInput, orgId?: string) {
     const where: Prisma.TaskWhereInput = {
-      userId,
+      ...(query.view === 'assigned' ? { assigneeUserId: userId } : { userId }),
       ...orgFilter(orgId),
       archivedAt: null,
     };
@@ -121,24 +150,32 @@ export class TasksService {
       }
     }
 
-    return prisma.task.findMany({
-      where,
-      include: {
-        subtasks: {
-          orderBy: { sortOrder: 'asc' },
+    const [tasks, total] = await Promise.all([
+      prisma.task.findMany({
+        where,
+        include: {
+          subtasks: {
+            orderBy: { sortOrder: 'asc' },
+          },
+          user: { select: { displayName: true } },
         },
-      },
-      orderBy: [
-        { sortOrder: 'asc' },
-        { dueAt: 'asc' },
-        { createdAt: 'desc' },
-      ],
-    });
+        orderBy: [
+          { sortOrder: 'asc' },
+          { dueAt: 'asc' },
+          { createdAt: 'desc' },
+          { id: 'asc' },
+        ],
+        skip: query.offset ?? 0,
+        take: query.limit ?? DEFAULT_LIST_LIMIT,
+      }),
+      prisma.task.count({ where }),
+    ]);
+    return { tasks, total };
   }
 
   public static async getById(userId: string, id: string, orgId?: string) {
-    return prisma.task.findFirst({
-      where: { id, userId, ...orgFilter(orgId) },
+    const task = await prisma.task.findFirst({
+      where: { id, ...accessibleBy(userId), ...orgFilter(orgId) },
       include: {
         subtasks: {
           orderBy: { sortOrder: 'asc' },
@@ -147,8 +184,11 @@ export class TasksService {
         tags: {
           include: { tag: true },
         },
+        user: { select: { displayName: true } },
       },
     });
+    // Follow-ups are the owner's private records
+    return task && task.userId !== userId ? { ...task, followUps: [] } : task;
   }
 
   public static async update(userId: string, id: string, data: UpdateTaskInput, orgId?: string, targetOrgId?: string) {
@@ -160,10 +200,14 @@ export class TasksService {
       return null;
     }
 
+    const nextOrgId = targetOrgId !== undefined ? targetOrgId : existing.orgId;
+    const nextEmail = data.assigneeEmail !== undefined ? data.assigneeEmail : existing.assigneeEmail;
     const updated = await prisma.task.update({
       where: { id },
       data: {
+        assigneeUserId: await resolveAssigneeUserId(nextOrgId, nextEmail, userId),
         orgId: targetOrgId !== undefined ? targetOrgId : existing.orgId,
+        integrationId: targetOrgId !== undefined && targetOrgId !== existing.orgId ? null : existing.integrationId,
         title: data.title ?? existing.title,
         description: data.description !== undefined ? data.description : existing.description,
         priority: data.priority ?? existing.priority,
@@ -206,7 +250,7 @@ export class TasksService {
 
   public static async updateStatus(userId: string, id: string, status: TaskStatus, orgId?: string) {
     const existing = await prisma.task.findFirst({
-      where: { id, userId, ...orgFilter(orgId) },
+      where: { id, ...(status === 'ARCHIVED' ? { userId } : accessibleBy(userId)), ...orgFilter(orgId) },
     });
 
     if (!existing) {
@@ -217,10 +261,11 @@ export class TasksService {
       where: { id },
       data: {
         status,
-        completedAt: status === 'COMPLETED' ? new Date() : null,
+        completedAt: status === 'COMPLETED' ? existing.completedAt || new Date() : null,
       },
       include: {
-        subtasks: true,
+        subtasks: { orderBy: { sortOrder: 'asc' } },
+        user: { select: { displayName: true } },
       },
     });
 
@@ -239,7 +284,7 @@ export class TasksService {
     const matchingTasks = await prisma.task.findMany({
       where: {
         id: { in: taskIds },
-        userId,
+        ...(status === 'ARCHIVED' ? { userId } : accessibleBy(userId)),
         ...orgFilter(orgId),
       },
       select: { id: true, status: true, externalKey: true, sourceSystem: true },
@@ -253,7 +298,6 @@ export class TasksService {
     await prisma.task.updateMany({
       where: {
         id: { in: ids },
-        userId,
         ...orgFilter(orgId),
       },
       data: {
@@ -273,8 +317,8 @@ export class TasksService {
     }
 
     const updatedTasks = await prisma.task.findMany({
-      where: { id: { in: ids }, userId, ...orgFilter(orgId) },
-      include: { subtasks: true },
+      where: { id: { in: ids }, ...orgFilter(orgId) },
+      include: { subtasks: { orderBy: { sortOrder: 'asc' } }, user: { select: { displayName: true } } },
     });
 
     return { updatedCount: updatedTasks.length, tasks: updatedTasks };
@@ -316,17 +360,75 @@ export class TasksService {
       return false;
     }
 
-    await prisma.task.delete({
+    await prisma.task.update({
       where: { id },
+      data: { deletedAt: new Date() },
     });
 
     return true;
   }
 
+  public static async restore(userId: string, id: string, orgId?: string) {
+    const deleted = await prisma.task.findFirst({
+      where: {
+        id,
+        userId,
+        ...orgFilter(orgId),
+        deletedAt: { gte: new Date(Date.now() - RESTORE_DAYS * 24 * 60 * 60 * 1000) },
+      },
+      select: { id: true },
+    });
+    if (!deleted) return null;
+    return prisma.task.update({
+      where: { id },
+      data: { deletedAt: null },
+      include: { subtasks: { orderBy: { sortOrder: 'asc' } } },
+    });
+  }
+
+  // Reminds the assignee of a delegated task: in the app for a member, otherwise by email
+  public static async nudgeAssignee(task: Task): Promise<boolean> {
+    const title = 'Reminder about a task assigned to you';
+    const body = `"${task.title}" is still open${task.dueAt ? ` and was due ${task.dueAt.toISOString().slice(0, 10)}` : ''}.`;
+    if (task.assigneeUserId) {
+      await NotificationsService.sendToUser(task.assigneeUserId, {
+        title,
+        body,
+        type: 'TASK_ASSIGNED',
+        actionUrl: '/tasks?view=assigned',
+      });
+      return true;
+    }
+    if (!task.assigneeEmail) return false;
+    const result = await EmailService.sendNotificationEmail({
+      toEmail: task.assigneeEmail,
+      title,
+      body,
+      type: 'TASK_ASSIGNED',
+      actionUrl: '/tasks',
+      userId: task.userId,
+    });
+    return result.sent;
+  }
+
+  // Called by the cleanup job
+  public static async purgeDeleted(): Promise<number> {
+    const holds = await prisma.retentionPolicy.findMany({
+      where: { entityType: 'TASKS', legalHold: true },
+      select: { orgId: true },
+    });
+    const where = {
+      deletedAt: { lt: new Date(Date.now() - RESTORE_DAYS * 24 * 60 * 60 * 1000) },
+      OR: [{ orgId: null }, { orgId: { notIn: holds.map((h) => h.orgId) } }],
+    };
+    const result = await AttachmentsService.withFileCleanup({ task: where }, () => prisma.task.deleteMany({ where }));
+    return result.count;
+  }
+
   // Subtask Management
   public static async addSubtask(userId: string, taskId: string, title: string, orgId?: string) {
     const task = await prisma.task.findFirst({
-      where: { id: taskId, userId, ...orgFilter(orgId) },
+      where: { id: taskId, ...accessibleBy(userId), ...orgFilter(orgId) },
     });
 
     if (!task) {
@@ -352,7 +454,7 @@ export class TasksService {
     orgId?: string
   ) {
     const task = await prisma.task.findFirst({
-      where: { id: taskId, userId, ...orgFilter(orgId) },
+      where: { id: taskId, ...accessibleBy(userId), ...orgFilter(orgId) },
     });
 
     if (!task) {
@@ -374,7 +476,7 @@ export class TasksService {
 
   public static async deleteSubtask(userId: string, taskId: string, subtaskId: string, orgId?: string) {
     const task = await prisma.task.findFirst({
-      where: { id: taskId, userId, ...orgFilter(orgId) },
+      where: { id: taskId, ...accessibleBy(userId), ...orgFilter(orgId) },
     });
 
     if (!task) {

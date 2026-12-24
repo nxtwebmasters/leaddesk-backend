@@ -4,6 +4,23 @@ import { TokenService } from '../../modules/auth/token.service';
 import { prisma } from '../prisma';
 import { sendError } from '../response';
 
+// ai_generated_code: the complete list of requests an extension token can make
+const EXTENSION_ROUTES: Array<{ method: string; path: RegExp; scope?: string }> = [
+  { method: 'GET', path: /^\/api\/v1\/auth\/me$/ },
+  { method: 'GET', path: /^\/api\/v1\/orgs\/my$/ },
+  { method: 'POST', path: /^\/api\/v1\/(inbox|notes|tasks)$/, scope: 'capture:write' },
+  { method: 'POST', path: /^\/api\/v1\/meetings(\/ingest)?$/, scope: 'meetings:write' },
+  { method: 'GET', path: /^\/api\/v1\/tasks(\/[^/]+)?$/, scope: 'tasks:read' },
+];
+
+function isExtensionRequestAllowed(method: string, path: string, scopes: string[]): boolean {
+  const cleanPath = path.replace(/\/+$/, '');
+  return EXTENSION_ROUTES.some(
+    (route) =>
+      route.method === method && route.path.test(cleanPath) && (!route.scope || scopes.includes(route.scope))
+  );
+}
+
 export async function authenticateJwt(req: Request, res: Response, next: NextFunction): Promise<void> {
   const authHeader = req.headers.authorization;
   const extHeader = req.headers['x-extension-token'] as string | undefined;
@@ -39,17 +56,8 @@ export async function authenticateJwt(req: Request, res: Response, next: NextFun
       const scopes = user.extensionTokenScopes?.length
         ? user.extensionTokenScopes
         : ['capture:write', 'meetings:write', 'tasks:read'];
-      const fullPath = `${req.baseUrl}${req.path}`;
-      const isAllowedForExtension =
-        fullPath.startsWith('/api/v1/inbox') ||
-        fullPath.startsWith('/api/v1/meetings') ||
-        fullPath.startsWith('/api/v1/tasks') ||
-        fullPath.startsWith('/api/v1/notes') ||
-        fullPath.startsWith('/api/v1/auth/me') ||
-        fullPath.startsWith('/api/v1/orgs');
-
-      if (!isAllowedForExtension) {
-        sendError(res, 'FORBIDDEN', 'Extension tokens are restricted to capture, meetings, tasks, and notes endpoints.', 403);
+      if (!isExtensionRequestAllowed(req.method, `${req.baseUrl}${req.path}`, scopes)) {
+        sendError(res, 'FORBIDDEN', 'This extension token does not allow that action.', 403);
         return;
       }
 

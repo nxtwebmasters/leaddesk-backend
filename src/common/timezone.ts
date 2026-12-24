@@ -13,6 +13,27 @@ export function getTimezoneOffsetMinutes(timezone: string, date: Date): number {
   }
 }
 
+/** The calendar date ("YYYY-MM-DD") in the given timezone */
+export function localDateKey(timezone: string | null | undefined, date = new Date()): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', { timeZone: timezone || 'UTC' }).format(date);
+  } catch {
+    return date.toISOString().slice(0, 10);
+  }
+}
+
+/** Start and end of a "YYYY-MM-DD" date in the given timezone */
+export function dayBoundsForDateKey(timezone: string | null | undefined, dateKey: string): { start: Date; end: Date } {
+  const utcMidnight = new Date(`${dateKey}T00:00:00.000Z`);
+  const start = new Date(utcMidnight.getTime() - getTimezoneOffsetMinutes(timezone || 'UTC', utcMidnight) * 60000);
+  return { start, end: new Date(start.getTime() + 24 * 60 * 60 * 1000 - 1) };
+}
+
+/** The current quarter, for example "2027-Q1" */
+export function currentQuarter(date = new Date()): string {
+  return `${date.getUTCFullYear()}-Q${Math.floor(date.getUTCMonth() / 3) + 1}`;
+}
+
 export function getTimezoneDayBounds(
   timezone: string,
   referenceDate?: Date

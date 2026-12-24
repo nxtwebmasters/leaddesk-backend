@@ -1,5 +1,6 @@
 import { Request, Response, NextFunction } from 'express';
 import { prisma } from '../../common/prisma';
+import { TokenService } from '../auth/token.service';
 import { SCIM_ERROR_SCHEMA } from './scim.types';
 
 export interface ScimRequest extends Request {
@@ -26,17 +27,18 @@ export async function authenticateScim(req: ScimRequest, res: Response, next: Ne
 
   try {
     const org = await prisma.organization.findUnique({
-      where: { scimApiKey: token },
+      where: { scimApiKeyHash: TokenService.hashToken(token) },
       select: {
         id: true,
         name: true,
         slug: true,
         domain: true,
+        status: true,
         scimEnabled: true,
       },
     });
 
-    if (!org || !org.scimEnabled) {
+    if (!org || !org.scimEnabled || org.status !== 'ACTIVE') {
       res.setHeader('Content-Type', 'application/scim+json');
       return res.status(401).json({
         schemas: [SCIM_ERROR_SCHEMA],

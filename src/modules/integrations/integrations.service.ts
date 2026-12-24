@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import { prisma } from '../../common/prisma';
-import { encryptSensitiveValue, decryptSensitiveValue } from '../../common/crypto';
+import { encryptSensitiveValue, revealSensitiveValue as revealSecretSafe } from '../../common/crypto';
 import { safeFetch } from '../../common/security/ssrf';
 import {
   CreateIntegrationInput,
@@ -20,25 +20,12 @@ import { getSourceConnector } from '../intake/connectors';
 import { readServerInfo } from '../intake/connectors/jira/jira-client';
 import { testOpsToolConnection } from '../intake/connectors/opstool.connector';
 
-function revealSecretSafe(raw?: string | null): string | null {
-  if (!raw) return null;
-  if (raw.startsWith('v1:') || raw.split(':').length === 3) {
-    try {
-      return decryptSensitiveValue(raw);
-    } catch {
-      return raw;
-    }
-  }
-  return raw;
-}
-
 function sanitizeIntegration(item: any, hostUrl: string) {
   const { apiKey, webhookSecret, ...rest } = item;
   return {
     ...rest,
     hasApiKey: !!apiKey,
-    // ai_generated_code: Reveal stored inbound webhook secrets so admins can copy them into third-party webhook settings
-    webhookSecret: revealSecretSafe(webhookSecret),
+    hasWebhookSecret: Boolean(webhookSecret),
     webhookUrl: `${hostUrl}/api/v1/integrations/webhooks/${item.provider.toLowerCase()}/${item.id}`,
   };
 }
@@ -72,6 +59,25 @@ async function fetchExternal(url: string, init: RequestInit, providerLabel: stri
 }
 
 export class IntegrationsService {
+  // ai_generated_code: encrypt webhook secrets saved as plaintext by earlier releases; safe to run on every start
+  public static async encryptStoredWebhookSecrets(): Promise<number> {
+    const rows = await prisma.integration.findMany({
+      where: { webhookSecret: { not: null }, NOT: { webhookSecret: { startsWith: 'v1:' } } },
+      select: { id: true, webhookSecret: true },
+    });
+    let encrypted = 0;
+    for (const row of rows) {
+      const plain = revealSecretSafe(row.webhookSecret);
+      if (!plain) continue;
+      const result = await prisma.integration.updateMany({
+        where: { id: row.id, webhookSecret: row.webhookSecret },
+        data: { webhookSecret: encryptSensitiveValue(plain) },
+      });
+      encrypted += result.count;
+    }
+    return encrypted;
+  }
+
   /**
    * List all configured integrations for organization (masks stored API keys)
    */
@@ -127,7 +133,7 @@ export class IntegrationsService {
         orgId,
         provider: input.provider,
         name: input.name,
-        webhookSecret,
+        webhookSecret: encryptSensitiveValue(webhookSecret),
         apiKey: encryptedApiKey,
         externalOrg: input.externalOrg || null,
         workspaceId: input.workspaceId || null,
@@ -142,7 +148,8 @@ export class IntegrationsService {
       entityId: integration.id,
       payload: { provider: integration.provider, name: integration.name },
     });
-    return sanitizeIntegration(integration, hostUrl);
+    // The secret is returned once, when it is created or changed
+    return { ...sanitizeIntegration(integration, hostUrl), webhookSecret };
   }
 
   /**
@@ -164,13 +171,21 @@ export class IntegrationsService {
       else if (input.apiKey.trim()) nextApiKey = encryptSensitiveValue(input.apiKey.trim());
     }
 
+    // A blank or missing secret keeps the stored one; inbound webhooks need a secret to be accepted
+    const nextWebhookSecret = input.webhookSecret?.trim() || null;
+
+    // ai_generated_code: tasks stay in their organization, so moving the integration ends their sync
+    if (targetOrgId && targetOrgId !== existing.orgId) {
+      await prisma.task.updateMany({ where: { integrationId: id }, data: { integrationId: null } });
+    }
+
     const updated = await prisma.integration.update({
       where: { id },
       data: {
         orgId: targetOrgId ?? existing.orgId,
         name: input.name ?? existing.name,
         isEnabled: input.isEnabled ?? existing.isEnabled,
-        webhookSecret: input.webhookSecret !== undefined ? input.webhookSecret : existing.webhookSecret,
+        webhookSecret: nextWebhookSecret ? encryptSensitiveValue(nextWebhookSecret) : existing.webhookSecret,
         apiKey: nextApiKey,
         externalOrg: input.externalOrg !== undefined ? input.externalOrg : existing.externalOrg,
         workspaceId: input.workspaceId !== undefined ? input.workspaceId : existing.workspaceId,
@@ -185,7 +200,10 @@ export class IntegrationsService {
       entityId: updated.id,
       payload: { provider: updated.provider, name: updated.name },
     });
-    return sanitizeIntegration(updated, hostUrl);
+    return {
+      ...sanitizeIntegration(updated, hostUrl),
+      ...(nextWebhookSecret ? { webhookSecret: nextWebhookSecret } : {}),
+    };
   }
 
   /**
@@ -531,7 +549,7 @@ export class IntegrationsService {
       const b = Buffer.from(secret);
       if (a.length === b.length && crypto.timingSafeEqual(a, b)) return;
     }
-    throw new Error('Missing or invalid webhook signature (use X-Nxt Work Suite-Signature or X-Webhook-Secret)');
+    throw new Error('Missing or invalid webhook signature (use X-LeadDesk-Signature or X-Webhook-Secret)');
   }
 
   /**
@@ -627,7 +645,7 @@ export class IntegrationsService {
     }
 
     const rawBytes = rawBody ?? (typeof payload === 'string' ? payload : JSON.stringify(payload));
-    const secret = integration.webhookSecret;
+    const secret = revealSecretSafe(integration.webhookSecret);
 
     // ai_generated_code: Enforce mandatory cryptographic signature/token validation & replay protection on all external inbound webhooks
     if (!internalTrusted) {

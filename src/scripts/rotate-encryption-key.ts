@@ -1,67 +1,33 @@
-// ai_generated_code: Re-encrypt stored secrets from legacy ciphertext onto ENCRYPTION_MASTER_KEY v1 envelopes
+// ai_generated_code: Re-encrypt stored secrets with the current ENCRYPTION_MASTER_KEY.
+// Set PREVIOUS_ENCRYPTION_MASTER_KEY to the old key, and PREVIOUS_JWT_ACCESS_SECRET when that secret changes too.
+// Stop the backend and take a backup first.
+// Run: node dist/scripts/rotate-encryption-key.js [--skip-unreadable]
 import { prisma } from '../common/prisma';
-import { decryptSensitiveValue, encryptSensitiveValue, reencryptIfLegacy } from '../common/crypto';
-
-async function rotateField(label: string, value: string | null | undefined): Promise<string | null> {
-  if (!value) return null;
-  const rotated = reencryptIfLegacy(value);
-  if (rotated.updated) {
-    console.log(`Rotated ${label}`);
-    return rotated.value;
-  }
-  try {
-    decryptSensitiveValue(value);
-    return value.startsWith('v1:') ? value : encryptSensitiveValue(decryptSensitiveValue(value));
-  } catch {
-    return value;
-  }
-}
+import { rotateStoredSecrets } from '../common/secret-rotation';
 
 async function main() {
-  const users = await prisma.user.findMany({
-    select: { id: true, mfaSecretEncrypted: true, mfaPendingSecretEncrypted: true },
-  });
-  for (const user of users) {
-    await prisma.user.update({
-      where: { id: user.id },
-      data: {
-        mfaSecretEncrypted: await rotateField(`user.mfa:${user.id}`, user.mfaSecretEncrypted),
-        mfaPendingSecretEncrypted: await rotateField(`user.mfaPending:${user.id}`, user.mfaPendingSecretEncrypted),
-      },
-    });
-  }
+  const previousKeys = [process.env.PREVIOUS_ENCRYPTION_MASTER_KEY, process.env.PREVIOUS_JWT_ACCESS_SECRET].filter(
+    (key): key is string => Boolean(key)
+  );
+  const skipUnreadable = process.argv.includes('--skip-unreadable');
+  const { rotated, unreadable } = await rotateStoredSecrets(previousKeys, skipUnreadable);
 
-  const integrations = await prisma.integration.findMany({
-    select: { id: true, apiKey: true, webhookSecret: true },
-  });
-  for (const row of integrations) {
-    await prisma.integration.update({
-      where: { id: row.id },
-      data: {
-        apiKey: await rotateField(`integration.apiKey:${row.id}`, row.apiKey),
-        webhookSecret: row.webhookSecret,
-      },
-    });
+  for (const entry of unreadable) console.log(`Cannot decrypt ${entry}`);
+  if (unreadable.length && !skipUnreadable) {
+    console.error(
+      'Nothing was changed. Check the previous keys, or add --skip-unreadable and enter these secrets again in the app.'
+    );
+    process.exitCode = 1;
+    return;
   }
-
-  const connections = await prisma.calendarConnection.findMany();
-  for (const row of connections) {
-    await prisma.calendarConnection.update({
-      where: { id: row.id },
-      data: {
-        accessTokenEncrypted: (await rotateField(`calendar.access:${row.id}`, row.accessTokenEncrypted)) || row.accessTokenEncrypted,
-        refreshTokenEncrypted: await rotateField(`calendar.refresh:${row.id}`, row.refreshTokenEncrypted),
-      },
-    });
-  }
-
+  for (const [field, count] of Object.entries(rotated)) console.log(`Re-encrypted ${count} x ${field}`);
   console.log('Encryption key rotation completed.');
 }
 
 main()
   .catch((err) => {
     console.error(err);
-    process.exit(1);
+    process.exitCode = 1;
   })
   .finally(async () => {
     await prisma.$disconnect();

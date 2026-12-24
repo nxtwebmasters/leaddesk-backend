@@ -21,7 +21,11 @@ export const createTaskSchema = z.object({
   status: TaskStatusEnum.default('PLANNED'),
   dueAt: z.string().datetime().optional().nullable(),
   assigneeName: z.string().optional().nullable(),
-  assigneeEmail: z.string().email().optional().nullable(),
+  // The form sends an empty text when no email was entered
+  assigneeEmail: z.preprocess(
+    (value) => (typeof value === 'string' && !value.trim() ? null : value),
+    z.string().trim().email().optional().nullable()
+  ),
   sourceUrl: z.string().url().optional().nullable(),
   sourceSystem: z.string().optional().nullable(),
   orgId: z.string().uuid().optional().nullable(),
@@ -52,6 +56,9 @@ export const taskQuerySchema = z.object({
   priority: PriorityEnum.optional(),
   type: TaskTypeEnum.optional(),
   search: z.string().optional(),
+  view: z.enum(['own', 'assigned']).optional(),
+  limit: z.coerce.number().int().min(1).max(500).optional(),
+  offset: z.coerce.number().int().min(0).optional(),
   dueFrom: z.string().datetime().optional(),
   dueTo: z.string().datetime().optional(),
 });

@@ -2,6 +2,7 @@ import { prisma } from '../../common/prisma';
 import { AiProviderService } from '../../common/ai/ai-provider.service';
 import { IndexDocumentInput, VectorSearchResult } from './ai-decision.types';
 import { chunkText } from './vector-memory-pure';
+import { visibleMemorySql, visibleMemoryWhere } from './memory-visibility';
 
 const PGVECTOR_DIM = 1536;
 
@@ -148,6 +149,59 @@ export class VectorMemoryService {
     return memory;
   }
 
+  public static async isPrivateToOther(
+    orgId: string,
+    entity: { entityType: string; entityId?: string | null },
+    userId: string
+  ): Promise<boolean> {
+    const count = await prisma.semanticMemory.count({
+      where: {
+        orgId,
+        entityType: entity.entityType,
+        entityId: entity.entityId,
+        visibility: 'PERSONAL',
+        ownerUserId: { not: userId },
+      },
+    });
+    return count > 0;
+  }
+
+  // ai_generated_code: drop memory when its source record is deleted or leaves the organization
+  public static async removeEntities(entityType: 'MEETING' | 'NOTE' | 'DECISION', entityIds: string[]): Promise<void> {
+    if (!entityIds.length) return;
+    await prisma.semanticMemory.deleteMany({ where: { entityType, entityId: { in: entityIds } } });
+  }
+
+  /**
+   * ai_generated_code: index a queued record from its current state, so a deleted, moved or private
+   * record is never published by an older job payload.
+   */
+  public static async indexQueued(payload: any): Promise<void> {
+    let visibility: string | undefined = payload.visibility;
+    let ownerUserId: string | null = payload.ownerUserId || null;
+    if (payload.entityType === 'MEETING' && payload.entityId) {
+      const meeting = await prisma.meeting.findFirst({
+        where: { id: payload.entityId, orgId: payload.orgId },
+        select: { userId: true },
+      });
+      if (!meeting) return;
+      visibility = 'PERSONAL';
+      ownerUserId = meeting.userId;
+    } else if (payload.entityType === 'DECISION' && payload.entityId) {
+      const exists = await prisma.decision.count({ where: { id: payload.entityId } });
+      if (!exists) return;
+    }
+    await this.indexDocument(payload.orgId, {
+      entityType: payload.entityType,
+      entityId: payload.entityId || null,
+      title: payload.title,
+      content: payload.content,
+      metadata: payload.metadata || null,
+      visibility,
+      ownerUserId,
+    });
+  }
+
   public static async search(
     orgId: string,
     query: string,
@@ -158,14 +212,7 @@ export class VectorMemoryService {
   ): Promise<VectorSearchResult[]> {
     const queryEmbedding = (await this.embed(orgId, query)).vector;
 
-    const where: any = {
-      orgId,
-      OR: [
-        { visibility: 'ORG' },
-        { visibility: 'TEAM' },
-        ...(viewerUserId ? [{ visibility: 'PERSONAL', ownerUserId: viewerUserId }] : []),
-      ],
-    };
+    const where = visibleMemoryWhere(orgId, viewerUserId);
     if (entityType) where.entityType = entityType;
 
     const memories = await prisma.semanticMemory.findMany({
@@ -181,11 +228,13 @@ export class VectorMemoryService {
         `SELECT id, ts_rank(to_tsvector('english', coalesce("title", '') || ' ' || coalesce("content", '')), plainto_tsquery('english', $1)) AS rank
          FROM "semantic_memories"
          WHERE "orgId" = $2::uuid
+           AND ${visibleMemorySql('$3')}
            AND to_tsvector('english', coalesce("title", '') || ' ' || coalesce("content", '')) @@ plainto_tsquery('english', $1)
          ORDER BY rank DESC
          LIMIT 50`,
         query,
-        orgId
+        orgId,
+        viewerUserId || null
       );
       rows.forEach((row, idx) => bm25Ranks.set(row.id, 1 / (60 + idx)));
     } catch {
@@ -221,7 +270,7 @@ export class VectorMemoryService {
   public static async syncCoreEntities(orgId: string): Promise<number> {
     const [decisions, incidents, notes, meetings] = await Promise.all([
       prisma.decision.findMany({
-        where: { meeting: { orgId } },
+        where: { orgId },
         take: 50,
       }),
       prisma.incident.findMany({
@@ -274,7 +323,7 @@ export class VectorMemoryService {
         title: n.title,
         content: n.content,
         metadata: { updatedAt: n.updatedAt },
-        visibility: n.isPinned ? 'TEAM' : 'PERSONAL',
+        visibility: 'PERSONAL',
         ownerUserId: n.userId,
       });
       indexedCount++;
@@ -299,7 +348,7 @@ export class VectorMemoryService {
         title: m.title,
         content,
         metadata: { startedAt: m.startedAt },
-        visibility: 'TEAM',
+        visibility: 'PERSONAL',
         ownerUserId: m.userId,
       });
       indexedCount++;

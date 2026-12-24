@@ -2,6 +2,8 @@ import crypto from 'crypto';
 import { prisma } from '../../common/prisma';
 import { orgFilter } from '../../common/utils/org-scope';
 import { safeFetch } from '../../common/security/ssrf';
+import { localDateKey } from '../../common/timezone';
+import { escapeIcsText, foldIcsLine, parseIcsEvents } from './ics';
 import {
   CalendarEventsQuery,
   CreateCalendarEventInput,
@@ -9,42 +11,8 @@ import {
   UnifiedCalendarEvent,
 } from './calendar.types';
 
-function parseIcsTimestamp(rawVal: string): { date: Date; allDay: boolean } | null {
-  const val = rawVal.trim();
-  // Format YYYYMMDD
-  if (/^\d{8}$/.test(val)) {
-    const y = Number(val.slice(0, 4));
-    const m = Number(val.slice(4, 6)) - 1;
-    const d = Number(val.slice(6, 8));
-    return { date: new Date(Date.UTC(y, m, d, 0, 0, 0)), allDay: true };
-  }
-  // Format YYYYMMDDTHHMMSSZ?
-  const match = val.match(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(Z?)$/);
-  if (match) {
-    const [, yy, mm, dd, hh, min, ss, zFlag] = match;
-    if (zFlag === 'Z') {
-      return {
-        date: new Date(Date.UTC(Number(yy), Number(mm) - 1, Number(dd), Number(hh), Number(min), Number(ss))),
-        allDay: false,
-      };
-    }
-    return {
-      date: new Date(Number(yy), Number(mm) - 1, Number(dd), Number(hh), Number(min), Number(ss)),
-      allDay: false,
-    };
-  }
-  const parsed = new Date(val);
-  return isNaN(parsed.getTime()) ? null : { date: parsed, allDay: false };
-}
-
-function unescapeIcsText(val: string): string {
-  return val
-    .replace(/\\n/gi, '\n')
-    .replace(/\\,/g, ',')
-    .replace(/\\;/g, ';')
-    .replace(/\\\\/g, '\\')
-    .trim();
-}
+const DAY_MS = 24 * 60 * 60 * 1000;
+const MAX_IMPORTED_EVENTS = 1000;
 
 export class CalendarService {
   public static async getEvents(userId: string, query: CalendarEventsQuery, orgId?: string): Promise<UnifiedCalendarEvent[]> {
@@ -278,13 +246,17 @@ export class CalendarService {
     return user.id;
   }
 
-  public static async importExternalIcsFeed(userId: string, icsUrlInput?: string, orgId?: string): Promise<{
-    importedCount: number;
-    icsUrl: string;
+  public static async importExternalIcsFeed(userId: string, icsUrlInput: string | undefined, orgId: string): Promise<{
+    imported: number;
+    updated: number;
+    removed: number;
+    totalEvents: number;
+    externalIcsUrl: string;
+    message: string;
   }> {
     const user = await prisma.user.findUnique({
       where: { id: userId },
-      select: { externalIcsUrl: true },
+      select: { externalIcsUrl: true, timezone: true },
     });
     const icsUrl = (icsUrlInput || user?.externalIcsUrl || '').trim();
     if (!icsUrl) {
@@ -301,7 +273,7 @@ export class CalendarService {
       throw new Error(`Failed to fetch external .ics feed (HTTP ${res.status})`);
     }
     const raw = await res.text();
-    if (!raw.includes('BEGIN:VCALENDAR')) {
+    if (!raw.includes('BEGIN:VCALENDAR') || !raw.includes('END:VCALENDAR')) {
       throw new Error('The supplied URL did not return a valid iCalendar (.ics) document.');
     }
 
@@ -310,68 +282,55 @@ export class CalendarService {
       data: { externalIcsUrl: icsUrl },
     });
 
-    // Unfold RFC 5545 folded lines
-    const unfolded = raw.replace(/\r?\n[ \t]/g, '');
-    const blocks = unfolded.split('BEGIN:VEVENT').slice(1);
-    let importedCount = 0;
-
-    for (const block of blocks.slice(0, 150)) {
-      const body = block.split('END:VEVENT')[0] || '';
-      const lines = body.split(/\r?\n/);
-
-      let uid = '';
-      let summary = '';
-      let description = '';
-      let dtStartRaw = '';
-      let dtEndRaw = '';
-
-      for (const line of lines) {
-        const idx = line.indexOf(':');
-        if (idx === -1) continue;
-        const prop = line.slice(0, idx).toUpperCase();
-        const val = line.slice(idx + 1);
-        const key = prop.split(';')[0];
-        if (key === 'UID') uid = val.trim();
-        else if (key === 'SUMMARY') summary = unescapeIcsText(val);
-        else if (key === 'DESCRIPTION') description = unescapeIcsText(val);
-        else if (key === 'DTSTART') dtStartRaw = val.trim();
-        else if (key === 'DTEND') dtEndRaw = val.trim();
-      }
-
-      if (!summary || !dtStartRaw) continue;
-      const startParsed = parseIcsTimestamp(dtStartRaw);
-      if (!startParsed) continue;
-      const endParsed = dtEndRaw ? parseIcsTimestamp(dtEndRaw) : null;
-      const stableUid = uid || crypto.createHash('sha1').update(`${summary}:${dtStartRaw}`).digest('hex');
-
-      await prisma.calendarEvent.upsert({
-        where: {
-          userId_externalUid: { userId, externalUid: stableUid },
-        },
-        create: {
-          userId,
-          orgId: orgId ?? null,
-          title: summary.slice(0, 180),
-          description: description || null,
-          eventType: 'MEETING',
-          startAt: startParsed.date,
-          endAt: endParsed?.date || null,
-          allDay: startParsed.allDay,
-          sourceSystem: 'EXTERNAL_ICS',
-          externalUid: stableUid,
-        },
-        update: {
-          title: summary.slice(0, 180),
-          description: description || null,
-          startAt: startParsed.date,
-          endAt: endParsed?.date || null,
-          allDay: startParsed.allDay,
-        },
-      });
-      importedCount++;
+    // Recurring events are saved as single occurrences, from 90 days ago to one year ahead
+    const from = new Date(Date.now() - 90 * DAY_MS);
+    let to = new Date(Date.now() + 365 * DAY_MS);
+    let events = parseIcsEvents(raw, from, to, user?.timezone || 'UTC').map((event) => ({
+      ...event,
+      uid: event.uid.length > 500 ? crypto.createHash('sha256').update(event.uid).digest('hex') : event.uid,
+    }));
+    const limited = events.length > MAX_IMPORTED_EVENTS;
+    if (limited) {
+      events = events.slice(0, MAX_IMPORTED_EVENTS);
+      to = events[events.length - 1].startAt;
     }
 
-    return { importedCount, icsUrl };
+    const uids = events.map((event) => event.uid);
+    const existing = await prisma.calendarEvent.findMany({
+      where: { userId, orgId, externalUid: { in: uids } },
+      select: { externalUid: true },
+    });
+
+    for (const { uid, ...data } of events) {
+      await prisma.calendarEvent.upsert({
+        where: { userId_orgId_externalUid: { userId, orgId, externalUid: uid } },
+        create: { ...data, userId, orgId, eventType: 'MEETING', sourceSystem: 'EXTERNAL_ICS', externalUid: uid },
+        update: data,
+      });
+    }
+
+    // Events that were deleted or moved in the source calendar
+    const removed = await prisma.calendarEvent.deleteMany({
+      where: {
+        userId,
+        orgId,
+        sourceSystem: 'EXTERNAL_ICS',
+        startAt: { gte: from, lte: to },
+        externalUid: { notIn: uids },
+      },
+    });
+
+    const imported = events.length - existing.length;
+    return {
+      imported,
+      updated: existing.length,
+      removed: removed.count,
+      totalEvents: events.length,
+      externalIcsUrl: icsUrl,
+      message:
+        `Imported ${imported} new event(s), updated ${existing.length}, removed ${removed.count}.` +
+        (limited ? ` Only the first ${MAX_IMPORTED_EVENTS} events were imported.` : ''),
+    };
   }
 
   public static async generateIcalFeed(userId: string, orgId: string): Promise<string> {
@@ -381,7 +340,12 @@ export class CalendarService {
     const to = new Date();
     to.setDate(to.getDate() + 90); // 3 months in future
 
-    const events = await this.getEvents(userId, { from, to }, orgId);
+    const [events, user] = await Promise.all([
+      this.getEvents(userId, { from, to }, orgId),
+      prisma.user.findUnique({ where: { id: userId }, select: { timezone: true } }),
+    ]);
+
+    const formatIcalDay = (d: Date, timezone: string): string => localDateKey(timezone, new Date(d)).replace(/-/g, '');
 
     const formatIcalDate = (d: Date): string => {
       return new Date(d)
@@ -402,31 +366,44 @@ export class CalendarService {
 
     for (const ev of events) {
       const dtstamp = formatIcalDate(new Date());
-      const dtstart = formatIcalDate(ev.startAt);
-      const dtend = ev.endAt ? formatIcalDate(ev.endAt) : dtstart;
+      let dtstart = `DTSTART:${formatIcalDate(ev.startAt)}`;
+      let dtend = `DTEND:${formatIcalDate(ev.endAt || ev.startAt)}`;
+      if (ev.allDay) {
+        // Imported all-day events are stored at midnight UTC; due dates are real times in the user's time zone
+        const timezone = ev.type === 'PERSONAL' ? 'UTC' : user?.timezone || 'UTC';
+        const startDay = formatIcalDay(ev.startAt, timezone);
+        const endDay = ev.endAt ? formatIcalDay(ev.endAt, timezone) : startDay;
+        // The end date of an all-day event is the day after its last day
+        const nextDay = formatIcalDay(
+          new Date(Date.UTC(+startDay.slice(0, 4), +startDay.slice(4, 6) - 1, +startDay.slice(6, 8) + 1)),
+          'UTC'
+        );
+        dtstart = `DTSTART;VALUE=DATE:${startDay}`;
+        dtend = `DTEND;VALUE=DATE:${endDay > startDay ? endDay : nextDay}`;
+      }
 
       ics.push(
         'BEGIN:VEVENT',
         `UID:${ev.id}@leaddesk.local`,
         `DTSTAMP:${dtstamp}`,
-        `DTSTART:${dtstart}`,
-        `DTEND:${dtend}`,
-        `SUMMARY:[${ev.type}] ${ev.title.replace(/[\n\r]/g, ' ')}`,
+        dtstart,
+        dtend,
+        `SUMMARY:${escapeIcsText(`[${ev.type}] ${ev.title}`)}`,
         `STATUS:${ev.status === 'CANCELLED' ? 'CANCELLED' : 'CONFIRMED'}`
       );
 
       if (ev.location) {
-        ics.push(`LOCATION:${ev.location.replace(/[\n\r]/g, ' ')}`);
+        ics.push(`LOCATION:${escapeIcsText(ev.location)}`);
       }
 
       if (ev.description) {
-        ics.push(`DESCRIPTION:${ev.description.replace(/[\n\r]/g, ' ')}`);
+        ics.push(`DESCRIPTION:${escapeIcsText(ev.description)}`);
       }
 
       ics.push('END:VEVENT');
     }
 
     ics.push('END:VCALENDAR');
-    return ics.join('\r\n');
+    return ics.map(foldIcsLine).join('\r\n') + '\r\n';
   }
 }

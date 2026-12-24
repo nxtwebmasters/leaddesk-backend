@@ -11,6 +11,8 @@ import {
 } from './connector.types';
 import { coerceItemType, coercePriority, connectorFetch, toDateOrNull } from './connector.utils';
 
+const MAX_PAGES = 20;
+
 async function linearQuery(ctx: ConnectorContext, query: string, variables?: Record<string, unknown>) {
   if (!ctx.apiKey) throw new Error('Linear API key is not configured on this integration.');
   const res = await connectorFetch('https://api.linear.app/graphql', {
@@ -47,16 +49,26 @@ function mapIssue(issue: any): NormalizedIntakeItem | null {
 
 export const linearSourceConnector: SourceConnector = {
   async pull(ctx, since) {
-    const data = await linearQuery(
-      ctx,
-      `query($since: DateTimeOrDuration) {
-        issues(first: 50, filter: { updatedAt: { gte: $since } }) {
-          nodes { id identifier title description url priority createdAt updatedAt state { name } creator { name email } labels { nodes { name } } }
-        }
-      }`,
-      { since: since ? since.toISOString() : 'P30D' }
-    );
-    return (data?.issues?.nodes || []).map(mapIssue).filter(Boolean) as NormalizedIntakeItem[];
+    // The first import takes the newest 50 of the last 30 days; later syncs read every change since the last one
+    const from = since || new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+    const issues: any[] = [];
+    let after: string | null = null;
+    for (let page = 0; page < MAX_PAGES; page++) {
+      const data: any = await linearQuery(
+        ctx,
+        `query($since: DateTimeOrDuration, $after: String) {
+          issues(first: 50, after: $after, orderBy: updatedAt, filter: { updatedAt: { gte: $since } }) {
+            nodes { id identifier title description url priority createdAt updatedAt state { name } creator { name email } labels { nodes { name } } }
+            pageInfo { hasNextPage endCursor }
+          }
+        }`,
+        { since: from.toISOString(), after }
+      );
+      issues.push(...(data?.issues?.nodes || []));
+      if (!since || !data?.issues?.pageInfo?.hasNextPage) break;
+      after = data.issues.pageInfo.endCursor;
+    }
+    return issues.map(mapIssue).filter(Boolean) as NormalizedIntakeItem[];
   },
   async parseWebhook(_ctx, payload) {
     const item = mapIssue(payload?.data || payload);

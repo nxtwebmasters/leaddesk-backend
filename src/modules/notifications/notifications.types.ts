@@ -116,6 +116,10 @@ export interface SendNotificationPayload {
   urgent?: boolean;
   forceChannels?: NotificationTestChannel[];
   data?: Record<string, any>;
+  /** Longer text for the email; other channels use body */
+  emailBody?: string;
+  /** Slack buttons handled by the interactive actions endpoint; value is the ID of the record */
+  slackActions?: Array<{ actionId: string; label: string; value: string }>;
   /** Links an in-app alert to a PR so it can be marked read when the PR is acted on */
   pullRequestWatchId?: string;
 }

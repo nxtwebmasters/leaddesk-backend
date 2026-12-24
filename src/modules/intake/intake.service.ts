@@ -317,25 +317,42 @@ export class IntakeService {
       throw err;
     }
 
-    let link;
-    try {
-      link = await prisma.intakeLink.create({
+    const ticket = created;
+    const saveLink = () =>
+      prisma.intakeLink.create({
         data: {
           intakeItemId: item.id,
           targetIntegrationId: target.id,
-          targetKey: created.key,
-          targetUrl: created.url,
-          targetStatus: created.status ?? null,
-          targetProjectKey: created.projectKey ?? settings.projectKey ?? null,
-          sprintId: created.sprintId ?? null,
-          sprintName: created.sprintName ?? null,
+          targetKey: ticket.key,
+          targetUrl: ticket.url,
+          targetStatus: ticket.status ?? null,
+          targetProjectKey: ticket.projectKey ?? settings.projectKey ?? null,
+          sprintId: ticket.sprintId ?? null,
+          sprintName: ticket.sprintName ?? null,
           createdById: meta.userId || null,
           ...(input.statusSyncEnabled !== undefined ? { statusSyncEnabled: input.statusSyncEnabled } : {}),
           ...(input.notifySourceEnabled !== undefined ? { notifySourceEnabled: input.notifySourceEnabled } : {}),
         },
       });
+    let link;
+    try {
+      // The ticket exists now, so a short database problem gets a second try
+      link = await saveLink().catch(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        return saveLink();
+      });
     } catch (err: any) {
-      throw new Error(`Ticket ${created.key} was created in ${target.name} but could not be linked: ${err.message}`);
+      await AuditService.log({
+        orgId,
+        userId: meta.userId || undefined,
+        action: 'INTAKE_LINK_FAILED',
+        entityType: 'IntakeItem',
+        entityId: item.id,
+        payload: { target: target.name, targetKey: ticket.key, targetUrl: ticket.url },
+      }).catch(() => undefined);
+      throw new Error(
+        `Ticket ${ticket.key} was created in ${target.name} (${ticket.url}) but could not be linked. Do not convert this item again: ${err.message}`
+      );
     }
 
     if (input.saveAsProfile) {

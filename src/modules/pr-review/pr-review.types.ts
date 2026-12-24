@@ -353,7 +353,6 @@ export const updatePolicySchema = z.object({
   blockApprovalOnHigh: z.boolean().optional(),
   blockApprovalOnUnsatisfiedCriteria: z.boolean().optional(),
   blockApprovalOnFailedTests: z.boolean().optional(),
-  enableSandboxTests: z.boolean().optional(),
   customInstructions: z.string().max(15000).optional().nullable(),
   knowledgeBasePaths: z.array(z.string().trim().min(1)).optional(),
   agentModelOverrides: z.record(z.string()).optional().nullable(),

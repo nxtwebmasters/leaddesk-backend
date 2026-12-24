@@ -1,5 +1,4 @@
 import crypto from 'crypto';
-import dns from 'dns/promises';
 import { prisma } from '../../common/prisma';
 import { OrgRole } from '@prisma/client';
 import { AuditService } from '../compliance/audit.service';
@@ -19,6 +18,36 @@ import {
   sanitizePermissionList,
 } from './rbac.catalog';
 import { EmailService } from '../email/email.service';
+import { TokenService } from '../auth/token.service';
+import { OrgDomainsService } from './org-domains.service';
+
+// ai_generated_code: organization columns that are safe to return to any member (no keys, certificates or tokens)
+const PUBLIC_ORG_SELECT = {
+  id: true,
+  name: true,
+  slug: true,
+  domain: true,
+  logoUrl: true,
+  status: true,
+  ssoEnabled: true,
+  enforceSso: true,
+  requireMfa: true,
+  scimEnabled: true,
+  createdAt: true,
+  updatedAt: true,
+} as const;
+
+const PUBLIC_INVITATION_SELECT = {
+  id: true,
+  orgId: true,
+  email: true,
+  role: true,
+  title: true,
+  department: true,
+  expiresAt: true,
+  invitedById: true,
+  createdAt: true,
+} as const;
 
 function slugify(text: string): string {
   return text
@@ -29,6 +58,55 @@ function slugify(text: string): string {
     .replace(/^-+|-+$/g, '');
 }
 
+// ai_generated_code: rules that stop an administrator from giving out more access than they have
+export interface OrgActor {
+  userId: string;
+  role: OrgRole;
+  permissions: ReadonlySet<string>;
+}
+
+function forbidden(message: string): Error {
+  return Object.assign(new Error(message), { statusCode: 403 });
+}
+
+function isOrgAdministrator(role: OrgRole): boolean {
+  return role === OrgRole.OWNER || role === OrgRole.ORG_ADMIN;
+}
+
+function assertCanAssignRole(actor: OrgActor, role: OrgRole): void {
+  if (role === OrgRole.OWNER && actor.role !== OrgRole.OWNER) {
+    throw forbidden('Only an Organization Owner can assign the OWNER role');
+  }
+  if (role === OrgRole.ORG_ADMIN && !isOrgAdministrator(actor.role)) {
+    throw forbidden('Only an Organization Owner or Administrator can assign the ORG_ADMIN role');
+  }
+}
+
+function assertCanManageMember(actor: OrgActor, target: { role: OrgRole }): void {
+  if (target.role === OrgRole.OWNER && actor.role !== OrgRole.OWNER) {
+    throw forbidden('Only an Organization Owner can modify an Owner membership');
+  }
+  if (target.role === OrgRole.ORG_ADMIN && !isOrgAdministrator(actor.role)) {
+    throw forbidden('Only an Organization Owner or Administrator can modify an Administrator membership');
+  }
+}
+
+function assertCanGrantPermissions(actor: OrgActor, requested: string[], current: string[]): void {
+  if (actor.role === OrgRole.OWNER) return;
+  const missing = requested.filter((p) => !current.includes(p) && !actor.permissions.has(p));
+  if (missing.length > 0) {
+    throw forbidden(`You can only grant permissions you have. Not allowed: ${missing.join(', ')}`);
+  }
+}
+
+async function assertNotLastActiveOwner(orgId: string, membership: { id: string; role: OrgRole }, message: string) {
+  if (membership.role !== OrgRole.OWNER) return;
+  const otherOwners = await prisma.orgMembership.count({
+    where: { orgId, role: OrgRole.OWNER, isActive: true, id: { not: membership.id }, user: { isActive: true } },
+  });
+  if (otherOwners === 0) throw new Error(message);
+}
+
 export class OrganizationsService {
   static async createOrganization(userId: string, input: CreateOrgInput) {
     const slug = `${slugify(input.name)}-${crypto.randomBytes(3).toString('hex')}`;
@@ -37,9 +115,10 @@ export class OrganizationsService {
       data: {
         name: input.name,
         slug,
-        domain: input.domain || null,
+        domain: input.domain ? OrgDomainsService.normalize(input.domain) : null,
         logoUrl: input.logoUrl || null,
       },
+      select: PUBLIC_ORG_SELECT,
     });
 
     // Create primary workspace
@@ -72,7 +151,7 @@ export class OrganizationsService {
         department: 'Executive',
       },
       include: {
-        organization: true,
+        organization: { select: PUBLIC_ORG_SELECT },
       },
     });
 
@@ -87,7 +166,8 @@ export class OrganizationsService {
       where: { userId, isActive: true },
       include: {
         organization: {
-          include: {
+          select: {
+            ...PUBLIC_ORG_SELECT,
             rolePolicies: true,
             workspaces: {
               include: {
@@ -132,10 +212,11 @@ export class OrganizationsService {
     });
   }
 
-  static async getOrganizationDetails(orgId: string) {
+  static async getOrganizationDetails(orgId: string, includeInvitations = false) {
     const org = await prisma.organization.findUnique({
       where: { id: orgId },
-      include: {
+      select: {
+        ...PUBLIC_ORG_SELECT,
         workspaces: {
           include: {
             teams: {
@@ -176,6 +257,7 @@ export class OrganizationsService {
         },
         invitations: {
           where: { expiresAt: { gt: new Date() } },
+          select: PUBLIC_INVITATION_SELECT,
           orderBy: { createdAt: 'desc' },
         },
       },
@@ -185,7 +267,7 @@ export class OrganizationsService {
       throw new Error('Organization not found');
     }
 
-    return org;
+    return { ...org, invitations: includeInvitations ? org.invitations : [] };
   }
 
   static async updateOrganization(orgId: string, input: UpdateOrgInput) {
@@ -193,13 +275,19 @@ export class OrganizationsService {
       where: { id: orgId },
       data: {
         ...(input.name ? { name: input.name } : {}),
-        ...(input.domain !== undefined ? { domain: input.domain } : {}),
+        // Display value only. SSO and SCIM rely on verified rows in organization_domains.
+        ...(input.domain !== undefined ? { domain: OrgDomainsService.normalize(input.domain) || null } : {}),
         ...(input.logoUrl !== undefined ? { logoUrl: input.logoUrl } : {}),
       },
+      select: PUBLIC_ORG_SELECT,
     });
   }
 
   static async createWorkspace(orgId: string, input: CreateWorkspaceInput) {
+    if (input.parentId) {
+      const parent = await prisma.workspace.findFirst({ where: { id: input.parentId, orgId }, select: { id: true } });
+      if (!parent) throw Object.assign(new Error('Parent workspace not found in this organization'), { statusCode: 404 });
+    }
     const slug = `${slugify(input.name)}-${crypto.randomBytes(2).toString('hex')}`;
     return prisma.workspace.create({
       data: {
@@ -218,7 +306,14 @@ export class OrganizationsService {
       select: { id: true },
     });
     if (!workspace) {
-      throw new Error('Workspace not found in this organization');
+      throw Object.assign(new Error('Workspace not found in this organization'), { statusCode: 404 });
+    }
+    if (input.leadUserId) {
+      const lead = await prisma.orgMembership.findFirst({
+        where: { orgId, userId: input.leadUserId, isActive: true },
+        select: { id: true },
+      });
+      if (!lead) throw forbidden('The team lead must be an active member of this organization');
     }
     return prisma.team.create({
       data: {
@@ -230,7 +325,9 @@ export class OrganizationsService {
     });
   }
 
-  static async inviteMember(orgId: string, invitedById: string, input: InviteMemberInput) {
+  static async inviteMember(orgId: string, actor: OrgActor, input: InviteMemberInput) {
+    assertCanAssignRole(actor, input.role);
+    const invitedById = actor.userId;
     // Check if user is already a member
     const existingUser = await prisma.user.findUnique({
       where: { email: input.email },
@@ -267,10 +364,11 @@ export class OrganizationsService {
         role: input.role,
         title: input.title || null,
         department: input.department || null,
-        token,
+        tokenHash: TokenService.hashToken(token),
         expiresAt,
         invitedById,
       },
+      select: PUBLIC_INVITATION_SELECT,
     });
 
     const emailResult = await EmailService.sendInvitationEmail({
@@ -280,7 +378,7 @@ export class OrganizationsService {
       role: invitation.role,
       title: invitation.title,
       department: invitation.department,
-      token: invitation.token,
+      token,
       expiresAt: invitation.expiresAt,
       orgId,
       invitedById,
@@ -297,6 +395,7 @@ export class OrganizationsService {
 
     return {
       ...invitation,
+      token,
       emailSent: emailResult.sent,
       emailError: emailResult.error || null,
     };
@@ -304,7 +403,7 @@ export class OrganizationsService {
 
   static async previewInvitation(token: string) {
     const invitation = await prisma.orgInvitation.findUnique({
-      where: { token },
+      where: { tokenHash: TokenService.hashToken(token) },
       include: { organization: { select: { id: true, name: true, slug: true } } },
     });
 
@@ -335,7 +434,8 @@ export class OrganizationsService {
     };
   }
 
-  static async resendInvitation(orgId: string, inviteId: string, actorId: string) {
+  static async resendInvitation(orgId: string, inviteId: string, actor: OrgActor) {
+    const actorId = actor.userId;
     const existing = await prisma.orgInvitation.findFirst({
       where: { id: inviteId, orgId },
       include: { organization: { select: { name: true } } },
@@ -344,13 +444,19 @@ export class OrganizationsService {
       throw new Error('Invitation not found');
     }
 
+    // The new link is returned to the sender, so resending needs the same rights as inviting
+    assertCanAssignRole(actor, existing.role);
+
     const expiresAt = new Date();
     expiresAt.setDate(expiresAt.getDate() + 7);
+    // ai_generated_code: only the hash is stored, so resending issues a new link and retires the old one
+    const token = crypto.randomBytes(32).toString('hex');
 
-    const [updated, actor] = await Promise.all([
+    const [updated, sender] = await Promise.all([
       prisma.orgInvitation.update({
         where: { id: existing.id },
-        data: { expiresAt },
+        data: { expiresAt, tokenHash: TokenService.hashToken(token) },
+        select: PUBLIC_INVITATION_SELECT,
       }),
       prisma.user.findUnique({ where: { id: actorId }, select: { displayName: true } }),
     ]);
@@ -358,11 +464,11 @@ export class OrganizationsService {
     const emailResult = await EmailService.sendInvitationEmail({
       toEmail: updated.email,
       organizationName: existing.organization.name,
-      inviterName: actor?.displayName || 'Organization Admin',
+      inviterName: sender?.displayName || 'Organization Admin',
       role: updated.role,
       title: updated.title,
       department: updated.department,
-      token: updated.token,
+      token,
       expiresAt: updated.expiresAt,
       orgId,
       invitedById: actorId,
@@ -370,6 +476,7 @@ export class OrganizationsService {
 
     return {
       ...updated,
+      token,
       emailSent: emailResult.sent,
       emailError: emailResult.error || null,
     };
@@ -387,8 +494,7 @@ export class OrganizationsService {
 
   static async acceptInvitation(userId: string, token: string) {
     const invitation = await prisma.orgInvitation.findUnique({
-      where: { token },
-      include: { organization: true },
+      where: { tokenHash: TokenService.hashToken(token) },
     });
 
     if (!invitation) {
@@ -419,7 +525,7 @@ export class OrganizationsService {
           userId,
         },
       },
-      include: { organization: true },
+      include: { organization: { select: PUBLIC_ORG_SELECT } },
     });
 
     const membership =
@@ -433,7 +539,7 @@ export class OrganizationsService {
           department: invitation.department || null,
         },
         include: {
-          organization: true,
+          organization: { select: PUBLIC_ORG_SELECT },
         },
       }));
 
@@ -448,7 +554,7 @@ export class OrganizationsService {
   static async updateMember(
     orgId: string,
     membershipId: string,
-    actorRole: OrgRole,
+    actor: OrgActor,
     input: UpdateMemberRoleInput
   ) {
     const existing = await prisma.orgMembership.findUnique({
@@ -459,27 +565,23 @@ export class OrganizationsService {
       throw new Error('Organization membership not found');
     }
 
-    if (existing.role === OrgRole.OWNER && actorRole !== OrgRole.OWNER) {
-      throw new Error('Only an Organization Owner can modify an Owner membership');
-    }
-
-    if (input.role === OrgRole.OWNER && actorRole !== OrgRole.OWNER) {
-      throw new Error('Only an Organization Owner can assign the OWNER role');
-    }
-
-    if (existing.role === OrgRole.OWNER && input.role && input.role !== OrgRole.OWNER) {
-      const ownerCount = await prisma.orgMembership.count({
-        where: { orgId, role: OrgRole.OWNER },
-      });
-      if (ownerCount <= 1) {
-        throw new Error('Cannot demote the sole owner of an organization');
+    assertCanManageMember(actor, existing);
+    if (input.role && input.role !== existing.role) {
+      assertCanAssignRole(actor, input.role);
+      if (existing.userId === actor.userId && actor.role !== OrgRole.OWNER) {
+        throw forbidden('You cannot change your own role');
       }
+      await assertNotLastActiveOwner(orgId, existing, 'Cannot demote the sole owner of an organization');
+    }
+    if (input.reportsToId) {
+      await this.assertValidManager(orgId, membershipId, input.reportsToId);
     }
 
     const granted =
       input.grantedPermissions !== undefined
         ? sanitizePermissionList(input.grantedPermissions)
         : undefined;
+    if (granted) assertCanGrantPermissions(actor, granted, existing.grantedPermissions);
     const revoked =
       input.revokedPermissions !== undefined
         ? sanitizePermissionList(input.revokedPermissions).filter(
@@ -509,12 +611,25 @@ export class OrganizationsService {
     });
     await AuditService.logSafe({
       orgId,
+      userId: actor.userId,
       action: 'MEMBER_ROLE_CHANGED',
       entityType: 'OrgMembership',
       entityId: membershipId,
       payload: { role: input.role, title: input.title },
     });
     return updatedMember;
+  }
+
+  // ai_generated_code: a manager must be in the same organization, and reporting lines must not form a loop
+  private static async assertValidManager(orgId: string, membershipId: string, managerId: string): Promise<void> {
+    const members = await prisma.orgMembership.findMany({ where: { orgId }, select: { id: true, reportsToId: true } });
+    const reportsTo = new Map(members.map((m) => [m.id, m.reportsToId]));
+    if (!reportsTo.has(managerId)) throw forbidden('The manager must be a member of this organization');
+    const seen = new Set<string>();
+    for (let id: string | null | undefined = managerId; id && !seen.has(id); id = reportsTo.get(id)) {
+      if (id === membershipId) throw new Error('A member cannot report to themselves or to someone who reports to them');
+      seen.add(id);
+    }
   }
 
   static async getRbacMatrix(orgId: string) {
@@ -554,6 +669,7 @@ export class OrganizationsService {
 
   static async updateRolePolicy(
     orgId: string,
+    actor: OrgActor,
     role: OrgRole,
     input: UpdateRolePolicyInput
   ) {
@@ -565,7 +681,10 @@ export class OrganizationsService {
       throw new Error('The OWNER role has immutable full system access and cannot be restricted');
     }
 
+    assertCanManageMember(actor, { role });
     const sanitized = sanitizePermissionList(input.permissions);
+    const currentPolicy = await prisma.orgRolePolicy.findUnique({ where: { orgId_role: { orgId, role } } });
+    assertCanGrantPermissions(actor, sanitized, currentPolicy?.permissions ?? [...def.defaultPermissions]);
     const saved = await prisma.orgRolePolicy.upsert({
       where: {
         orgId_role: { orgId, role },
@@ -603,11 +722,14 @@ export class OrganizationsService {
     };
   }
 
-  static async resetRolePolicy(orgId: string, role: OrgRole) {
+  static async resetRolePolicy(orgId: string, actor: OrgActor, role: OrgRole) {
     const def = DEFAULT_ROLE_DEFINITIONS[role as keyof typeof DEFAULT_ROLE_DEFINITIONS];
     if (!def) {
       throw new Error('Invalid role specified');
     }
+    assertCanManageMember(actor, { role });
+    const currentPolicy = await prisma.orgRolePolicy.findUnique({ where: { orgId_role: { orgId, role } } });
+    if (currentPolicy) assertCanGrantPermissions(actor, [...def.defaultPermissions], currentPolicy.permissions);
     await prisma.orgRolePolicy.deleteMany({
       where: { orgId, role },
     });
@@ -622,7 +744,7 @@ export class OrganizationsService {
     };
   }
 
-  static async removeMember(orgId: string, membershipId: string) {
+  static async removeMember(orgId: string, actor: OrgActor, membershipId: string) {
     const membership = await prisma.orgMembership.findUnique({
       where: { id: membershipId },
     });
@@ -631,20 +753,15 @@ export class OrganizationsService {
       throw new Error('Membership not found');
     }
 
-    if (membership.role === OrgRole.OWNER) {
-      const ownerCount = await prisma.orgMembership.count({
-        where: { orgId, role: OrgRole.OWNER },
-      });
-      if (ownerCount <= 1) {
-        throw new Error('Cannot remove the sole owner of an organization');
-      }
-    }
+    assertCanManageMember(actor, membership);
+    await assertNotLastActiveOwner(orgId, membership, 'Cannot remove the sole owner of an organization');
 
     const removed = await prisma.orgMembership.delete({
       where: { id: membershipId },
     });
     await AuditService.logSafe({
       orgId,
+      userId: actor.userId,
       action: 'MEMBER_REMOVED',
       entityType: 'OrgMembership',
       entityId: membershipId,
@@ -656,7 +773,8 @@ export class OrganizationsService {
   static async getHierarchyTree(orgId: string) {
     const org = await prisma.organization.findUnique({
       where: { id: orgId },
-      include: {
+      select: {
+        ...PUBLIC_ORG_SELECT,
         workspaces: {
           include: {
             teams: {
@@ -726,8 +844,6 @@ export class OrganizationsService {
         name: true,
         slug: true,
         domain: true,
-        domainVerifiedAt: true,
-        domainVerificationToken: true,
         ssoEnabled: true,
         ssoProvider: true,
         ssoEntityId: true,
@@ -738,19 +854,24 @@ export class OrganizationsService {
         enforceSso: true,
         requireMfa: true,
         mfaRememberDays: true,
-        allowedDomains: true,
         scimEnabled: true,
-        scimApiKey: true,
+        scimApiKeyHash: true,
       },
     });
 
     if (!org) throw new Error('Organization not found');
 
-    const { scimApiKey, ...safeOrg } = org;
+    const { scimApiKeyHash, ...safeOrg } = org;
+    const domains = await OrgDomainsService.list(orgId);
+    const primary = domains.find((d) => d.domain === org.domain);
     const baseHost = hostUrl || 'http://localhost:4000';
     return {
       ...safeOrg,
-      hasScimApiKey: Boolean(scimApiKey),
+      domainVerifiedAt: primary?.verifiedAt ?? null,
+      domainVerificationToken: primary?.verificationToken ?? null,
+      domains,
+      allowedDomains: domains.map((d) => d.domain),
+      hasScimApiKey: Boolean(scimApiKeyHash),
       spEntityId: `${baseHost}/api/v1/auth/sso/metadata/${org.id}`,
       spAcsUrl: `${baseHost}/api/v1/auth/sso/callback`,
       spMetadataUrl: `${baseHost}/api/v1/auth/sso/metadata/${org.id}`,
@@ -761,12 +882,15 @@ export class OrganizationsService {
   static async updateSsoConfig(orgId: string, input: any) {
     const current = await prisma.organization.findUnique({
       where: { id: orgId },
-      select: { domainVerifiedAt: true },
+      select: { domain: true },
     });
     if (!current) throw new Error('Organization not found');
+    if (Array.isArray(input.allowedDomains)) {
+      await OrgDomainsService.sync(orgId, input.allowedDomains, current.domain);
+    }
     // ai_generated_code: SSO lockout is only permitted after DNS domain verification
-    if (input.enforceSso && !current.domainVerifiedAt) {
-      throw new Error('Verify the organization domain via DNS TXT before enforcing SSO.');
+    if (input.enforceSso && !(await OrgDomainsService.hasVerifiedDomain(orgId))) {
+      throw new Error('Verify an organization domain via DNS TXT before enforcing SSO.');
     }
 
     const updated = await prisma.organization.update({
@@ -782,7 +906,6 @@ export class OrganizationsService {
         enforceSso: input.enforceSso ?? false,
         ...(typeof input.requireMfa === 'boolean' ? { requireMfa: input.requireMfa } : {}),
         ...(typeof input.mfaRememberDays === 'number' ? { mfaRememberDays: input.mfaRememberDays } : {}),
-        allowedDomains: Array.isArray(input.allowedDomains) ? input.allowedDomains : [],
       },
       select: {
         id: true,
@@ -796,9 +919,9 @@ export class OrganizationsService {
         enforceSso: true,
         requireMfa: true,
         mfaRememberDays: true,
-        allowedDomains: true,
       },
     });
+    const domains = await OrgDomainsService.list(orgId);
 
     await AuditService.logSafe({
       orgId,
@@ -807,67 +930,33 @@ export class OrganizationsService {
       entityId: orgId,
       payload: { ssoEnabled: updated.ssoEnabled, enforceSso: updated.enforceSso, ssoProvider: updated.ssoProvider },
     });
-    return updated;
+    return { ...updated, domains, allowedDomains: domains.map((d) => d.domain) };
   }
 
-  // ai_generated_code: Issue or rotate a DNS TXT verification token for the organization primary domain
+  // ai_generated_code: Issue a DNS TXT verification token for one organization domain
   static async startDomainVerification(orgId: string, domainInput?: string) {
-    const org = await prisma.organization.findUnique({ where: { id: orgId } });
+    const org = await prisma.organization.findUnique({ where: { id: orgId }, select: { domain: true } });
     if (!org) throw new Error('Organization not found');
-    const domain = (domainInput || org.domain || '').trim().toLowerCase();
-    if (!domain || !/^[a-z0-9.-]+\.[a-z]{2,}$/i.test(domain)) {
-      throw new Error('Provide a valid corporate domain such as acme.com');
+    const claim = await OrgDomainsService.claim(orgId, domainInput || org.domain || '');
+    if (!org.domain) {
+      await prisma.organization.update({ where: { id: orgId }, data: { domain: claim.domain } });
     }
-    const token = org.domainVerificationToken || `nxtwork-verify=${crypto.randomBytes(16).toString('hex')}`;
-    const updated = await prisma.organization.update({
-      where: { id: orgId },
-      data: {
-        domain,
-        domainVerificationToken: token,
-        domainVerifiedAt: org.domain === domain ? org.domainVerifiedAt : null,
-      },
-      select: { id: true, domain: true, domainVerificationToken: true, domainVerifiedAt: true },
-    });
     return {
-      ...updated,
-      dnsRecordName: domain,
+      id: orgId,
+      domain: claim.domain,
+      domainVerificationToken: claim.verificationToken,
+      domainVerifiedAt: claim.verifiedAt,
+      dnsRecordName: claim.domain,
       dnsRecordType: 'TXT',
-      dnsRecordValue: token,
+      dnsRecordValue: claim.verificationToken,
     };
   }
 
-  // ai_generated_code: Confirm DNS TXT record matches the issued domain verification token
-  static async verifyDomainDns(orgId: string) {
-    const org = await prisma.organization.findUnique({
-      where: { id: orgId },
-      select: { id: true, domain: true, domainVerificationToken: true },
-    });
-    if (!org?.domain || !org.domainVerificationToken) {
-      throw new Error('Start domain verification first and publish the TXT record.');
-    }
-    let records: string[][] = [];
-    try {
-      records = await dns.resolveTxt(org.domain);
-    } catch {
-      throw new Error(`No TXT records found for ${org.domain}. Publish ${org.domainVerificationToken} and retry.`);
-    }
-    const flat = records.map((parts) => parts.join('')).map((v) => v.trim());
-    if (!flat.includes(org.domainVerificationToken)) {
-      throw new Error(`TXT record for ${org.domain} does not match the issued verification token.`);
-    }
-    const updated = await prisma.organization.update({
-      where: { id: orgId },
-      data: { domainVerifiedAt: new Date() },
-      select: { id: true, domain: true, domainVerifiedAt: true },
-    });
-    await AuditService.logSafe({
-      orgId,
-      action: 'DOMAIN_VERIFIED',
-      entityType: 'Organization',
-      entityId: orgId,
-      payload: { domain: org.domain },
-    });
-    return updated;
+  // ai_generated_code: Confirm the DNS TXT record for one organization domain
+  static async verifyDomainDns(orgId: string, domainInput?: string) {
+    const org = await prisma.organization.findUnique({ where: { id: orgId }, select: { domain: true } });
+    const verified = await OrgDomainsService.verifyDns(orgId, domainInput || org?.domain || '');
+    return { id: orgId, domain: verified.domain, domainVerifiedAt: verified.verifiedAt };
   }
 
   static async generateScimToken(orgId: string) {
@@ -875,23 +964,23 @@ export class OrganizationsService {
     const org = await prisma.organization.update({
       where: { id: orgId },
       data: {
-        scimApiKey: token,
+        scimApiKeyHash: TokenService.hashToken(token),
         scimEnabled: true,
       },
       select: {
         id: true,
         scimEnabled: true,
-        scimApiKey: true,
       },
     });
-    return org;
+    // The raw key is returned once and cannot be read again
+    return { ...org, scimApiKey: token };
   }
 
   static async revokeScimToken(orgId: string) {
     const org = await prisma.organization.update({
       where: { id: orgId },
       data: {
-        scimApiKey: null,
+        scimApiKeyHash: null,
         scimEnabled: false,
       },
       select: {

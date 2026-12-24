@@ -84,10 +84,11 @@ export class AuditService {
         select: { hash: true, createdAt: true },
       });
 
-      const prevHash = latestLog ? latestLog.hash : GENESIS_PREV_HASH;
+      const checkpoint = latestLog ? null : await tx.auditCheckpoint.findUnique({ where: { orgId } });
+      const prevHash = latestLog?.hash ?? checkpoint?.lastHash ?? GENESIS_PREV_HASH;
       // Ensure strictly monotonic timestamp so ORDER BY createdAt ASC is deterministic
       const nowMs = Date.now();
-      const prevMs = latestLog ? latestLog.createdAt.getTime() : 0;
+      const prevMs = (latestLog?.createdAt ?? checkpoint?.lastCreatedAt)?.getTime() ?? 0;
       const now = new Date(nowMs <= prevMs ? prevMs + 1 : nowMs);
 
       const hash = this.computeBlockHash(
@@ -129,6 +130,30 @@ export class AuditService {
     }
   }
 
+  // ai_generated_code: remove old entries and keep the hash of the last one, so the remaining chain can still be verified
+  public static async purgeBefore(orgId: string, cutoff: Date): Promise<number> {
+    return prisma.$transaction(
+      async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${orgId}))`;
+        const last = await tx.auditLog.findFirst({
+          where: { orgId, createdAt: { lt: cutoff } },
+          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+          select: { hash: true, createdAt: true },
+        });
+        if (!last) return 0;
+        const { count } = await tx.auditLog.deleteMany({ where: { orgId, createdAt: { lte: last.createdAt } } });
+        const data = { lastHash: last.hash, lastCreatedAt: last.createdAt };
+        await tx.auditCheckpoint.upsert({
+          where: { orgId },
+          create: { orgId, ...data, purgedCount: count },
+          update: { ...data, purgedCount: { increment: count } },
+        });
+        return count;
+      },
+      { timeout: 120_000 }
+    );
+  }
+
   /**
    * ai_generated_code: Verify cryptographic Merkle chain integrity in bounded cursor-paginated batches (O(1) memory)
    */
@@ -136,7 +161,8 @@ export class AuditService {
     const batchSize = 1000;
     let cursorId: string | undefined;
     let checkedRecords = 0;
-    let expectedPrevHash = GENESIS_PREV_HASH;
+    const checkpoint = await prisma.auditCheckpoint.findUnique({ where: { orgId } });
+    let expectedPrevHash = checkpoint?.lastHash ?? GENESIS_PREV_HASH;
 
     while (true) {
       const batch = await prisma.auditLog.findMany({
@@ -188,6 +214,7 @@ export class AuditService {
     return {
       isValid: true,
       checkedRecords,
+      purgedRecords: checkpoint?.purgedCount ?? 0,
     };
   }
 

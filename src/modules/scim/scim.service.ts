@@ -8,8 +8,49 @@ import {
   ScimListResponse,
   ScimPatchOperation,
 } from './scim.types';
+import { OrgDomainsService } from '../organizations/org-domains.service';
+
+// ai_generated_code: some identity providers send booleans as strings ("False"), which Boolean() treats as true
+function parseScimBoolean(value: unknown, fallback: boolean): boolean {
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'string') {
+    const normalized = value.trim().toLowerCase();
+    if (normalized === 'true') return true;
+    if (normalized === 'false') return false;
+  }
+  return fallback;
+}
 
 export class ScimService {
+  /**
+   * ai_generated_code: SCIM may change the shared user account only when this organization owns the email domain,
+   * no other organization actively uses the account, and it is not a platform administrator.
+   */
+  private static async managesAccount(
+    orgId: string,
+    user: { id: string; email: string; platformRole: string }
+  ): Promise<boolean> {
+    if (user.platformRole !== 'NONE') return false;
+    if (!(await OrgDomainsService.ownsEmailDomain(orgId, user.email))) return false;
+    const otherActiveOrgs = await prisma.orgMembership.count({
+      where: { userId: user.id, orgId: { not: orgId }, isActive: true },
+    });
+    return otherActiveOrgs === 0;
+  }
+
+  private static async assertNotLastOwner(
+    orgId: string,
+    membership: { id: string; role: string; isActive: boolean }
+  ): Promise<void> {
+    if (membership.role !== 'OWNER' || !membership.isActive) return;
+    const otherOwners = await prisma.orgMembership.count({
+      where: { orgId, role: 'OWNER', isActive: true, id: { not: membership.id } },
+    });
+    if (otherOwners === 0) {
+      throw new Error('The last active owner of an organization cannot be deactivated through SCIM.');
+    }
+  }
+
   /**
    * Helper to format a Nxt Work Suite user & membership into an RFC 7643 User Resource
    */
@@ -166,7 +207,7 @@ export class ScimService {
       [payload.name?.givenName, payload.name?.familyName].filter(Boolean).join(' ') ||
       normalizedEmail.split('@')[0];
 
-    const active = payload.active !== false;
+    const active = parseScimBoolean(payload.active, true);
     const externalId = payload.externalId || null;
     const title = payload.title || null;
     const department = payload.department || null;
@@ -175,6 +216,19 @@ export class ScimService {
     let user = await prisma.user.findUnique({
       where: { email: normalizedEmail },
     });
+
+    // Find existing OrgMembership
+    let membership = user
+      ? await prisma.orgMembership.findUnique({ where: { orgId_userId: { orgId, userId: user.id } } })
+      : null;
+
+    // ai_generated_code: new accounts and new memberships require a verified domain; others join by invitation
+    if (!membership && !(await OrgDomainsService.ownsEmailDomain(orgId, normalizedEmail))) {
+      throw new Error(
+        `The domain of ${normalizedEmail} is not verified for this organization. Verify the domain or send an invitation.`
+      );
+    }
+    if (membership && !active) await this.assertNotLastOwner(orgId, membership);
 
     if (!user) {
       const randomPassword = crypto.randomBytes(32).toString('hex');
@@ -186,15 +240,13 @@ export class ScimService {
           displayName,
           passwordHash,
           isActive: active,
+          emailVerifiedAt: new Date(),
           externalId,
         },
       });
     } else {
-      // ai_generated_code: Never overwrite global user profile or deactivate a user belonging to other organizations
-      const otherOrgsCount = await prisma.orgMembership.count({
-        where: { userId: user.id, orgId: { not: orgId }, isActive: true },
-      });
-      if (otherOrgsCount === 0) {
+      // ai_generated_code: Never overwrite global user profile or deactivate a user this organization does not manage
+      if (await this.managesAccount(orgId, user)) {
         user = await prisma.user.update({
           where: { id: user.id },
           data: {
@@ -205,16 +257,6 @@ export class ScimService {
         });
       }
     }
-
-    // Find or create OrgMembership
-    let membership = await prisma.orgMembership.findUnique({
-      where: {
-        orgId_userId: {
-          orgId,
-          userId: user.id,
-        },
-      },
-    });
 
     if (!membership) {
       membership = await prisma.orgMembership.create({
@@ -261,17 +303,16 @@ export class ScimService {
       throw new Error(`SCIM User ${userId} not found`);
     }
 
-    const active = payload.active !== undefined ? Boolean(payload.active) : membership.isActive;
+    const active = parseScimBoolean(payload.active, membership.isActive);
+    if (!active) await this.assertNotLastOwner(orgId, membership);
     const displayName =
       payload.displayName ||
       payload.name?.formatted ||
       [payload.name?.givenName, payload.name?.familyName].filter(Boolean).join(' ') ||
       membership.user.displayName;
 
-    // ai_generated_code: Scope SCIM updates strictly to OrgMembership; only mutate global User when user has no other active orgs
-    const otherActiveOrgs = await prisma.orgMembership.count({
-      where: { userId, orgId: { not: orgId }, isActive: true },
-    });
+    // ai_generated_code: Scope SCIM updates strictly to OrgMembership unless this organization manages the account
+    const managesAccount = await this.managesAccount(orgId, membership.user);
 
     const updatedMembership = await prisma.orgMembership.update({
       where: { id: membership.id },
@@ -284,7 +325,7 @@ export class ScimService {
     });
 
     let updatedUser = membership.user;
-    if (otherActiveOrgs === 0) {
+    if (managesAccount) {
       updatedUser = await prisma.user.update({
         where: { id: userId },
         data: {
@@ -327,7 +368,7 @@ export class ScimService {
       const val = op.value;
 
       if (path === 'active' || (val && typeof val === 'object' && val.active !== undefined)) {
-        const isActive = path === 'active' ? Boolean(val) : Boolean(val.active);
+        const isActive = parseScimBoolean(path === 'active' ? val : val.active, membership.isActive);
         userUpdates.isActive = isActive;
         membershipUpdates.isActive = isActive;
       }
@@ -354,10 +395,10 @@ export class ScimService {
       }
     }
 
-    // ai_generated_code: Isolate SCIM PATCH mutations to OrgMembership when user belongs to other active orgs
-    const otherActiveOrgs = await prisma.orgMembership.count({
-      where: { userId, orgId: { not: orgId }, isActive: true },
-    });
+    if (membershipUpdates.isActive === false) await this.assertNotLastOwner(orgId, membership);
+
+    // ai_generated_code: Isolate SCIM PATCH mutations to OrgMembership unless this organization manages the account
+    const managesAccount = await this.managesAccount(orgId, membership.user);
 
     const updatedMembership = await prisma.orgMembership.update({
       where: { id: membership.id },
@@ -365,7 +406,7 @@ export class ScimService {
     });
 
     let updatedUser = membership.user;
-    if (otherActiveOrgs === 0 && Object.keys(userUpdates).length > 0) {
+    if (managesAccount && Object.keys(userUpdates).length > 0) {
       updatedUser = await prisma.user.update({
         where: { id: userId },
         data: userUpdates,
@@ -384,16 +425,16 @@ export class ScimService {
   public static async deleteUser(orgId: string, userId: string): Promise<void> {
     const membership = await prisma.orgMembership.findUnique({
       where: { orgId_userId: { orgId, userId } },
+      include: { user: true },
     });
 
     if (!membership) {
       throw new Error(`SCIM User ${userId} not found in this organization`);
     }
+    await this.assertNotLastOwner(orgId, membership);
 
-    // ai_generated_code: Deactivate only this organization's membership; revoke tokens only if zero active orgs remain
-    const otherActiveOrgs = await prisma.orgMembership.count({
-      where: { userId, orgId: { not: orgId }, isActive: true },
-    });
+    // ai_generated_code: Deactivate only this organization's membership unless it manages the whole account
+    const managesAccount = await this.managesAccount(orgId, membership.user);
 
     const txOps: any[] = [
       prisma.orgMembership.update({
@@ -401,7 +442,7 @@ export class ScimService {
         data: { isActive: false },
       }),
     ];
-    if (otherActiveOrgs === 0) {
+    if (managesAccount) {
       txOps.push(
         prisma.user.update({ where: { id: userId }, data: { isActive: false } }),
         prisma.refreshToken.deleteMany({ where: { userId } })

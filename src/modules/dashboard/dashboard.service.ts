@@ -153,7 +153,8 @@ export class DashboardService {
       // 8. 5 Most recent decisions
       prisma.decision.findMany({
         where: {
-          meeting: { userId, ...scoped },
+          ...scoped,
+          OR: [{ userId }, { meeting: { userId } }],
         },
         orderBy: { decidedAt: 'desc' },
         take: 5,

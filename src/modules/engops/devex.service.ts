@@ -1,11 +1,21 @@
 import { prisma } from '../../common/prisma';
+import { getTimezoneOffsetMinutes } from '../../common/timezone';
 import { SubmitPulseInput, DevExRadarMetrics } from './engops.types';
+
+// Weekends, and before 08:00 or after 19:00 in the member's timezone
+function isAfterHours(date: Date, timezone: string): boolean {
+  const local = new Date(date.getTime() + getTimezoneOffsetMinutes(timezone, date) * 60000);
+  const day = local.getUTCDay();
+  const hour = local.getUTCHours();
+  return day === 0 || day === 6 || hour < 8 || hour >= 19;
+}
 
 export class DevExService {
   /**
    * Submit weekly engineer sentiment & friction pulse
    */
   public static async submitPulse(orgId: string, userId: string, input: SubmitPulseInput) {
+    const team = input.teamId ? await prisma.team.findFirst({ where: { id: input.teamId, orgId }, select: { id: true } }) : null;
     return prisma.devExPulse.create({
       data: {
         orgId,
@@ -16,7 +26,7 @@ export class DevExService {
         onCallBurden: input.onCallBurden,
         notes: input.notes || null,
         isAnonymous: input.isAnonymous,
-        teamId: input.teamId || null,
+        teamId: team?.id ?? null,
       },
     });
   }
@@ -38,12 +48,12 @@ export class DevExService {
     const totalSubmissions = pulses.length;
     if (totalSubmissions === 0) {
       return {
-        averageScore: 4.2,
+        averageScore: null,
         totalSubmissions: 0,
-        burnoutRisk: 'LOW',
-        averageFocusTimeHours: 24,
-        averageOnCallBurden: 2.1,
-        frictionBreakdown: { NONE: 0 },
+        burnoutRisk: 'NO_DATA',
+        averageFocusTimeHours: null,
+        averageOnCallBurden: null,
+        frictionBreakdown: {},
         topFrictionArea: 'NONE',
       };
     }
@@ -58,7 +68,7 @@ export class DevExService {
     const avgFocusHours =
       focusHoursList.length > 0
         ? parseFloat((focusHoursList.reduce((a, b) => a + b, 0) / focusHoursList.length).toFixed(1))
-        : 20;
+        : null;
 
     const onCallList = pulses
       .filter((p) => p.onCallBurden !== null && p.onCallBurden !== undefined)
@@ -66,7 +76,7 @@ export class DevExService {
     const avgOnCallBurden =
       onCallList.length > 0
         ? parseFloat((onCallList.reduce((a, b) => a + b, 0) / onCallList.length).toFixed(1))
-        : 2.0;
+        : null;
 
     // Friction breakdown
     const frictionMap: Record<string, number> = {};
@@ -86,9 +96,9 @@ export class DevExService {
 
     // Burnout risk calculation
     let burnoutRisk: 'LOW' | 'MODERATE' | 'HIGH' = 'LOW';
-    if (avgScore <= 2.8 || avgOnCallBurden >= 3.8 || avgFocusHours < 12) {
+    if (avgScore <= 2.8 || (avgOnCallBurden ?? 0) >= 3.8 || (avgFocusHours ?? Infinity) < 12) {
       burnoutRisk = 'HIGH';
-    } else if (avgScore <= 3.5 || avgOnCallBurden >= 3.0) {
+    } else if (avgScore <= 3.5 || (avgOnCallBurden ?? 0) >= 3.0) {
       burnoutRisk = 'MODERATE';
     }
 
@@ -117,6 +127,8 @@ export class DevExService {
             email: true,
             tasks: {
               where: {
+                orgId,
+                deletedAt: null,
                 status: { in: ['INBOX', 'PLANNED', 'IN_PROGRESS'] },
               },
               select: {
@@ -159,20 +171,21 @@ export class DevExService {
   public static async getBurnoutRadar(orgId: string) {
     const members = await prisma.orgMembership.findMany({
       where: { orgId, isActive: true },
-      include: { user: { select: { id: true, displayName: true, email: true } } },
+      include: { user: { select: { id: true, displayName: true, email: true, timezone: true } } },
     });
     const weekAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
     const rows = [];
     for (const member of members) {
-      const [openWip, reviewLoad, afterHoursPrs, meetings, pulse, calendarEvents] = await Promise.all([
+      const [openWip, reviewLoad, recentPrs, meetings, pulse, calendarEvents] = await Promise.all([
         prisma.task.count({
           where: { orgId, userId: member.userId, status: { in: ['INBOX', 'PLANNED', 'IN_PROGRESS', 'WAITING'] } },
         }),
         prisma.pullRequestWatch.count({
           where: { orgId, status: 'OPEN', authorEmail: member.user.email },
         }),
-        prisma.pullRequestWatch.count({
+        prisma.pullRequestWatch.findMany({
           where: { orgId, authorEmail: member.user.email, lastActivityAt: { gte: weekAgo } },
+          select: { lastActivityAt: true },
         }),
         prisma.meeting.count({
           where: { orgId, userId: member.userId, startedAt: { gte: weekAgo } },
@@ -201,7 +214,7 @@ export class DevExService {
         displayName: member.user.displayName,
         openWip,
         reviewLoad,
-        afterHoursSignals: afterHoursPrs,
+        afterHoursSignals: recentPrs.filter((pr) => isAfterHours(pr.lastActivityAt, member.user.timezone)).length,
         meetingHours,
         pulseScore: pulse?.score ?? null,
         burnoutRisk: risk,

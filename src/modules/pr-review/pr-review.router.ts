@@ -4,6 +4,7 @@ import { authenticateJwt } from '../../common/middleware/auth.middleware';
 import { requirePermission } from '../../common/middleware/tenant.middleware';
 import { sendError, sendSuccess } from '../../common/response';
 import { prisma } from '../../common/prisma';
+import { revealSensitiveValue } from '../../common/crypto';
 import { PrReviewController } from './pr-review.controller';
 import { createRateLimiter } from '../../common/middleware/rate-limit.middleware';
 import { DeterministicSastService } from './deterministic-sast.service';
@@ -36,7 +37,8 @@ prReviewRouter.post('/webhooks/sarif/:integrationId', async (req: Request, res: 
     const integration = await prisma.integration.findUnique({ where: { id: req.params.integrationId } });
     if (!integration) return sendError(res, 'NOT_FOUND', 'Integration not found', 404);
     const provided = String(req.headers['x-webhook-secret'] || req.headers['x-leaddesk-signature'] || '');
-    if (!integration.webhookSecret || !secretsMatch(provided, integration.webhookSecret)) {
+    const webhookSecret = revealSensitiveValue(integration.webhookSecret);
+    if (!webhookSecret || !secretsMatch(provided, webhookSecret)) {
       return sendError(res, 'UNAUTHORIZED', 'Invalid webhook secret', 401);
     }
     const sarif = req.body?.sarif || req.body;

@@ -4,6 +4,7 @@ import { EngOpsController } from './engops.controller';
 import { authenticateJwt } from '../../common/middleware/auth.middleware';
 import { requirePermission } from '../../common/middleware/tenant.middleware';
 import { prisma } from '../../common/prisma';
+import { revealSensitiveValue } from '../../common/crypto';
 import { sendSuccess, sendError } from '../../common/response';
 import { EngOpsWebhookService } from './engops-webhook.service';
 import { DevExService } from './devex.service';
@@ -15,8 +16,16 @@ engopsRouter.post('/webhooks/:kind/:integrationId', async (req: Request, res: Re
   try {
     const integration = await prisma.integration.findUnique({ where: { id: req.params.integrationId } });
     if (!integration) return sendError(res, 'NOT_FOUND', 'Integration not found', 404);
-    const provided = String(req.headers['x-webhook-secret'] || req.headers['x-leaddesk-signature'] || '');
-    const expected = integration.webhookSecret || '';
+    const secret = revealSensitiveValue(integration.webhookSecret) || '';
+    // GitHub and Bitbucket sign the body; GitLab and custom senders pass the secret in a header
+    const signature = String(req.headers['x-hub-signature-256'] || req.headers['x-hub-signature'] || '');
+    const provided =
+      signature ||
+      String(req.headers['x-gitlab-token'] || req.headers['x-webhook-secret'] || req.headers['x-leaddesk-signature'] || '');
+    const expected =
+      secret && signature
+        ? `sha256=${crypto.createHmac('sha256', secret).update((req as any).rawBody || '').digest('hex')}`
+        : secret;
     const providedBuf = Buffer.from(provided);
     const expectedBuf = Buffer.from(expected);
     if (!expected || providedBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(providedBuf, expectedBuf)) {
@@ -33,6 +42,9 @@ engopsRouter.post('/webhooks/:kind/:integrationId', async (req: Request, res: Re
   }
 });
 
+// Every member can submit a pulse; reading the results needs engops:access
+engopsRouter.post('/devex/pulse', authenticateJwt, requirePermission('settings:personal'), EngOpsController.submitPulse);
+
 engopsRouter.use(authenticateJwt, requirePermission('engops:access'));
 
 // DORA 4 Metrics Scorecard
@@ -48,7 +60,6 @@ engopsRouter.post('/incidents', EngOpsController.recordIncident);
 
 // DevEx & Burnout Radar
 engopsRouter.get('/devex/radar', EngOpsController.getDevExRadar);
-engopsRouter.post('/devex/pulse', EngOpsController.submitPulse);
 engopsRouter.get('/devex/workload', EngOpsController.getWorkloadRadar);
 engopsRouter.get('/devex/burnout-radar', async (req, res) => {
   const orgId = (req as any).orgId;

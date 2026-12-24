@@ -1,6 +1,21 @@
 import { prisma } from '../../common/prisma';
 import { decryptSensitiveValue } from '../../common/crypto';
+import { safeFetch } from '../../common/security/ssrf';
 import { TaskStatus, Priority } from '@prisma/client';
+import { resolveAssigneeUserId } from '../tasks/tasks.service';
+
+interface ExternalIssue {
+  provider: 'JIRA' | 'LINEAR';
+  issueKey: string;
+  title: string;
+  description: string | null;
+  status: TaskStatus;
+  priority: Priority;
+  dueAt: Date | null;
+  sourceUrl: string | null;
+  assigneeName: string | null;
+  assigneeEmail: string | null;
+}
 
 function revealSecretSafe(raw?: string | null): string | null {
   if (!raw) return null;
@@ -78,75 +93,18 @@ export class JiraLinearSyncService {
     const jiraUrl = issue.self ? issue.self.replace(/\/rest\/api\/.*$/, `/browse/${issueKey}`) : null;
     const dueAt = issue.fields?.duedate ? new Date(issue.fields.duedate) : null;
 
-    let task = await prisma.task.findFirst({
-      where: {
-        externalKey: issueKey,
-        sourceSystem: 'JIRA',
-      },
+    return this.upsertExternalTask(integrationId, orgId, {
+      provider: 'JIRA',
+      issueKey,
+      title: summary,
+      description,
+      status: leadDeskStatus,
+      priority: leadDeskPriority,
+      dueAt,
+      sourceUrl: jiraUrl,
+      assigneeName,
+      assigneeEmail: assigneeEmail || null,
     });
-
-    if (task) {
-      const updated = await prisma.task.update({
-        where: { id: task.id },
-        data: {
-          title: summary,
-          description: description ?? task.description,
-          status: leadDeskStatus,
-          priority: leadDeskPriority,
-          dueAt: dueAt ?? task.dueAt,
-          assigneeName: assigneeName ?? task.assigneeName,
-          assigneeEmail: assigneeEmail || task.assigneeEmail,
-          completedAt: leadDeskStatus === TaskStatus.COMPLETED ? task.completedAt || new Date() : null,
-          lastSyncedAt: new Date(),
-        },
-      });
-
-      return {
-        handled: true,
-        message: `Updated Nxt Work Suite task from Jira issue ${issueKey} (Status: ${leadDeskStatus})`,
-        taskId: updated.id,
-      };
-    }
-
-    let assignedUserId: string | null = null;
-    if (assigneeEmail) {
-      const user = await prisma.user.findUnique({ where: { email: assigneeEmail } });
-      if (user) assignedUserId = user.id;
-    }
-
-    if (!assignedUserId) {
-      const admin = await prisma.orgMembership.findFirst({
-        where: { orgId, role: { in: ['OWNER', 'ORG_ADMIN'] } },
-      });
-      if (admin) assignedUserId = admin.userId;
-    }
-
-    if (!assignedUserId) {
-      return { handled: false, message: 'Could not resolve target user for Jira task creation' };
-    }
-
-    const created = await prisma.task.create({
-      data: {
-        title: summary,
-        description,
-        status: leadDeskStatus,
-        priority: leadDeskPriority,
-        dueAt,
-        sourceSystem: 'JIRA',
-        sourceUrl: jiraUrl,
-        externalKey: issueKey,
-        assigneeName,
-        assigneeEmail: assigneeEmail || null,
-        lastSyncedAt: new Date(),
-        userId: assignedUserId,
-      },
-    });
-
-    return {
-      handled: true,
-      message: `Created new Nxt Work Suite task for Jira issue ${issueKey}`,
-      taskId: created.id,
-    };
   }
 
   /**
@@ -182,72 +140,112 @@ export class JiraLinearSyncService {
     else if (data.priority === 2) leadDeskPriority = Priority.HIGH;
     else if (data.priority === 4) leadDeskPriority = Priority.LOW;
 
-    let task = await prisma.task.findFirst({
-      where: {
-        externalKey: issueKey,
-        sourceSystem: 'LINEAR',
-      },
+    return this.upsertExternalTask(integrationId, orgId, {
+      provider: 'LINEAR',
+      issueKey,
+      title,
+      description: description ? String(description) : null,
+      status: leadDeskStatus,
+      priority: leadDeskPriority,
+      dueAt: null,
+      sourceUrl: linearUrl,
+      assigneeName,
+      assigneeEmail,
     });
+  }
 
-    if (task) {
-      const updated = await prisma.task.update({
-        where: { id: task.id },
-        data: {
-          title,
-          description: description ? String(description) : task.description,
-          status: leadDeskStatus,
-          priority: leadDeskPriority,
-          assigneeName: assigneeName ?? task.assigneeName,
-          assigneeEmail: assigneeEmail ?? task.assigneeEmail,
-          completedAt: leadDeskStatus === TaskStatus.COMPLETED ? task.completedAt || new Date() : null,
-          lastSyncedAt: new Date(),
-        },
+  // ai_generated_code: issue keys repeat across tenants, so a task is matched only through its own integration
+  private static async upsertExternalTask(
+    integrationId: string,
+    orgId: string,
+    issue: ExternalIssue
+  ): Promise<{ handled: boolean; message: string; taskId?: string }> {
+    const findLinked = () =>
+      prisma.task.findUnique({
+        where: { integrationId_externalKey: { integrationId, externalKey: issue.issueKey } },
       });
 
-      return {
-        handled: true,
-        message: `Updated Nxt Work Suite task from Linear issue ${issueKey}`,
-        taskId: updated.id,
-      };
+    let task = await findLinked();
+    if (!task) {
+      const userId = await this.resolveTaskOwner(orgId, issue.assigneeEmail);
+      if (!userId) {
+        return { handled: false, message: `Could not resolve target user for ${issue.provider} task creation` };
+      }
+      try {
+        const created = await prisma.task.create({
+          data: {
+            title: issue.title,
+            description: issue.description,
+            status: issue.status,
+            priority: issue.priority,
+            dueAt: issue.dueAt,
+            completedAt: issue.status === TaskStatus.COMPLETED ? new Date() : null,
+            sourceSystem: issue.provider,
+            sourceUrl: issue.sourceUrl,
+            externalKey: issue.issueKey,
+            integrationId,
+            assigneeName: issue.assigneeName,
+            assigneeEmail: issue.assigneeEmail,
+            assigneeUserId: await resolveAssigneeUserId(orgId, issue.assigneeEmail, userId),
+            lastSyncedAt: new Date(),
+            userId,
+            orgId,
+          },
+        });
+        return {
+          handled: true,
+          message: `Created new Nxt Work Suite task for ${issue.provider} issue ${issue.issueKey}`,
+          taskId: created.id,
+        };
+      } catch (err: any) {
+        // A concurrent delivery created the task first; continue as an update
+        if (err?.code !== 'P2002') throw err;
+        task = await findLinked();
+        if (!task) throw err;
+      }
     }
 
-    let targetUserId: string | null = null;
-    if (assigneeEmail) {
-      const u = await prisma.user.findUnique({ where: { email: assigneeEmail } });
-      if (u) targetUserId = u.id;
-    }
-    if (!targetUserId) {
-      const admin = await prisma.orgMembership.findFirst({
-        where: { orgId, role: { in: ['OWNER', 'ORG_ADMIN'] } },
-      });
-      if (admin) targetUserId = admin.userId;
-    }
-
-    if (!targetUserId) {
-      return { handled: false, message: 'No admin user found to assign Linear issue' };
-    }
-
-    const created = await prisma.task.create({
+    const updated = await prisma.task.update({
+      where: { id: task.id },
       data: {
-        title,
-        description: description ? String(description) : null,
-        status: leadDeskStatus,
-        priority: leadDeskPriority,
-        assigneeName,
-        assigneeEmail,
-        sourceSystem: 'LINEAR',
-        sourceUrl: linearUrl,
-        externalKey: issueKey,
+        title: issue.title,
+        description: issue.description ?? task.description,
+        status: issue.status,
+        priority: issue.priority,
+        dueAt: issue.dueAt ?? task.dueAt,
+        assigneeName: issue.assigneeName ?? task.assigneeName,
+        assigneeEmail: issue.assigneeEmail ?? task.assigneeEmail,
+        assigneeUserId: await resolveAssigneeUserId(orgId, issue.assigneeEmail ?? task.assigneeEmail, task.userId),
+        completedAt: issue.status === TaskStatus.COMPLETED ? task.completedAt || new Date() : null,
         lastSyncedAt: new Date(),
-        userId: targetUserId,
       },
     });
-
     return {
       handled: true,
-      message: `Created new Nxt Work Suite task for Linear issue ${issueKey}`,
-      taskId: created.id,
+      message: `Updated Nxt Work Suite task from ${issue.provider} issue ${issue.issueKey} (Status: ${issue.status})`,
+      taskId: updated.id,
     };
+  }
+
+  // ai_generated_code: only active members of the integration's organization can receive its tasks
+  private static async resolveTaskOwner(orgId: string, assigneeEmail: string | null): Promise<string | null> {
+    if (assigneeEmail) {
+      const member = await prisma.orgMembership.findFirst({
+        where: {
+          orgId,
+          isActive: true,
+          user: { isActive: true, email: { equals: assigneeEmail, mode: 'insensitive' } },
+        },
+        select: { userId: true },
+      });
+      if (member) return member.userId;
+    }
+    const admin = await prisma.orgMembership.findFirst({
+      where: { orgId, isActive: true, user: { isActive: true }, role: { in: ['OWNER', 'ORG_ADMIN'] } },
+      orderBy: [{ role: 'asc' }, { joinedAt: 'asc' }],
+      select: { userId: true },
+    });
+    return admin?.userId ?? null;
   }
 
   /**
@@ -275,16 +273,16 @@ export class JiraLinearSyncService {
       }
 
       const jql = config.jqlFilter || 'statusCategory != Done ORDER BY updated DESC';
-      const url = `${baseUrl}/rest/api/3/search/jql?jql=${encodeURIComponent(jql)}&maxResults=30&fields=summary,description,status,priority,assignee,duedate`;
+      const url = `${baseUrl}/rest/api/3/search/jql?jql=${encodeURIComponent(jql)}&maxResults=100&fields=summary,description,status,priority,assignee,duedate`;
       const headers = {
         Authorization: buildJiraAuthHeader(apiKey, config.apiEmail),
         Accept: 'application/json',
       };
 
-      let res = await fetch(url, { headers });
+      let res = await safeFetch(url, { headers });
       if (res.status === 404 || res.status === 410) {
-        const legacyUrl = `${baseUrl}/rest/api/3/search?jql=${encodeURIComponent(jql)}&maxResults=30`;
-        res = await fetch(legacyUrl, { headers });
+        const legacyUrl = `${baseUrl}/rest/api/3/search?jql=${encodeURIComponent(jql)}&maxResults=100`;
+        res = await safeFetch(legacyUrl, { headers });
       }
       if (!res.ok) {
         throw new Error(`Jira API error (${res.status}) during issue sync`);
@@ -302,8 +300,8 @@ export class JiraLinearSyncService {
 
     if (integration.provider === 'LINEAR') {
       const filterArg = config.linearTeamKey
-        ? `(first: 40, filter: { team: { key: { eq: "${String(config.linearTeamKey).replace(/"/g, '')}" } } })`
-        : `(first: 40)`;
+        ? `(first: 100, orderBy: updatedAt, filter: { team: { key: { eq: "${String(config.linearTeamKey).replace(/"/g, '')}" } } })`
+        : `(first: 100, orderBy: updatedAt)`;
       const query = `{
         issues${filterArg} {
           nodes {
@@ -318,7 +316,7 @@ export class JiraLinearSyncService {
         }
       }`;
 
-      const res = await fetch('https://api.linear.app/graphql', {
+      const res = await safeFetch('https://api.linear.app/graphql', {
         method: 'POST',
         headers: {
           Authorization: apiKey,
@@ -361,19 +359,15 @@ export class JiraLinearSyncService {
       return { synced: false, remoteUpdated: false, message: 'Task is not linked to Jira or Linear' };
     }
 
-    const memberships = await prisma.orgMembership.findMany({
-      where: { userId: task.userId, isActive: true },
-      select: { orgId: true },
-    });
-    const orgIds = memberships.map((m) => m.orgId);
-
-    const integration = await prisma.integration.findFirst({
-      where: {
-        orgId: { in: orgIds },
-        provider: task.sourceSystem as any,
-        isEnabled: true,
-      },
-    });
+    // ai_generated_code: updates go back only through the integration that created the task
+    const integration = task.integrationId
+      ? await prisma.integration.findFirst({
+          where: { id: task.integrationId, orgId: task.orgId ?? undefined, isEnabled: true },
+        })
+      : null;
+    if (!integration || integration.orgId !== task.orgId) {
+      return { synced: false, remoteUpdated: false, message: 'Task is not linked to an enabled Jira or Linear integration' };
+    }
 
     const apiKey = revealSecretSafe(integration?.apiKey);
     const config = (integration?.config as any) || {};
@@ -389,7 +383,7 @@ export class JiraLinearSyncService {
           Accept: 'application/json',
         };
 
-        const transRes = await fetch(
+        const transRes = await safeFetch(
           `${baseUrl}/rest/api/3/issue/${encodeURIComponent(task.externalKey)}/transitions`,
           { headers }
         );
@@ -413,7 +407,7 @@ export class JiraLinearSyncService {
 
         const matched = transitions.find(targetMatch);
         if (matched) {
-          const postRes = await fetch(
+          const postRes = await safeFetch(
             `${baseUrl}/rest/api/3/issue/${encodeURIComponent(task.externalKey)}/transitions`,
             {
               method: 'POST',
@@ -448,7 +442,7 @@ export class JiraLinearSyncService {
             : null;
 
         if (filter) {
-          const lRes = await fetch('https://api.linear.app/graphql', {
+          const lRes = await safeFetch('https://api.linear.app/graphql', {
             method: 'POST',
             headers: { Authorization: apiKey, 'Content-Type': 'application/json' },
             body: JSON.stringify({ query: lookupQuery, variables: { filter } }),
@@ -469,7 +463,7 @@ export class JiraLinearSyncService {
             const mut = `mutation($id: String!, $stateId: String!) {
               issueUpdate(id: $id, input: { stateId: $stateId }) { success }
             }`;
-            const uRes = await fetch('https://api.linear.app/graphql', {
+            const uRes = await safeFetch('https://api.linear.app/graphql', {
               method: 'POST',
               headers: { Authorization: apiKey, 'Content-Type': 'application/json' },
               body: JSON.stringify({

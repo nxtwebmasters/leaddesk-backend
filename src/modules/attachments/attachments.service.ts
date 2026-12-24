@@ -1,10 +1,52 @@
+import crypto from 'crypto';
+import { Prisma } from '@prisma/client';
 import { prisma } from '../../common/prisma';
+import { env } from '../../config/env';
 import { getStorageProvider } from './storage';
 import { AttachmentDto, AttachmentQuery } from './attachments.types';
 import { orgFilter } from '../../common/utils/org-scope';
 
+const LINK_TTL_MS = 15 * 60 * 1000;
+
 export class AttachmentsService {
   private static storage = getStorageProvider();
+
+  // ai_generated_code: browser links carry a short-lived signature for one file and one user instead of an access token
+  private static signature(attachmentId: string, userId: string, expires: string): string {
+    return crypto
+      .createHmac('sha256', env.JWT_ACCESS_SECRET)
+      .update(`attachment:${attachmentId}:${userId}:${expires}`)
+      .digest('base64url');
+  }
+
+  private static signLink(attachmentId: string, userId: string): string {
+    const expires = String(Date.now() + LINK_TTL_MS);
+    return `${userId}.${expires}.${this.signature(attachmentId, userId, expires)}`;
+  }
+
+  public static verifyLink(attachmentId: string, link: string): string | null {
+    const [userId, expires, signature] = link.split('.');
+    if (!userId || !signature || !(Number(expires) > Date.now())) return null;
+    const expected = Buffer.from(this.signature(attachmentId, userId, expires));
+    const given = Buffer.from(signature);
+    return given.length === expected.length && crypto.timingSafeEqual(given, expected) ? userId : null;
+  }
+
+  // ai_generated_code: run a permanent deletion and then remove the stored files of the deleted attachments
+  public static async withFileCleanup<T>(where: Prisma.AttachmentWhereInput, removeRecords: () => Promise<T>): Promise<T> {
+    const files = await prisma.attachment.findMany({ where, select: { storageKey: true } });
+    const result = await removeRecords();
+    await this.deleteFiles(files.map((f) => f.storageKey));
+    return result;
+  }
+
+  public static async deleteFiles(storageKeys: string[]): Promise<void> {
+    for (const key of storageKeys) {
+      await this.storage
+        .delete(key)
+        .catch((err) => console.error(`Stored file ${key} could not be removed:`, err.message));
+    }
+  }
 
   private static scopedWhere(userId: string, orgId: string, extra: Record<string, unknown> = {}) {
     return {
@@ -102,35 +144,29 @@ export class AttachmentsService {
     return this.mapToDto(record);
   }
 
-  public static async getAttachmentStream(userId: string, attachmentId: string, orgId?: string) {
-    const record = orgId
-      ? await prisma.attachment.findFirst({
-          where: this.scopedWhere(userId, orgFilter(orgId).orgId, { id: attachmentId }),
-        })
-      : await prisma.attachment.findFirst({
-          where: { id: attachmentId, userId },
-          include: {
-            organization: { select: { status: true } },
-            task: { select: { orgId: true } },
-            note: { select: { orgId: true } },
-            meeting: { select: { orgId: true } },
-          },
-        });
+  // The signed link names the user, so the current membership is checked on every download
+  public static async getAttachmentStream(userId: string, attachmentId: string) {
+    const record = await prisma.attachment.findFirst({
+      where: { id: attachmentId, userId },
+      include: {
+        task: { select: { orgId: true } },
+        note: { select: { orgId: true } },
+        meeting: { select: { orgId: true } },
+      },
+    });
 
     if (!record) {
       throw new Error('Attachment not found');
     }
 
-    if (!orgId) {
-      const inferredOrgId = record.orgId || (record as any).task?.orgId || (record as any).note?.orgId || (record as any).meeting?.orgId;
-      if (inferredOrgId) {
-        const membership = await prisma.orgMembership.findUnique({
-          where: { orgId_userId: { orgId: inferredOrgId, userId } },
-          include: { organization: { select: { status: true } } },
-        });
-        if (!membership?.isActive || membership.organization.status === 'SUSPENDED') {
-          throw new Error('Attachment not found');
-        }
+    const orgId = record.orgId || record.task?.orgId || record.note?.orgId || record.meeting?.orgId;
+    if (orgId) {
+      const membership = await prisma.orgMembership.findUnique({
+        where: { orgId_userId: { orgId, userId } },
+        include: { organization: { select: { status: true } } },
+      });
+      if (!membership?.isActive || membership.organization.status === 'SUSPENDED') {
+        throw new Error('Attachment not found');
       }
     }
 
@@ -139,7 +175,7 @@ export class AttachmentsService {
       stream: streamResult.stream,
       fileName: record.fileName,
       mimeType: record.mimeType,
-      sizeBytes: Number(record.sizeBytes),
+      sizeBytes: streamResult.sizeBytes,
     };
   }
 
@@ -153,18 +189,14 @@ export class AttachmentsService {
       throw new Error('Attachment not found');
     }
 
-    try {
-      await this.storage.delete(record.storageKey);
-    } catch (err) {
-      console.warn(`Warning: Could not remove file from storage for attachment ${attachmentId}:`, err);
-    }
-
     await prisma.attachment.delete({
       where: { id: attachmentId },
     });
+    await this.deleteFiles([record.storageKey]);
   }
 
   private static mapToDto(record: any): AttachmentDto {
+    const link = this.signLink(record.id, record.userId);
     return {
       id: record.id,
       fileName: record.fileName,
@@ -176,8 +208,8 @@ export class AttachmentsService {
       taskId: record.taskId,
       noteId: record.noteId,
       meetingId: record.meetingId,
-      downloadUrl: `/api/v1/attachments/${record.id}/download`,
-      viewUrl: `/api/v1/attachments/${record.id}/view`,
+      downloadUrl: `/api/v1/attachments/${record.id}/download?link=${link}`,
+      viewUrl: `/api/v1/attachments/${record.id}/view?link=${link}`,
     };
   }
 }

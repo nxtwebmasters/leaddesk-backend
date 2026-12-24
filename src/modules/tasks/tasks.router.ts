@@ -16,6 +16,7 @@ router.patch('/:id', TasksController.update);
 router.patch('/:id/status', TasksController.updateStatus);
 router.post('/:id/sync', TasksController.syncToExternal);
 router.delete('/:id', TasksController.delete);
+router.post('/:id/restore', TasksController.restore);
 
 // Subtasks
 router.post('/:id/subtasks', TasksController.addSubtask);

@@ -239,7 +239,7 @@ export class DoraService {
         status: input.status,
         commitSha: input.commitSha || null,
         commitMessage: input.commitMessage || null,
-        leadTimeMinutes: input.leadTimeMinutes || null,
+        leadTimeMinutes: input.leadTimeMinutes ?? null,
         deployedBy: input.deployedBy || 'CI/CD Pipeline',
         workspaceId: input.workspaceId || null,
       },

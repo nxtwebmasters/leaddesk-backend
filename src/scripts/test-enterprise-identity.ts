@@ -84,7 +84,6 @@ async function runTest() {
     email: authSession.user.email,
     orgName: authSession.user.orgName,
     role: authSession.user.role,
-    accessTokenLength: authSession.accessToken.length,
   });
 
   // 6. Test SCIM 2.0 Token Generation

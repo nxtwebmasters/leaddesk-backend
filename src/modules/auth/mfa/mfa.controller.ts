@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { MfaService } from './mfa.service';
 import { TokenService } from '../token.service';
 import { AuthService } from '../auth.service';
+import { ACCOUNT_LOCKED, ACCOUNT_LOCKED_MESSAGE } from '../account-lockout.service';
 import { sendSuccess, sendError } from '../../../common/response';
 import { env } from '../../../config/env';
 import { prisma } from '../../../common/prisma';
@@ -67,6 +68,16 @@ const passwordAndCodeSchema = z.object({
   currentPassword: z.string().min(1, 'Current password is required'),
   code: z.string().trim().min(6, 'Verification code is required').max(32),
 });
+
+const setupReauthSchema = z.object({
+  currentPassword: z.string().optional(),
+  code: z.string().trim().max(32).optional(),
+});
+
+function sendMfaError(res: Response, err: any, fallback: string) {
+  if (err.message === ACCOUNT_LOCKED) return sendError(res, ACCOUNT_LOCKED, ACCOUNT_LOCKED_MESSAGE, 429);
+  return sendError(res, 'BAD_REQUEST', err.message || fallback, 400);
+}
 
 function resolveSetupIdentity(req: Request): {
   userId: string;
@@ -137,11 +148,19 @@ export class MfaController {
       return sendError(res, 'UNAUTHORIZED', 'Valid session or MFA enrollment token required.', 401);
     }
 
+    const reauth = setupReauthSchema.safeParse(req.body ?? {});
+    if (!reauth.success) {
+      return sendError(res, 'VALIDATION_ERROR', 'Invalid password or verification code.', 400);
+    }
+
     try {
-      const result = await MfaService.initiateSetup(identity.userId);
+      const result = await MfaService.initiateSetup(identity.userId, {
+        forcedEnrollment: identity.isForcedEnrollment,
+        ...reauth.data,
+      });
       return sendSuccess(res, result);
     } catch (err: any) {
-      return sendError(res, 'BAD_REQUEST', err.message || 'Failed to initiate MFA setup.', 400);
+      return sendMfaError(res, err, 'Failed to initiate MFA setup.');
     }
   }
 
@@ -162,7 +181,11 @@ export class MfaController {
     }
 
     try {
-      const result = await MfaService.confirmSetup(identity.userId, parsed.data.code);
+      const result = await MfaService.confirmSetup(
+        identity.userId,
+        parsed.data.code,
+        identity.isForcedEnrollment
+      );
       await auditMfa(identity.userId, 'MFA_ENABLED');
 
       if (identity.isForcedEnrollment) {
@@ -188,7 +211,7 @@ export class MfaController {
 
       return sendSuccess(res, result);
     } catch (err: any) {
-      return sendError(res, 'BAD_REQUEST', err.message || 'Failed to verify MFA setup.', 400);
+      return sendMfaError(res, err, 'Failed to verify MFA setup.');
     }
   }
 
@@ -243,6 +266,7 @@ export class MfaController {
         deviceRememberedDays: trusted?.days ?? 0,
       });
     } catch (err: any) {
+      if (err.message === ACCOUNT_LOCKED) return sendMfaError(res, err, 'Invalid MFA code.');
       const status = err.message === 'ACCOUNT_DEACTIVATED' ? 403 : 401;
       const code = err.message === 'ACCOUNT_DEACTIVATED' ? 'ACCOUNT_DEACTIVATED' : 'INVALID_MFA_CODE';
       const message =
@@ -276,7 +300,7 @@ export class MfaController {
       );
       return sendSuccess(res, result);
     } catch (err: any) {
-      return sendError(res, 'BAD_REQUEST', err.message || 'Failed to regenerate backup codes.', 400);
+      return sendMfaError(res, err, 'Failed to regenerate backup codes.');
     }
   }
 
@@ -305,7 +329,7 @@ export class MfaController {
       res.clearCookie(MFA_TRUST_COOKIE, { path: '/' });
       return sendSuccess(res, result);
     } catch (err: any) {
-      return sendError(res, 'BAD_REQUEST', err.message || 'Failed to disable MFA.', 400);
+      return sendMfaError(res, err, 'Failed to disable MFA.');
     }
   }
 

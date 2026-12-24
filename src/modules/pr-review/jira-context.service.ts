@@ -1,3 +1,4 @@
+import { safeFetch } from '../../common/security/ssrf';
 import { prisma } from '../../common/prisma';
 import { decryptSensitiveValue } from '../../common/crypto';
 import {
@@ -77,7 +78,7 @@ export class JiraContextService {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), 15000);
         const url = `${baseUrl}/rest/api/3/issue/${encodeURIComponent(key)}?expand=renderedFields`;
-        const res = await fetch(url, { headers, signal: controller.signal }).finally(() =>
+        const res = await safeFetch(url, { headers, signal: controller.signal }).finally(() =>
           clearTimeout(timer)
         );
 

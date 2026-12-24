@@ -6,6 +6,12 @@ import {
 } from './engops.types';
 import { OkrStatus } from '@prisma/client';
 
+// Works for targets above the starting value and below it, such as reducing recovery time from 8 hours to 1
+export function keyResultProgress(initial: number, target: number, current: number): number {
+  if (target === initial) return current >= target ? 100 : 0;
+  return Math.min(100, Math.max(0, ((current - initial) / (target - initial)) * 100));
+}
+
 export class OkrService {
   /**
    * Helper to recalculate parent Objective progress percent based on its Key Results
@@ -15,10 +21,14 @@ export class OkrService {
       where: { objectiveId },
     });
 
+    // A cancelled objective stays cancelled when its key results change
+    const objective = await prisma.objective.findUnique({ where: { id: objectiveId }, select: { status: true } });
+    const cancelled = objective?.status === OkrStatus.CANCELLED;
+
     if (keyResults.length === 0) {
       await prisma.objective.update({
         where: { id: objectiveId },
-        data: { progressPercent: 0, status: OkrStatus.ON_TRACK },
+        data: { progressPercent: 0, status: cancelled ? OkrStatus.CANCELLED : OkrStatus.ON_TRACK },
       });
       return;
     }
@@ -37,7 +47,7 @@ export class OkrService {
       where: { id: objectiveId },
       data: {
         progressPercent: avgProgress,
-        status,
+        status: cancelled ? OkrStatus.CANCELLED : status,
       },
     });
   }
@@ -120,12 +130,8 @@ export class OkrService {
     const objective = await prisma.objective.findFirst({ where: { id: objectiveId, orgId } });
     if (!objective) throw new Error('Objective not found');
     const initialValue = input.initialValue ?? 0;
-    const currentValue = input.currentValue ?? 0;
-    const range = Math.max(0.001, input.targetValue - initialValue);
-    const progress = Math.min(
-      100,
-      Math.max(0, ((currentValue - initialValue) / range) * 100)
-    );
+    const currentValue = input.currentValue ?? initialValue;
+    const progress = keyResultProgress(initialValue, input.targetValue, currentValue);
 
     const kr = await prisma.keyResult.create({
       data: {
@@ -157,11 +163,7 @@ export class OkrService {
 
     const initialValue = kr.initialValue ?? 0;
     const curVal = input.currentValue !== undefined ? input.currentValue : (kr.currentValue ?? 0);
-    const range = Math.max(0.001, kr.targetValue - initialValue);
-    const progress = Math.min(
-      100,
-      Math.max(0, ((curVal - initialValue) / range) * 100)
-    );
+    const progress = keyResultProgress(initialValue, kr.targetValue, curVal);
 
     const updated = await prisma.keyResult.update({
       where: { id: krId },

@@ -377,67 +377,6 @@ export function extractExportedSymbolsPure(text: string): string[] {
   return Array.from(symbols).slice(0, 20);
 }
 
-export interface SandboxRunnerSpec {
-  stack: 'NODE' | 'PYTHON' | 'GO' | 'NONE';
-  dockerImage: string;
-  command: string;
-  reason?: string;
-}
-
-/**
- * Detects the appropriate isolated container image and test command from repository files.
- */
-export function detectSandboxRunnerPure(
-  repoFiles: Array<{ path: string; content: string }>,
-  changedFiles: string[] = []
-): SandboxRunnerSpec {
-  const byPath = new Map(repoFiles.map((f) => [f.path.toLowerCase(), f.content]));
-
-  const pkgRaw = byPath.get('package.json');
-  if (pkgRaw) {
-    try {
-      const pkg = JSON.parse(pkgRaw);
-      const testScript = String(pkg?.scripts?.test || '');
-      if (testScript && !testScript.includes('no test specified')) {
-        return {
-          stack: 'NODE',
-          dockerImage: 'node:20-alpine',
-          command: 'npm test',
-        };
-      }
-    } catch {
-      // Ignore malformed package.json
-    }
-  }
-
-  if (byPath.has('go.mod') || changedFiles.some((f) => f.endsWith('_test.go'))) {
-    return {
-      stack: 'GO',
-      dockerImage: 'golang:1.22-alpine',
-      command: 'go test ./...',
-    };
-  }
-
-  if (
-    byPath.has('pyproject.toml') ||
-    byPath.has('pytest.ini') ||
-    changedFiles.some((f) => /(?:^|\/)test_[^/]+\.py$|_test\.py$/i.test(f))
-  ) {
-    return {
-      stack: 'PYTHON',
-      dockerImage: 'python:3.12-alpine',
-      command: 'python -m pytest -q',
-    };
-  }
-
-  return {
-    stack: 'NONE',
-    dockerImage: '',
-    command: '',
-    reason: 'No runnable Node, Python, or Go test configuration detected in repository files.',
-  };
-}
-
 /**
  * Splits a markdown solution/architecture document into size-bounded sections on heading boundaries
  * so large solution plans index cleanly into SemanticMemory and fit within agent context windows.

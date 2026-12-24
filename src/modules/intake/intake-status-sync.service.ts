@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import { Integration } from '@prisma/client';
 import { prisma } from '../../common/prisma';
 import { getTargetConnector } from './connectors';
-import { assertSafeUrl, buildConnectorContext, connectorFetch } from './connectors/connector.utils';
+import { assertSafeUrl, buildConnectorContext, connectorFetch, revealSecretSafe } from './connectors/connector.utils';
 import { canConvertTo } from './intake-ingest.service';
 
 type LinkWithRefs = {
@@ -46,8 +46,9 @@ export class IntakeStatusSyncService {
         },
         sentAt: new Date().toISOString(),
       });
-      const signature: Record<string, string> = source.webhookSecret
-        ? { 'X-Nxt Work Suite-Signature': crypto.createHmac('sha256', source.webhookSecret).update(body).digest('hex') }
+      const secret = revealSecretSafe(source.webhookSecret);
+      const signature: Record<string, string> = secret
+        ? { 'X-LeadDesk-Signature': crypto.createHmac('sha256', secret).update(body).digest('hex') }
         : {};
       const res = await connectorFetch(url.toString(), {
         method: 'POST',

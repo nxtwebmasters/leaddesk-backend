@@ -2,7 +2,8 @@ import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
 import QRCode from 'qrcode';
 import { prisma } from '../../../common/prisma';
-import { env } from '../../../config/env';
+import { decryptSensitiveValue, encryptSensitiveValue } from '../../../common/crypto';
+import { AccountLockoutService } from '../account-lockout.service';
 import { EmailService } from '../../email/email.service';
 
 const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
@@ -34,11 +35,6 @@ function summarizeUserAgent(ua?: string | null): string {
   else if (ua.includes('iPhone') || ua.includes('iPad')) os = 'iOS';
 
   return os ? `${browser} on ${os}` : browser;
-}
-
-function getEncryptionKey(): Buffer {
-  const rawKey = process.env.MFA_ENCRYPTION_KEY || env.JWT_ACCESS_SECRET;
-  return crypto.createHash('sha256').update(rawKey).digest();
 }
 
 function normalizeCodeInput(raw: string): string {
@@ -119,11 +115,12 @@ export class MfaService {
 
   /**
    * Verifies a 6-digit TOTP token across +/- 1 time step (30s drift window).
+   * Returns the matching time step so the caller can reject a second use, or null.
    */
-  public static verifyTotp(secretBase32: string, code: string, window = 1): boolean {
+  public static verifyTotp(secretBase32: string, code: string, window = 1): number | null {
     const clean = code.replace(/\s+/g, '');
     if (!/^\d{6}$/.test(clean)) {
-      return false;
+      return null;
     }
 
     const now = Date.now();
@@ -133,38 +130,31 @@ export class MfaService {
       const expected = this.generateTotp(secretBase32, now + offset * TOTP_STEP_SECONDS * 1000);
       const expectedBuf = Buffer.from(expected, 'utf8');
       if (crypto.timingSafeEqual(candidateBuf, expectedBuf)) {
-        return true;
+        return Math.floor(now / 1000 / TOTP_STEP_SECONDS) + offset;
       }
     }
 
-    return false;
+    return null;
+  }
+
+  // ai_generated_code: accept each authenticator code once, also when two requests arrive together
+  private static async consumeTotp(userId: string, secretBase32: string, code: string): Promise<boolean> {
+    const step = this.verifyTotp(secretBase32, code);
+    if (step === null) return false;
+    const consumed = await prisma.user.updateMany({
+      where: { id: userId, OR: [{ mfaLastTotpStep: null }, { mfaLastTotpStep: { lt: step } }] },
+      data: { mfaLastTotpStep: step },
+    });
+    return consumed.count === 1;
   }
 
   public static encryptSecret(plaintext: string): string {
-    const iv = crypto.randomBytes(12);
-    const cipher = crypto.createCipheriv('aes-256-gcm', getEncryptionKey(), iv);
-    const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
-    const authTag = cipher.getAuthTag();
-    return `${iv.toString('base64')}:${authTag.toString('base64')}:${encrypted.toString('base64')}`;
+    return encryptSensitiveValue(plaintext);
   }
 
+  // Also reads secrets saved in the older format without a version prefix
   public static decryptSecret(payload: string): string {
-    const parts = payload.split(':');
-    if (parts.length !== 3) {
-      throw new Error('Malformed encrypted MFA secret');
-    }
-    const [ivB64, tagB64, dataB64] = parts;
-    const decipher = crypto.createDecipheriv(
-      'aes-256-gcm',
-      getEncryptionKey(),
-      Buffer.from(ivB64, 'base64')
-    );
-    decipher.setAuthTag(Buffer.from(tagB64, 'base64'));
-    const decrypted = Buffer.concat([
-      decipher.update(Buffer.from(dataB64, 'base64')),
-      decipher.final(),
-    ]);
-    return decrypted.toString('utf8');
+    return decryptSensitiveValue(payload);
   }
 
   private static async generateBackupCodes(count = BACKUP_CODE_COUNT): Promise<{
@@ -409,14 +399,29 @@ export class MfaService {
     };
   }
 
-  public static async initiateSetup(userId: string) {
+  public static async initiateSetup(
+    userId: string,
+    reauth: { forcedEnrollment: boolean; currentPassword?: string; code?: string }
+  ) {
     const user = await prisma.user.findUnique({
       where: { id: userId },
-      select: { id: true, email: true, mfaEnabled: true },
+      select: { id: true, email: true, mfaEnabled: true, passwordHash: true },
     });
 
     if (!user) {
       throw new Error('User not found');
+    }
+
+    // ai_generated_code: replacing a working authenticator needs the password and a current code
+    if (user.mfaEnabled) {
+      if (reauth.forcedEnrollment || !reauth.currentPassword || !reauth.code) {
+        throw new Error('MFA is already active. Enter your password and a current code to replace the authenticator.');
+      }
+      if (!(await bcrypt.compare(reauth.currentPassword, user.passwordHash))) {
+        await AccountLockoutService.recordFailure(user.id);
+        throw new Error('Current password is incorrect.');
+      }
+      await this.verifyUserSecondFactor(user.id, reauth.code);
     }
 
     const secret = this.generateBase32Secret();
@@ -442,23 +447,32 @@ export class MfaService {
     };
   }
 
-  public static async confirmSetup(userId: string, code: string) {
+  public static async confirmSetup(userId: string, code: string, forcedEnrollment = false) {
     const user = await prisma.user.findUnique({
       where: { id: userId },
       select: {
         id: true,
         email: true,
         displayName: true,
+        mfaEnabled: true,
         mfaPendingSecretEncrypted: true,
+        lockedUntil: true,
       },
     });
+
+    if (user) AccountLockoutService.assertNotLocked(user);
+    if (user?.mfaEnabled && forcedEnrollment) {
+      throw new Error('MFA is already active on this account. Please sign in again.');
+    }
 
     if (!user || !user.mfaPendingSecretEncrypted) {
       throw new Error('No pending MFA setup found. Please initiate setup first.');
     }
 
     const secret = this.decryptSecret(user.mfaPendingSecretEncrypted);
-    if (!this.verifyTotp(secret, code)) {
+    const step = this.verifyTotp(secret, code);
+    if (step === null) {
+      await AccountLockoutService.recordFailure(user.id);
       throw new Error('Invalid verification code. Please check your authenticator app time and try again.');
     }
 
@@ -471,6 +485,7 @@ export class MfaService {
         mfaSecretEncrypted: user.mfaPendingSecretEncrypted,
         mfaPendingSecretEncrypted: null,
         mfaBackupCodes: hashedCodes,
+        mfaLastTotpStep: step,
         mfaVerifiedAt: new Date(),
       },
     });
@@ -500,15 +515,17 @@ export class MfaService {
         mfaEnabled: true,
         mfaSecretEncrypted: true,
         mfaBackupCodes: true,
+        lockedUntil: true,
       },
     });
 
     if (!user || !user.mfaEnabled || !user.mfaSecretEncrypted) {
       throw new Error('MFA is not enabled on this account.');
     }
+    AccountLockoutService.assertNotLocked(user);
 
     const secret = this.decryptSecret(user.mfaSecretEncrypted);
-    if (this.verifyTotp(secret, rawCode)) {
+    if (await this.consumeTotp(user.id, secret, rawCode)) {
       return { method: 'totp', backupCodesRemaining: user.mfaBackupCodes.length };
     }
 
@@ -519,15 +536,17 @@ export class MfaService {
         const isMatch = await bcrypt.compare(normalized, user.mfaBackupCodes[i]);
         if (isMatch) {
           const remaining = user.mfaBackupCodes.filter((_, idx) => idx !== i);
-          await prisma.user.update({
-            where: { id: user.id },
+          const consumed = await prisma.user.updateMany({
+            where: { id: user.id, mfaBackupCodes: { equals: user.mfaBackupCodes } },
             data: { mfaBackupCodes: remaining },
           });
+          if (consumed.count !== 1) break;
           return { method: 'backup_code', backupCodesRemaining: remaining.length };
         }
       }
     }
 
+    await AccountLockoutService.recordFailure(user.id);
     throw new Error('Invalid authenticator or backup recovery code.');
   }
 
@@ -539,20 +558,24 @@ export class MfaService {
         passwordHash: true,
         mfaEnabled: true,
         mfaSecretEncrypted: true,
+        lockedUntil: true,
       },
     });
 
     if (!user || !user.mfaEnabled || !user.mfaSecretEncrypted) {
       throw new Error('MFA must be enabled before regenerating backup codes.');
     }
+    AccountLockoutService.assertNotLocked(user);
 
     const passMatch = await bcrypt.compare(currentPassword, user.passwordHash);
     if (!passMatch) {
+      await AccountLockoutService.recordFailure(user.id);
       throw new Error('Current password is incorrect.');
     }
 
     const secret = this.decryptSecret(user.mfaSecretEncrypted);
-    if (!this.verifyTotp(secret, code)) {
+    if (!(await this.consumeTotp(user.id, secret, code))) {
+      await AccountLockoutService.recordFailure(user.id);
       throw new Error('Invalid 6-digit authenticator code.');
     }
 
@@ -587,6 +610,7 @@ export class MfaService {
 
     const passMatch = await bcrypt.compare(currentPassword, user.passwordHash);
     if (!passMatch) {
+      await AccountLockoutService.recordFailure(user.id);
       throw new Error('Current password is incorrect.');
     }
 
@@ -600,6 +624,7 @@ export class MfaService {
         mfaSecretEncrypted: null,
         mfaPendingSecretEncrypted: null,
         mfaBackupCodes: [],
+        mfaLastTotpStep: null,
         mfaVerifiedAt: null,
       },
     });

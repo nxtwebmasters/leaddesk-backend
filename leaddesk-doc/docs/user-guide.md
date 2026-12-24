@@ -95,7 +95,7 @@ LeadDesk V3 Enterprise runs as a distributed multi-tier containerized stack:
 
 ### Prerequisites
 * Docker Desktop 24.0+ or Docker Engine with Docker Compose v2.
-* Node.js 20+ (optional, only needed for local CLI development).
+* Node.js 22+ (optional, only needed for local CLI development).
 * Git 2.30+.
 
 ### Step-by-Step Launch
@@ -155,8 +155,10 @@ Configure the backend and database behavior using the following environment vari
 | `STORAGE_LOCAL_PATH`| String| `/app/uploads` | Path to store file attachments inside container |
 | `STORAGE_MINIO_ENDPOINT` / `STORAGE_MINIO_BUCKET` / `STORAGE_MINIO_REGION` / `STORAGE_MINIO_ACCESS_KEY` / `STORAGE_MINIO_SECRET_KEY` | String | empty / `leaddesk` / `us-east-1` | Required only when `STORAGE_DRIVER` is `minio` or `s3` |
 | `ALLOWED_EXTENSION_IDS` | String | empty | Comma-separated browser extension IDs allowed by production CORS |
-| `PR_REVIEW_ENABLE_SANDBOX_TESTS` | Boolean | `false` | Enable isolated Docker sandbox test execution during AI PR reviews |
-| `PR_REVIEW_SANDBOX_TIMEOUT_MS` | Number | `45000` | Timeout in ms for isolated sandbox test execution |
+| `REQUIRE_EMAIL_VERIFICATION` | Boolean | `true` | New accounts must confirm their email address before signing in. Needs working platform SMTP |
+| `ALLOW_PRIVATE_URLS` | Boolean | `false` | Allow integrations, webhooks and AI providers on private network addresses |
+| `INTAKE_ALLOW_PRIVATE_HOSTS` | Boolean | `false` | Allow private network addresses for intake connectors only |
+| `TRUST_PROXY_HOPS` | Number | `1` | Number of reverse proxies in front of the API. Use `2` when a load balancer, CDN or host proxy sits in front of the bundled Nginx |
 | `PR_REVIEW_MAX_DIFF_BYTES` | Number | `180000` | Maximum unified diff payload size retrieved per PR review |
 
 SMTP, Gemini/AI keys, Google/Microsoft Calendar OAuth apps, GitHub PATs, Jira tokens, and Slack webhook URLs are **not** deployment environment variables. Configure them in the tenant UI. Full operator steps: `leaddesk-skeleton-project/SAAS_ENABLEMENT.md`.
@@ -168,23 +170,21 @@ SMTP, Gemini/AI keys, Google/Microsoft Calendar OAuth apps, GitHub PATs, Jira to
 LeadDesk uses **Prisma ORM** to manage PostgreSQL migrations and database schemas.
 
 ### Applying Schema Changes
-When the database schema in `prisma/schema.prisma` is updated, apply changes directly to the database:
+The backend container applies pending migrations each time it starts. For local development without Docker:
 ```bash
-# Push schema changes to the running database
-npx prisma db push
+# Apply the migrations in prisma/migrations
+npx prisma migrate deploy
 
 # Re-generate the TypeScript Prisma client locally
 npx prisma generate
-
-# Re-generate the client inside the active Docker container
-docker exec leaddesk-backend npx prisma generate
 ```
+Do not use `prisma db push` on a database you want to keep. Every schema change needs a migration in `prisma/migrations`. A database created before 1.0.0 needs the one-time upgrade step in `leaddesk-skeleton-project/README.md`.
 
 ### Resetting & Re-Seeding the Database
-To reset the development database to a clean seed state:
+To reset the development database to a clean seed state (this deletes all its data):
 ```bash
 cd leaddesk-backend
-npx prisma db push --force-reset
+npx prisma migrate reset --skip-seed
 npm run seed
 ```
 
@@ -664,7 +664,7 @@ LeadDesk includes an autonomous, human-in-the-loop **AI Engineering PR Review En
 - **VCS Providers:** Bitbucket Cloud/Server, GitHub, and GitLab (`VcsProviderService`), including an in-app **Diff Viewer** with click-to-comment inline anchors (`GET /api/v1/pr-reviews/:sessionId/diff`).
 - **Context & Large PRs:** Correlates Jira issues & acceptance criteria, reverse consumer files, and map-reduce diff batching for large PRs, while tracking real AI provider token usage and enforcing `tokenBudget`.
 - **Solution Knowledge Base (Business & Solution Plans):** Under `/integrations` → **Solution Knowledge Base** (and directly from any PR workspace via **Add Solution Context**), upload `.md`/`.txt` files, author pinned Business Plans, Solution Plans, RFCs, or Decisions (`GET/POST/DELETE /api/v1/pr-reviews/knowledge`), and sync repository architecture docs (`POST /api/v1/pr-reviews/knowledge/sync-repo`). Merged PRs automatically refresh configured repo docs (defaulting to `README.md`, `ARCHITECTURE.md`, `SOLUTION.md`, `DESIGN.md`, `docs/`), and every AI review retrieves and cites relevant sections under **Referenced Business & Solution Knowledge Base**.
-- **Isolated Sandbox QA:** Supports Node.js, Python, and Go test suites via disposable `--network=none` Docker containers (`PR_REVIEW_ENABLE_SANDBOX_TESTS=true`).
+- **Test execution:** Reviews do not run the test suite of the pull request in 1.0.0.
 
 ### Required Bitbucket Scopes (for Publishing)
 - **Read-only review:** `read:pullrequest:bitbucket`, `read:repository:bitbucket`, `read:user:bitbucket`

@@ -108,6 +108,8 @@ export class IntakeIngestService {
       since = max ? new Date(max.getTime() - 60_000) : null; // 1 min overlap against clock skew
     }
     const items = await connector.pull(buildConnectorContext(integration), since);
+    // Oldest change first: if saving stops halfway, the next sync continues from there
+    items.sort((a, b) => (a.sourceUpdatedAt?.getTime() || 0) - (b.sourceUpdatedAt?.getTime() || 0));
     return this.upsertItems(integration, items);
   }
 

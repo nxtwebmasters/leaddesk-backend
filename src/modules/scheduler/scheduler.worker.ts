@@ -1,4 +1,5 @@
 // ai_generated_code: Multi-replica safe PostgreSQL advisory-locked scheduler + BackgroundJob SKIP LOCKED worker pool
+import { env } from '../../config/env';
 import { prisma } from '../../common/prisma';
 import { JobQueueService } from '../../common/queue/job-queue.service';
 import { NotificationsService, isWithinQuietHours } from '../notifications/notifications.service';
@@ -13,6 +14,7 @@ import { IntakeTriageService } from '../intake/intake-triage.service';
 import { ReportsService } from '../reports/reports.service';
 import { VectorMemoryService } from '../ai-decision/vector-memory.service';
 import { CareerJournalService } from '../lead-automation/career-journal.service';
+import { CleanupService } from './cleanup.service';
 
 const SCHEDULER_ADVISORY_LOCK_KEY = 88421001;
 
@@ -69,11 +71,16 @@ function parseScheduleHHMM(raw: string | null | undefined, defaultHour: number, 
   };
 }
 
+// How late a scheduled message may still go out after downtime. The per-day job key prevents a second one.
+const BRIEFING_CATCH_UP_MINUTES = 120;
+const DIGEST_CATCH_UP_MINUTES = 360;
+const TICK_TIMEOUT_MS = 10 * 60 * 1000;
+
 // ai_generated_code: Check whether local time falls within [target, target + windowMinutes]
 function isWithinScheduleWindow(
   local: { hour: number; minute: number },
   target: { hour: number; minute: number },
-  windowMinutes = 5
+  windowMinutes: number
 ): boolean {
   const cur = local.hour * 60 + local.minute;
   const tgt = target.hour * 60 + target.minute;
@@ -84,7 +91,6 @@ export class SchedulerWorker {
   private static timer: NodeJS.Timeout | null = null;
   private static jobTimer: NodeJS.Timeout | null = null;
   private static isRunning = false;
-  private static isDrainingJobs = false;
   private static lastIntegrationCheckAt = 0;
   private static lastRetentionCheckAt = 0;
   private static lastAutomationSweepAt = 0;
@@ -100,6 +106,8 @@ export class SchedulerWorker {
         await RetentionService.runPurge(payload.orgId, null);
       }
     });
+
+    JobQueueService.registerHandler('CLEANUP', () => CleanupService.run());
 
     JobQueueService.registerHandler('INTEGRATION_SYNC', async () => {
       await PrReviewOrchestratorService.recoverInterruptedReviews().catch(() => {});
@@ -150,15 +158,7 @@ export class SchedulerWorker {
 
     JobQueueService.registerHandler('VECTOR_INDEX', async (payload) => {
       if (payload?.orgId && payload?.entityType && payload?.title && payload?.content) {
-        await VectorMemoryService.indexDocument(payload.orgId, {
-          entityType: payload.entityType,
-          entityId: payload.entityId || null,
-          title: payload.title,
-          content: payload.content,
-          metadata: payload.metadata || null,
-          visibility: payload.visibility,
-          ownerUserId: payload.ownerUserId,
-        } as any);
+        await VectorMemoryService.indexQueued(payload);
       }
     });
 
@@ -196,46 +196,41 @@ export class SchedulerWorker {
 
   // ai_generated_code: Drain pending Postgres BackgroundJob entries safely across multiple backend instances
   private static async drainQueue() {
-    if (this.isDrainingJobs) return;
-    this.isDrainingJobs = true;
     try {
-      await JobQueueService.processDueJobs(5);
+      await JobQueueService.processDueJobs();
     } catch (err) {
       console.error('BackgroundJob queue drain error:', err);
-    } finally {
-      this.isDrainingJobs = false;
     }
   }
 
-  // ai_generated_code: Execute cron evaluations inside a PostgreSQL advisory lock so only one replica dispatches schedules
+  // ai_generated_code: Only one replica dispatches schedules. The lock belongs to a transaction, because a session lock taken
+  // through the connection pool can be released on a different connection and then stays held.
   public static async tick() {
     if (this.isRunning) return;
     this.isRunning = true;
 
     try {
-      const acquired = await prisma
-        .$queryRaw<Array<{ locked: boolean }>>`SELECT pg_try_advisory_lock(${SCHEDULER_ADVISORY_LOCK_KEY}) AS locked`
-        .then((rows) => Boolean(rows[0]?.locked))
-        .catch(() => false);
+      await prisma.$transaction(
+        async (tx) => {
+          const [lock] = await tx.$queryRaw<Array<{ locked: boolean }>>`
+            SELECT pg_try_advisory_xact_lock(${SCHEDULER_ADVISORY_LOCK_KEY}) AS locked
+          `;
+          if (!lock?.locked) return;
 
-      if (!acquired) {
-        return;
-      }
-
-      try {
-        await Promise.allSettled([
-          this.checkUpcomingMeetings(),
-          this.checkDailyBriefings(),
-          this.checkPendingReminders(),
-          this.checkIntegrationsPeriodically(),
-          this.checkNightlyRetentionPurge(),
-          this.checkAutomationRulesSweep(),
-        ]);
-      } finally {
-        await prisma
-          .$queryRaw`SELECT pg_advisory_unlock(${SCHEDULER_ADVISORY_LOCK_KEY})`
-          .catch(() => {});
-      }
+          const results = await Promise.allSettled([
+            this.checkUpcomingMeetings(),
+            this.checkDailyBriefings(),
+            this.checkPendingReminders(),
+            this.checkIntegrationsPeriodically(),
+            this.checkNightlyRetentionPurge(),
+            this.checkAutomationRulesSweep(),
+          ]);
+          for (const result of results) {
+            if (result.status === 'rejected') console.error('Scheduler check failed:', result.reason);
+          }
+        },
+        { timeout: TICK_TIMEOUT_MS }
+      );
     } catch (err) {
       console.error('Error during scheduler worker tick:', err);
     } finally {
@@ -291,7 +286,7 @@ export class SchedulerWorker {
 
         await NotificationsService.sendToUser(meeting.userId, {
           title: 'Meeting Starting in 15 Minutes',
-          body: `${meeting.title} begins at ${formattedTime}. Prep dossier is ready.`,
+          body: `${meeting.title} begins at ${formattedTime}.`,
           type: 'MEETING_ALERT',
           actionUrl: `/meetings?highlight=${meeting.id}`,
           urgent: true,
@@ -319,7 +314,7 @@ export class SchedulerWorker {
   private static async checkDailyBriefings() {
     const now = new Date();
     const users = await prisma.user.findMany({
-      where: { isActive: true },
+      where: { isActive: true, ...(env.REQUIRE_EMAIL_VERIFICATION ? { emailVerifiedAt: { not: null } } : {}) },
       select: {
         id: true,
         timezone: true,
@@ -347,7 +342,7 @@ export class SchedulerWorker {
 
       if (workDays.includes(local.dayOfWeek) && !inQuietHours) {
         const morningTarget = parseScheduleHHMM(pref?.morningBriefTime, 9, 0);
-        if (isWithinScheduleWindow(local, morningTarget, 5)) {
+        if (isWithinScheduleWindow(local, morningTarget, BRIEFING_CATCH_UP_MINUTES)) {
           await JobQueueService.enqueue({
             orgId: primaryOrgId,
             type: 'MORNING_BRIEFING',
@@ -357,7 +352,7 @@ export class SchedulerWorker {
         }
 
         const eodTarget = parseScheduleHHMM(pref?.eodSweepTime, 17, 0);
-        if (isWithinScheduleWindow(local, eodTarget, 5)) {
+        if (isWithinScheduleWindow(local, eodTarget, BRIEFING_CATCH_UP_MINUTES)) {
           await JobQueueService.enqueue({
             orgId: primaryOrgId,
             type: 'EOD_WRAPUP',
@@ -371,7 +366,7 @@ export class SchedulerWorker {
       if (pref?.weeklyDigestEnabled && primaryOrgId && !inQuietHours) {
         const digestDay = pref.weeklyDigestDay ?? 5;
         const digestTarget = parseScheduleHHMM(pref.weeklyDigestTime, 16, 0);
-        if (local.dayOfWeek === digestDay && isWithinScheduleWindow(local, digestTarget, 5)) {
+        if (local.dayOfWeek === digestDay && isWithinScheduleWindow(local, digestTarget, DIGEST_CATCH_UP_MINUTES)) {
           await JobQueueService.enqueue({
             orgId: primaryOrgId,
             type: 'WEEKLY_DIGEST_PUBLISH',
@@ -402,18 +397,19 @@ export class SchedulerWorker {
     });
 
     for (const r of pendingReminders) {
+      // Mark it first, so a failed delivery is not repeated every minute
+      const claimed = await prisma.reminder.updateMany({
+        where: { id: r.id, status: 'PENDING' },
+        data: { status: 'SENT', sentAt: new Date() },
+      });
+      if (claimed.count === 0) continue;
       await NotificationsService.sendToUser(r.userId, {
         title: 'Reminder Alert',
         body: r.title,
         type: 'REMINDER',
         actionUrl: r.taskId ? '/tasks' : r.meetingId ? '/meetings' : '/dashboard',
         urgent: true,
-      });
-
-      await prisma.reminder.update({
-        where: { id: r.id },
-        data: { status: 'SENT', sentAt: new Date() },
-      });
+      }).catch((err) => console.error(`Reminder ${r.id} could not be delivered:`, err.message));
     }
   }
 
@@ -423,13 +419,13 @@ export class SchedulerWorker {
     this.lastIntegrationCheckAt = nowMs;
 
     const slot = Math.floor(nowMs / (5 * 60 * 1000));
-    await JobQueueService.enqueue({
+    await JobQueueService.enqueuePeriodic({
       type: 'INTEGRATION_SYNC',
       payload: { slot },
       idempotencyKey: `integration_sync:${slot}`,
     }).catch(() => {});
 
-    await JobQueueService.enqueue({
+    await JobQueueService.enqueuePeriodic({
       type: 'CALENDAR_OAUTH_SYNC',
       payload: { slot },
       idempotencyKey: `calendar_oauth_sync:${slot}`,
@@ -443,6 +439,11 @@ export class SchedulerWorker {
     this.lastRetentionCheckAt = nowMs;
 
     const todayKey = new Date().toISOString().slice(0, 10);
+    await JobQueueService.enqueuePeriodic({
+      type: 'CLEANUP',
+      payload: {},
+      idempotencyKey: `cleanup:${todayKey}`,
+    }).catch((err) => console.error('Cleanup job could not be queued:', err.message));
     const orgs = await prisma.organization.findMany({ select: { id: true } });
     for (const org of orgs) {
       await JobQueueService.enqueue({
@@ -461,7 +462,7 @@ export class SchedulerWorker {
     this.lastAutomationSweepAt = nowMs;
 
     const slot = Math.floor(nowMs / (15 * 60 * 1000));
-    await JobQueueService.enqueue({
+    await JobQueueService.enqueuePeriodic({
       type: 'DELEGATION_RULES_SWEEP',
       payload: { slot },
       idempotencyKey: `delegation_sweep:${slot}`,

@@ -191,7 +191,7 @@ export const jiraOperations: JiraOperations = {
         // Source-origin URLs (credentials attached) belong to a configured tool; anything else goes through the SSRF guard
         const trusted = !!file.headers && Object.keys(file.headers).length > 0;
         const url = trusted ? new URL(file.url) : await assertSafeUrl(file.url);
-        const download = await connectorFetch(url.toString(), { headers: file.headers || {}, redirect: 'manual' }, 60000);
+        const download = await connectorFetch(url.toString(), { headers: file.headers || {} }, 60000);
         if (!download.ok) throw new Error(`Download failed (HTTP ${download.status})`);
         if (Number(download.headers.get('content-length') || 0) > limit) {
           throw new Error(`File is larger than Jira's ${Math.round(limit / 1024 / 1024)} MB attachment limit.`);

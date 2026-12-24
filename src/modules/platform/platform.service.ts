@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import { OrgRole, OrganizationStatus } from '@prisma/client';
 import { prisma } from '../../common/prisma';
-import { OrganizationsService } from '../organizations/organizations.service';
+import { OrganizationsService, OrgActor } from '../organizations/organizations.service';
 import { getAppBaseUrl } from '../email/email.service';
 import { CreatePlatformTenantInput, PlatformTenantQuery } from './platform.types';
 import { writePlatformAudit } from './platform-settings.service';
@@ -58,6 +58,11 @@ function slugify(text: string): string {
     .replace(/[^\w\s-]/g, '')
     .replace(/[\s_-]+/g, '-')
     .replace(/^-+|-+$/g, '');
+}
+
+// ai_generated_code: the platform administrator invites the first owner of a tenant, so it acts with owner rights
+function platformActor(userId: string): OrgActor {
+  return { userId, role: OrgRole.OWNER, permissions: new Set<string>() };
 }
 
 export class PlatformService {
@@ -140,7 +145,7 @@ export class PlatformService {
       },
     });
 
-    const invitation = await OrganizationsService.inviteMember(org.id, actorId, {
+    const invitation = await OrganizationsService.inviteMember(org.id, platformActor(actorId), {
       email: input.ownerEmail.toLowerCase().trim(),
       role: OrgRole.OWNER,
       title: input.ownerName?.trim() || 'Organization Owner',
@@ -184,7 +189,7 @@ export class PlatformService {
       throw new Error('No pending owner invitation found for this tenant.');
     }
 
-    const resent = await OrganizationsService.resendInvitation(orgId, invitation.id, actorId);
+    const resent = await OrganizationsService.resendInvitation(orgId, invitation.id, platformActor(actorId));
     await writePlatformAudit(actorId, 'TENANT_OWNER_INVITE_RESENT', 'Organization', orgId, {
       ownerEmail: resent.email,
       emailSent: resent.emailSent,

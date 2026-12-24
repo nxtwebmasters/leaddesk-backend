@@ -9,7 +9,12 @@ import { CalendarOAuthService } from '../calendar/calendar-oauth.service';
 import { PreMeetingDossierService } from './pre-meeting-dossier.service';
 import { WorkflowAutomationService } from './workflow-automation.service';
 import { CareerJournalService } from './career-journal.service';
+import crypto from 'crypto';
 import { env } from '../../config/env';
+import { prisma } from '../../common/prisma';
+import { localDateKey } from '../../common/timezone';
+
+const CALENDAR_NONCE_COOKIE = 'calendarOauthNonce';
 
 export const leadAutomationRouter = Router();
 
@@ -18,14 +23,21 @@ leadAutomationRouter.get('/calendar/oauth/callback/:provider', async (req: Reque
     const provider = String(req.params.provider || '').toUpperCase() === 'MICROSOFT' ? 'MICROSOFT' : 'GOOGLE';
     const code = String(req.query.code || '');
     const state = String(req.query.state || '');
-    const result = await CalendarOAuthService.handleCallback(provider, code, state);
+    const result = await CalendarOAuthService.handleCallback(
+      provider,
+      code,
+      state,
+      req.cookies?.[CALENDAR_NONCE_COOKIE]
+    );
+    res.clearCookie(CALENDAR_NONCE_COOKIE, { path: '/api/v1/calendar/oauth' });
     return res.redirect(`${env.APP_URL}/settings/calendar-sync?connected=${result.provider}`);
   } catch (err: any) {
     return res.redirect(`${env.APP_URL}/settings/calendar-sync?error=${encodeURIComponent(err.message || 'oauth_failed')}`);
   }
 });
 
-leadAutomationRouter.use(authenticateJwt);
+// Limited to this router's own paths, because it is mounted at the API root and unknown routes must return 404
+leadAutomationRouter.use(['/calendar', '/meetings', '/automation', '/journal', '/briefings'], authenticateJwt);
 
 leadAutomationRouter.get('/calendar/oauth/config', requirePermission('calendar:access'), async (req: Request, res: Response) => {
   const orgId = requireVerifiedOrgIdOrSend(req, res);
@@ -50,7 +62,15 @@ leadAutomationRouter.get('/calendar/oauth/:provider/start', requirePermission('c
     const orgId = requireVerifiedOrgIdOrSend(req, res);
     if (!orgId) return;
     const provider = String(req.params.provider || '').toUpperCase() === 'MICROSOFT' ? 'MICROSOFT' : 'GOOGLE';
-    const url = await CalendarOAuthService.buildAuthUrl(provider, req.user!.userId, orgId);
+    const nonce = crypto.randomBytes(16).toString('hex');
+    const url = await CalendarOAuthService.buildAuthUrl(provider, req.user!.userId, orgId, nonce);
+    res.cookie(CALENDAR_NONCE_COOKIE, nonce, {
+      httpOnly: true,
+      secure: env.NODE_ENV === 'production',
+      sameSite: 'lax',
+      path: '/api/v1/calendar/oauth',
+      maxAge: 10 * 60 * 1000,
+    });
     return sendSuccess(res, { url });
   } catch (err: any) {
     return sendError(res, 'BAD_REQUEST', err.message || 'OAuth is not configured', 400);
@@ -74,6 +94,15 @@ leadAutomationRouter.post('/calendar/connections/:provider/sync', requirePermiss
   } catch (err: any) {
     return sendError(res, 'BAD_REQUEST', err.message || 'Calendar sync failed', 400);
   }
+});
+
+leadAutomationRouter.delete('/calendar/connections/:provider', requirePermission('calendar:access'), async (req: Request, res: Response) => {
+  const orgId = requireVerifiedOrgIdOrSend(req, res);
+  if (!orgId) return;
+  const provider = String(req.params.provider || '').toUpperCase() === 'MICROSOFT' ? 'MICROSOFT' : 'GOOGLE';
+  const removed = await CalendarOAuthService.disconnect(req.user!.userId, orgId, provider);
+  if (!removed) return sendError(res, 'NOT_FOUND', 'Calendar connection not found', 404);
+  return sendSuccess(res, { message: 'Calendar disconnected.' });
 });
 
 leadAutomationRouter.post('/calendar/connections/:provider/shield', requirePermission('calendar:access'), async (req: Request, res: Response) => {
@@ -121,6 +150,22 @@ leadAutomationRouter.post('/automation/rules', requirePermission('org:settings')
   } catch (err: any) {
     return sendError(res, 'BAD_REQUEST', err.message || 'Failed to save rule', 400);
   }
+});
+
+leadAutomationRouter.delete('/automation/rules/:id', requirePermission('org:settings'), async (req: Request, res: Response) => {
+  const orgId = requireVerifiedOrgIdOrSend(req, res);
+  if (!orgId) return;
+  const deleted = await WorkflowAutomationService.deleteRule(orgId, req.params.id);
+  if (!deleted) return sendError(res, 'NOT_FOUND', 'Automation rule not found', 404);
+  return sendSuccess(res, { deleted: true });
+});
+
+leadAutomationRouter.post('/automation/drafts/:id/dismiss', requirePermission('org:settings'), async (req: Request, res: Response) => {
+  const orgId = requireVerifiedOrgIdOrSend(req, res);
+  if (!orgId) return;
+  const dismissed = await WorkflowAutomationService.dismissDraft(orgId, req.params.id);
+  if (!dismissed) return sendError(res, 'NOT_FOUND', 'Draft not found or already handled', 404);
+  return sendSuccess(res, { dismissed: true });
 });
 
 leadAutomationRouter.get('/automation/drafts', requirePermission('org:settings'), async (req: Request, res: Response) => {
@@ -181,7 +226,8 @@ leadAutomationRouter.post('/journal/capture', requirePermission('ai:access'), as
 leadAutomationRouter.post('/briefings/morning', requirePermission('settings:personal'), async (req: Request, res: Response) => {
   const orgId = requireVerifiedOrgIdOrSend(req, res);
   if (!orgId) return;
-  const dateKey = new Date().toISOString().slice(0, 10);
+  const user = await prisma.user.findUnique({ where: { id: req.user!.userId }, select: { timezone: true } });
+  const dateKey = localDateKey(user?.timezone);
   const result = await LeadBriefingService.deliverMorningBrief(req.user!.userId, orgId, dateKey);
   return sendSuccess(res, result);
 });

@@ -17,6 +17,11 @@ function checkMemoryLimit(bucketKey: string, maxRequests: number, windowMs: numb
   const now = Date.now();
   const existing = memoryBuckets.get(bucketKey);
   if (!existing || existing.resetAt <= now) {
+    if (memoryBuckets.size > 10_000) {
+      for (const [key, bucket] of memoryBuckets) {
+        if (bucket.resetAt <= now) memoryBuckets.delete(key);
+      }
+    }
     memoryBuckets.set(bucketKey, { count: 1, resetAt: now + windowMs });
     return { allowed: true, remaining: maxRequests - 1, retryAfterSec: 0 };
   }

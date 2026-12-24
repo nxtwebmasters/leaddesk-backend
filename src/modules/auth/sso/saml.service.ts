@@ -11,6 +11,7 @@ import { SignedXml } from 'xml-crypto';
 import { prisma } from '../../../common/prisma';
 import { env } from '../../../config/env';
 import { TokenService } from '../token.service';
+import { OrgDomainsService } from '../../organizations/org-domains.service';
 import { SamlIdentity, SsoInitiateResult } from './sso.types';
 
 const CLOCK_SKEW_MS = 5 * 60 * 1000;
@@ -374,21 +375,15 @@ export class SamlService {
       },
     });
 
-    if (!org) {
+    if (!org || org.status !== 'ACTIVE') {
       throw new Error('Target organization not found');
     }
 
-    // Verify domain restrictions if enforceSso or allowedDomains configured
-    if (org.allowedDomains && org.allowedDomains.length > 0) {
-      const emailDomain = identity.email.split('@')[1];
-      const isAllowed = org.allowedDomains.some(
-        (domain: string) => domain.toLowerCase() === emailDomain?.toLowerCase()
+    // ai_generated_code: a tenant's identity provider may only assert identities in DNS-verified tenant domains
+    if (!(await OrgDomainsService.ownsEmailDomain(org.id, identity.email))) {
+      throw new Error(
+        `Domain @${OrgDomainsService.emailDomain(identity.email)} is not verified for SSO access to ${org.name}.`
       );
-      if (!isAllowed) {
-        throw new Error(
-          `Domain @${emailDomain} is not authorized for SSO access to ${org.name}.`
-        );
-      }
     }
 
     // Find or create User
@@ -406,6 +401,7 @@ export class SamlService {
           displayName: identity.displayName || identity.email.split('@')[0],
           passwordHash,
           isActive: true,
+          emailVerifiedAt: new Date(),
           externalId: identity.externalId || identity.nameId,
         },
       });
@@ -414,11 +410,25 @@ export class SamlService {
       if (!user.isActive) {
         throw new Error('Account has been deactivated. Please contact your Enterprise Administrator.');
       }
+      // ai_generated_code: tenant SSO must not bypass the platform administrator sign-in policy
+      if (user.platformRole !== 'NONE') {
+        throw new Error('Platform administrators must sign in through platform sign-in.');
+      }
       // Update externalId if missing
       if (!user.externalId && identity.externalId) {
         user = await prisma.user.update({
           where: { id: user.id },
           data: { externalId: identity.externalId },
+        });
+      }
+      // ai_generated_code: whoever registered this address never proved it, so their password stops working here
+      if (!user.emailVerifiedAt) {
+        user = await prisma.user.update({
+          where: { id: user.id },
+          data: {
+            emailVerifiedAt: new Date(),
+            passwordHash: await bcrypt.hash(crypto.randomBytes(32).toString('hex'), 10),
+          },
         });
       }
     }
@@ -444,39 +454,22 @@ export class SamlService {
         },
       });
     } else if (!membership.isActive) {
-      membership = await prisma.orgMembership.update({
-        where: { id: membership.id },
-        data: { isActive: true },
-      });
+      // ai_generated_code: signing in must not undo an administrator or SCIM offboarding
+      throw new Error('Your access to this organization has been deactivated. Please contact your administrator.');
     }
 
-    // Issue standard Nxt Work Suite auth tokens
-    const accessToken = TokenService.signAccessToken({
-      userId: user.id,
-      email: user.email,
-    });
-
-    const refreshDetails = TokenService.generateRefreshToken();
-    await prisma.refreshToken.create({
-      data: {
-        tokenHash: refreshDetails.tokenHash,
-        userId: user.id,
-        expiresAt: refreshDetails.expiresAt,
-      },
-    });
-
+    // The controller issues the session after the user's own MFA check
     return {
       user: {
         id: user.id,
         email: user.email,
+        mfaEnabled: user.mfaEnabled,
         displayName: user.displayName,
         timezone: user.timezone,
         orgId: org.id,
         orgName: org.name,
         role: membership.role,
       },
-      accessToken,
-      refreshToken: refreshDetails.rawToken,
     };
   }
 

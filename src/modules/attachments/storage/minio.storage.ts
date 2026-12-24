@@ -125,7 +125,8 @@ export class MinioS3StorageProvider implements StorageProvider {
   public async delete(storageKey: string): Promise<void> {
     const payloadHash = sha256Hex('');
     const { url, headers } = this.signRequest('DELETE', storageKey, payloadHash);
-    await fetch(url, { method: 'DELETE', headers });
+    const res = await fetch(url, { method: 'DELETE', headers });
+    if (!res.ok && res.status !== 404) throw new Error(`MinIO object removal failed (HTTP ${res.status})`);
   }
 
   public async exists(storageKey: string): Promise<boolean> {

@@ -1,3 +1,4 @@
+import { assertSafeExternalUrl, createGuardedHttpsAgent, safeFetch } from '../../common/security/ssrf';
 import crypto from 'crypto';
 import webpush from 'web-push';
 import QRCode from 'qrcode';
@@ -21,6 +22,12 @@ if (env.VAPID_PUBLIC_KEY && env.VAPID_PRIVATE_KEY) {
     env.VAPID_PUBLIC_KEY,
     env.VAPID_PRIVATE_KEY
   );
+}
+
+// ai_generated_code: push endpoints come from the browser, so they get the same address checks as other outbound URLs
+async function sendWebPush(subscription: webpush.PushSubscription, payload: string) {
+  await assertSafeExternalUrl(subscription.endpoint);
+  return webpush.sendNotification(subscription, payload, { agent: createGuardedHttpsAgent(), timeout: 15000 });
 }
 
 function parseUserAgentDetails(ua?: string | null): {
@@ -112,6 +119,7 @@ export class NotificationsService {
     const parsed = parseUserAgentDetails(data.userAgent);
     const deviceName = data.deviceName?.trim() || parsed.deviceName;
 
+    await assertSafeExternalUrl(data.endpoint);
     return prisma.pushSubscription.upsert({
       where: { endpoint: data.endpoint },
       create: {
@@ -220,7 +228,7 @@ export class NotificationsService {
     });
 
     try {
-      await webpush.sendNotification(
+      await sendWebPush(
         {
           endpoint: sub.endpoint,
           keys: { p256dh: sub.p256dh, auth: sub.auth },
@@ -538,7 +546,8 @@ export class NotificationsService {
     pref: any,
     notification: AppNotificationDto,
     urgent: boolean,
-    forceChannels?: NotificationTestChannel[]
+    forceChannels?: NotificationTestChannel[],
+    slackActions?: SendNotificationPayload['slackActions']
   ) {
     const isSingleChannelForce = forceChannels && !forceChannels.includes('ALL');
     const shouldSend = (channel: NotificationTestChannel, enabledFlag?: boolean) =>
@@ -572,7 +581,7 @@ export class NotificationsService {
             if (pref.ntfyTokenEncrypted) {
               headers['Authorization'] = `Bearer ${decryptSensitiveValue(pref.ntfyTokenEncrypted)}`;
             }
-            const res = await fetch(pref.ntfyTopicUrl, {
+            const res = await safeFetch(pref.ntfyTopicUrl, {
               method: 'POST',
               headers,
               body: `${notification.body}\n\nOpen: ${actionLink}`,
@@ -595,11 +604,28 @@ export class NotificationsService {
             return;
           }
           try {
-            const res = await fetch(pref.slackWebhookUrl, {
+            const slackText = `*${notification.title}*\n${notification.body}\n<${actionLink}|Open in Nxt Work Suite>`;
+            const res = await safeFetch(pref.slackWebhookUrl, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
-                text: `*${notification.title}*\n${notification.body}\n<${actionLink}|Open in Nxt Work Suite>`,
+                text: slackText,
+                ...(slackActions?.length
+                  ? {
+                      blocks: [
+                        { type: 'section', text: { type: 'mrkdwn', text: slackText.slice(0, 3000) } },
+                        {
+                          type: 'actions',
+                          elements: slackActions.map((action) => ({
+                            type: 'button',
+                            action_id: action.actionId,
+                            value: action.value,
+                            text: { type: 'plain_text', text: action.label.slice(0, 75) },
+                          })),
+                        },
+                      ],
+                    }
+                  : {}),
               }),
             });
             if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -620,7 +646,7 @@ export class NotificationsService {
             return;
           }
           try {
-            const res = await fetch(pref.discordWebhookUrl, {
+            const res = await safeFetch(pref.discordWebhookUrl, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
@@ -654,7 +680,7 @@ export class NotificationsService {
             return;
           }
           try {
-            const res = await fetch(pref.teamsWebhookUrl, {
+            const res = await safeFetch(pref.teamsWebhookUrl, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
@@ -742,9 +768,9 @@ export class NotificationsService {
             if (pref.webhookSecretEncrypted) {
               const secret = decryptSensitiveValue(pref.webhookSecretEncrypted);
               const sig = crypto.createHmac('sha256', secret).update(payloadJson).digest('hex');
-              headers['X-Nxt Work Suite-Signature'] = `sha256=${sig}`;
+              headers['X-LeadDesk-Signature'] = `sha256=${sig}`;
             }
-            const res = await fetch(pref.webhookUrl, {
+            const res = await safeFetch(pref.webhookUrl, {
               method: 'POST',
               headers,
               body: payloadJson,
@@ -860,7 +886,7 @@ export class NotificationsService {
         await Promise.allSettled(
           subscriptions.map(async (sub) => {
             try {
-              await webpush.sendNotification(
+              await sendWebPush(
                 {
                   endpoint: sub.endpoint,
                   keys: { p256dh: sub.p256dh, auth: sub.auth },
@@ -907,11 +933,11 @@ export class NotificationsService {
 
     // 3. Dispatch Email
     if (emailAllowed && user?.email) {
-      await this.dispatchEmail(userId, user.email, pref, dto);
+      await this.dispatchEmail(userId, user.email, pref, payload.emailBody ? { ...dto, body: payload.emailBody } : dto);
     }
 
     // 4. Dispatch Cross-Device / Team Webhooks (ntfy, Slack, Discord, Teams, Telegram, Custom Webhook)
-    await this.dispatchExternalChannels(userId, pref, dto, !!payload.urgent, force);
+    await this.dispatchExternalChannels(userId, pref, dto, !!payload.urgent, force, payload.slackActions);
 
     return dto;
   }

@@ -1,3 +1,4 @@
+import { safeFetch } from '../../common/security/ssrf';
 import { Integration } from '@prisma/client';
 import { decryptSensitiveValue } from '../../common/crypto';
 import { resolveBitbucketBaseUrl } from '../integrations/integrations.types';
@@ -49,16 +50,10 @@ function buildBitbucketAuth(integration: Integration): {
 }
 
 async function bbFetch(url: string, init: RequestInit = {}): Promise<globalThis.Response> {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 25000);
   try {
-    return await fetch(url, { ...init, signal: controller.signal });
+    return await safeFetch(url, init, { timeoutMs: 25000 });
   } catch (err: any) {
-    const cause = err?.cause;
-    const detail = [cause?.code, cause?.message].filter(Boolean).join(': ') || err?.message || 'network error';
-    throw new Error(`Bitbucket API request failed for ${url} (${detail})`);
-  } finally {
-    clearTimeout(timeout);
+    throw new Error(`Bitbucket API request failed for ${url} (${err?.message || err?.code || 'network error'})`);
   }
 }
 

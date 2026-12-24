@@ -1,4 +1,5 @@
 import { prisma } from '../../common/prisma';
+import { getOrCreateTagIds } from '../../common/tags';
 import { CreateInboxInput, UpdateInboxInput, ConvertInboxInput, BatchCreateInput } from './inbox.types';
 import { InboxItemStatus } from '@prisma/client';
 import { orgFilter } from '../../common/utils/org-scope';
@@ -144,22 +145,8 @@ export class InboxService {
 
         // Attach tags if provided
         if (noteData.tags && noteData.tags.length > 0) {
-          for (const tagName of noteData.tags) {
-            const cleanTag = tagName.trim().toLowerCase();
-            if (!cleanTag) continue;
-
-            const tag = await tx.tag.upsert({
-              where: { name: cleanTag },
-              create: { name: cleanTag },
-              update: {},
-            });
-
-            await tx.noteTag.create({
-              data: {
-                noteId: note.id,
-                tagId: tag.id,
-              },
-            });
+          for (const tagId of await getOrCreateTagIds(tx, effectiveOrgId, noteData.tags)) {
+            await tx.noteTag.create({ data: { noteId: note.id, tagId } });
           }
         }
 
@@ -265,6 +252,7 @@ export class InboxService {
         const decision = await tx.decision.create({
           data: {
             userId,
+            orgId: orgId ?? null,
             title: d.title,
             description: d.description || null,
             decidedAt: d.decidedAt ? new Date(d.decidedAt) : new Date(),
@@ -285,22 +273,8 @@ export class InboxService {
         });
 
         if (n.tags && n.tags.length > 0) {
-          for (const tagName of n.tags) {
-            const cleanTag = tagName.trim().toLowerCase();
-            if (!cleanTag) continue;
-
-            const tag = await tx.tag.upsert({
-              where: { name: cleanTag },
-              create: { name: cleanTag },
-              update: {},
-            });
-
-            await tx.noteTag.create({
-              data: {
-                noteId: note.id,
-                tagId: tag.id,
-              },
-            });
+          for (const tagId of await getOrCreateTagIds(tx, orgId, n.tags)) {
+            await tx.noteTag.create({ data: { noteId: note.id, tagId } });
           }
         }
         createdNotes.push(note);

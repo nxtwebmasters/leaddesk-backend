@@ -12,17 +12,20 @@ export class IntakeTriageService {
       prisma.intakeItem.findMany({
         where: { orgId, id: { not: item.id } },
         select: { id: true, title: true, description: true, externalKey: true },
+        orderBy: { createdAt: 'desc' },
         take: 80,
       }),
       prisma.task.findMany({
-        where: { orgId, status: { notIn: ['COMPLETED', 'CANCELLED'] } },
+        where: { orgId, type: { not: 'PERSONAL' }, status: { notIn: ['COMPLETED', 'CANCELLED'] } },
         select: { id: true, title: true, description: true, externalKey: true },
+        orderBy: { createdAt: 'desc' },
         take: 80,
       }),
       // ai_generated_code: Include linked Jira intake issues in duplicate candidate scoring
       prisma.intakeItem.findMany({
         where: { orgId, id: { not: item.id }, integration: { provider: 'JIRA' } },
         select: { id: true, title: true, description: true, externalKey: true },
+        orderBy: { createdAt: 'desc' },
         take: 80,
       }),
       VectorMemoryService.search(orgId, `${item.title} ${item.description || ''}`, 8, 0.2).catch(() => []),

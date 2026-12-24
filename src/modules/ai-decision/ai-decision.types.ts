@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { currentQuarter } from '../../common/timezone';
 
 export interface VectorSearchResult {
   id: string;
@@ -76,7 +77,7 @@ export const update1on1AgendaSchema = z.object({
 export type Update1on1AgendaInput = z.infer<typeof update1on1AgendaSchema>;
 
 export const generateQbrSchema = z.object({
-  quarter: z.string().trim().default('2026-Q4'),
+  quarter: z.string().trim().default(() => currentQuarter()),
   title: z.string().trim().optional(),
 });
 

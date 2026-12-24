@@ -1,3 +1,4 @@
+import { safeFetch } from '../../common/security/ssrf';
 import crypto from 'crypto';
 import { prisma } from '../../common/prisma';
 import { decryptSensitiveValue } from '../../common/crypto';
@@ -695,7 +696,7 @@ export class GithubWatchdogService {
         const repoUrl = integration.externalOrg && !integration.externalOrg.includes('/')
           ? `${apiBase}/orgs/${encodeURIComponent(integration.externalOrg)}/repos?sort=updated&per_page=8`
           : `${apiBase}/user/repos?sort=updated&per_page=8`;
-        const rRes = await fetch(repoUrl, { headers: ghHeaders });
+        const rRes = await safeFetch(repoUrl, { headers: ghHeaders });
         if (!rRes.ok) {
           throw new Error(`GitHub API error (${rRes.status}) listing repositories`);
         }
@@ -707,7 +708,7 @@ export class GithubWatchdogService {
 
       repositoriesScanned = repos.length;
       for (const fullRepo of repos.slice(0, 10)) {
-        const prRes = await fetch(`${apiBase}/repos/${fullRepo}/pulls?state=open&per_page=20`, {
+        const prRes = await safeFetch(`${apiBase}/repos/${fullRepo}/pulls?state=open&per_page=20`, {
           headers: ghHeaders,
         });
         if (!prRes.ok) continue;
@@ -729,7 +730,7 @@ export class GithubWatchdogService {
         integration.id,
         integration.orgId,
         seenOpen,
-        (tracked) => fetch(`${apiBase}/repos/${tracked.repository}/pulls/${tracked.prNumber}`, { headers: ghHeaders }),
+        (tracked) => safeFetch(`${apiBase}/repos/${tracked.repository}/pulls/${tracked.prNumber}`, { headers: ghHeaders }),
         (tracked, pr) => ({
           eventType: 'pull_request',
           payload: { action: 'synchronize', repository: { full_name: tracked.repository }, pull_request: pr },
@@ -737,7 +738,7 @@ export class GithubWatchdogService {
       );
     } else if (integration.provider === 'GITLAB') {
       const baseUrl = (config.baseApiUrl || 'https://gitlab.com').replace(/\/$/, '');
-      const mrRes = await fetch(`${baseUrl}/api/v4/merge_requests?scope=all&state=opened&per_page=30`, {
+      const mrRes = await safeFetch(`${baseUrl}/api/v4/merge_requests?scope=all&state=opened&per_page=30`, {
         headers: { 'PRIVATE-TOKEN': token },
       });
       if (!mrRes.ok) {
@@ -766,7 +767,7 @@ export class GithubWatchdogService {
         integration.orgId,
         seenOpen,
         (tracked) =>
-          fetch(`${baseUrl}/api/v4/projects/${encodeURIComponent(tracked.repository)}/merge_requests/${tracked.prNumber}`, {
+          safeFetch(`${baseUrl}/api/v4/projects/${encodeURIComponent(tracked.repository)}/merge_requests/${tracked.prNumber}`, {
             headers: { 'PRIVATE-TOKEN': token },
           }),
         (tracked, mr) => ({
@@ -790,7 +791,7 @@ export class GithubWatchdogService {
       }
 
       if (repos.length === 0 && integration.externalOrg && !integration.externalOrg.includes('/')) {
-        const rRes = await fetch(`${apiBase}/repositories/${encodeURIComponent(integration.externalOrg)}?pagelen=10`, {
+        const rRes = await safeFetch(`${apiBase}/repositories/${encodeURIComponent(integration.externalOrg)}?pagelen=10`, {
           headers: bbHeaders,
         });
         if (rRes.ok) {
@@ -801,7 +802,7 @@ export class GithubWatchdogService {
 
       repositoriesScanned = repos.length;
       for (const fullRepo of repos.slice(0, 10)) {
-        const prRes = await fetch(`${apiBase}/repositories/${fullRepo}/pullrequests?state=OPEN&pagelen=20`, {
+        const prRes = await safeFetch(`${apiBase}/repositories/${fullRepo}/pullrequests?state=OPEN&pagelen=20`, {
           headers: bbHeaders,
         });
         if (!prRes.ok) continue;
@@ -821,7 +822,7 @@ export class GithubWatchdogService {
         integration.id,
         integration.orgId,
         seenOpen,
-        (tracked) => fetch(`${apiBase}/repositories/${tracked.repository}/pullrequests/${tracked.prNumber}`, { headers: bbHeaders }),
+        (tracked) => safeFetch(`${apiBase}/repositories/${tracked.repository}/pullrequests/${tracked.prNumber}`, { headers: bbHeaders }),
         (tracked, pr) => ({
           eventType: 'pullrequest:updated',
           payload: { repository: { full_name: tracked.repository }, pullrequest: pr },

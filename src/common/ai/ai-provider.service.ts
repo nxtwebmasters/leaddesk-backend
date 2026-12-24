@@ -1,6 +1,6 @@
 import { prisma } from '../prisma';
 import { encryptSensitiveValue, decryptSensitiveValue } from '../crypto';
-import { assertSafeExternalUrl } from '../security/ssrf';
+import { assertSafeExternalUrl, safeFetch } from '../security/ssrf';
 import { estimateModelCostUsd } from './ai-model-catalog';
 import { AiProviderHttpError, parseRetryAfterMs } from './ai-retry';
 
@@ -486,8 +486,6 @@ export class AiProviderService {
         if (!resolved.baseUrl) {
           throw new Error('Base URL is required for custom OpenAI-compatible provider');
         }
-        // ai_generated_code: Validate custom OpenAI-compatible endpoint against SSRF before outbound request
-        await assertSafeExternalUrl(resolved.baseUrl);
         endpoint = `${resolved.baseUrl.replace(/\/$/, '')}/chat/completions`;
       }
 
@@ -507,7 +505,8 @@ export class AiProviderService {
           : {}),
       };
 
-      const resp = await fetch(endpoint, {
+      // The custom endpoint is user supplied, so it goes through the SSRF guard. The abort signal above ends it on time.
+      const resp = await safeFetch(endpoint, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -515,7 +514,7 @@ export class AiProviderService {
         },
         signal: controller.signal,
         body: JSON.stringify(body),
-      });
+      }, { timeoutMs: timeoutMs + 1000 });
       if (!resp.ok) {
         throw new AiProviderHttpError(provider, resp.status, await resp.text(), parseRetryAfterMs(resp.headers.get('retry-after')));
       }
@@ -772,11 +771,8 @@ export class AiProviderService {
           resolved.provider === 'OPENAI'
             ? 'https://api.openai.com/v1/embeddings'
             : `${resolved.baseUrl!.replace(/\/$/, '')}/embeddings`;
-        if (resolved.provider === 'OPENAI_COMPATIBLE') {
-          await assertSafeExternalUrl(endpoint);
-        }
         const model = 'text-embedding-3-small';
-        const resp = await fetch(endpoint, {
+        const resp = await safeFetch(endpoint, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',

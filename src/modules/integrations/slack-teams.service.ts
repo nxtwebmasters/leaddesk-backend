@@ -1,3 +1,4 @@
+import { safeFetch } from '../../common/security/ssrf';
 import { prisma } from '../../common/prisma';
 import { InboxService } from '../inbox/inbox.service';
 import { MeetingsService } from '../meetings/meetings.service';
@@ -207,7 +208,7 @@ export class SlackTeamsService {
               ],
             };
 
-      const res = await fetch(webhookUrl, {
+      const res = await safeFetch(webhookUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),

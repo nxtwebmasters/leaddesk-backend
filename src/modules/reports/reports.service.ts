@@ -1,4 +1,5 @@
 import { prisma } from '../../common/prisma';
+import { escapeHtml } from '../../common/html';
 import { orgFilter } from '../../common/utils/org-scope';
 import { DoraService } from '../engops/dora.service';
 import {
@@ -64,16 +65,17 @@ export class ReportsService {
           userId,
           ...scoped,
           status: 'COMPLETED',
-          updatedAt: { gte: start, lte: end },
+          completedAt: { gte: start, lte: end },
         },
-        orderBy: { updatedAt: 'desc' },
+        orderBy: { completedAt: 'desc' },
       }),
 
       // 2. Decisions logged in range
       prisma.decision.findMany({
         where: orgId
           ? {
-              meeting: { userId, orgId },
+              orgId,
+              OR: [{ userId }, { meeting: { userId } }],
               decidedAt: { gte: start, lte: end },
             }
           : {
@@ -443,26 +445,14 @@ export class ReportsService {
           ? 'Engineering team weekly status'
           : 'CTO / executive weekly status';
     const body = `${headline}\n${digest.markdown}`.slice(0, 3500);
-    const pref = await prisma.notificationPreference.findUnique({ where: { userId } });
     const { NotificationsService } = await import('../notifications/notifications.service');
     await NotificationsService.sendToUser(userId, {
       title: headline,
       body: body.slice(0, 400),
+      emailBody: body,
       type: 'GENERAL',
-      actionUrl: '/reports',
+      actionUrl: '/reports/weekly',
     });
-    if (pref?.emailEnabled && (pref.emailAddress || true)) {
-      const user = await prisma.user.findUnique({ where: { id: userId }, select: { email: true } });
-      const { EmailService } = await import('../email/email.service');
-      await EmailService.sendNotificationEmail({
-        toEmail: pref.emailAddress || user?.email || '',
-        title: headline,
-        body,
-        type: 'GENERAL',
-        actionUrl: '/reports',
-        userId,
-      }).catch(() => {});
-    }
-    return { published: true, audience, html: `<article><h1>${headline}</h1><pre>${digest.markdown}</pre></article>` };
+    return { published: true, audience, html: `<article><h1>${headline}</h1><pre>${escapeHtml(digest.markdown)}</pre></article>` };
   }
 }

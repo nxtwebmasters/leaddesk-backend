@@ -19,8 +19,6 @@ import {
 } from './pr-review.types';
 import { JobQueueService } from '../../common/queue/job-queue.service';
 
-const ACTIVE_JOBS = new Set<string>();
-
 // A review without these agents is incomplete and cannot be approved unless explicitly accepted.
 const CORE_REVIEW_AGENTS: ReviewAgentName[] = [
   'RequirementsReviewAgent',
@@ -142,7 +140,7 @@ export class PrReviewOrchestratorService {
 
     const session = await this.ensureSession(orgId, prWatch, userId);
 
-    if (ACTIVE_JOBS.has(session.id) || session.status === 'RUNNING' || session.status === 'QUEUED') {
+    if (session.status === 'RUNNING' || session.status === 'QUEUED') {
       return {
         alreadyRunning: true,
         session,
@@ -210,7 +208,6 @@ export class PrReviewOrchestratorService {
       };
     }
 
-    ACTIVE_JOBS.add(session.id);
     await JobQueueService.enqueue({
       orgId,
       type: 'PR_REVIEW_RUN',
@@ -240,9 +237,6 @@ export class PrReviewOrchestratorService {
         })
           .catch((err) => {
             console.error(`[AI PR Review Execution Error] session=${session.id}:`, err);
-          })
-          .finally(() => {
-            ACTIVE_JOBS.delete(session.id);
           });
       });
     });
@@ -580,7 +574,6 @@ export class PrReviewOrchestratorService {
         integration,
         context,
         generatedScenarios,
-        enableSandboxTests: policy.enableSandboxTests,
       });
 
       // Stage 5: Findings Consolidation & Proposed Comments
@@ -1611,21 +1604,23 @@ export class PrReviewOrchestratorService {
       include: { integration: true },
     });
     if (!prWatch) throw new Error('Pull Request not found for queued review');
-    try {
-      await this.executeIteration({
-        orgId: payload.orgId,
-        sessionId: payload.sessionId,
-        iterationId: payload.iterationId,
-        iterationNumber: payload.iterationNumber,
-        integration: prWatch.integration,
-        prWatch,
-        explicitJiraKeys: payload.explicitJiraKeys || [],
-        reviewDepthOverride: payload.reviewDepthOverride,
-        actorId: payload.actorId,
-      });
-    } finally {
-      ACTIVE_JOBS.delete(payload.sessionId);
-    }
+    const iteration = await prisma.aiPrReviewIteration.findUnique({
+      where: { id: payload.iterationId },
+      select: { status: true },
+    });
+    // Already finished or reported as interrupted, so a repeated job has nothing to do
+    if (!iteration || !['QUEUED', 'RUNNING'].includes(iteration.status)) return;
+    await this.executeIteration({
+      orgId: payload.orgId,
+      sessionId: payload.sessionId,
+      iterationId: payload.iterationId,
+      iterationNumber: payload.iterationNumber,
+      integration: prWatch.integration,
+      prWatch,
+      explicitJiraKeys: payload.explicitJiraKeys || [],
+      reviewDepthOverride: payload.reviewDepthOverride,
+      actorId: payload.actorId,
+    });
   }
 
   public static async recoverInterruptedReviews() {
@@ -1638,7 +1633,12 @@ export class PrReviewOrchestratorService {
     });
 
     for (const iter of staleIterations) {
-      if (ACTIVE_JOBS.has(iter.sessionId)) continue;
+      // The job record shows whether any server is still working on it
+      const job = await prisma.backgroundJob.findUnique({
+        where: { idempotencyKey: `pr_review_run:${iter.id}` },
+        select: { status: true },
+      });
+      if (job && ['PENDING', 'RUNNING'].includes(job.status)) continue;
       await prisma.$transaction([
         prisma.aiPrReviewIteration.update({
           where: { id: iter.id },

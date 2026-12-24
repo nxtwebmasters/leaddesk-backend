@@ -1,25 +1,16 @@
 // ai_generated_code: Verify Slack/Teams interactive callbacks and map them onto Lead briefing actions
 import { prisma } from '../../common/prisma';
-import { decryptSensitiveValue } from '../../common/crypto';
+import { revealSensitiveValue } from '../../common/crypto';
 import { IntegrationsService } from './integrations.service';
 import { LeadBriefingService } from '../lead-automation/lead-briefing.service';
 import { safeFetch } from '../../common/security/ssrf';
-
-function revealSecret(raw?: string | null): string | null {
-  if (!raw) return null;
-  try {
-    return decryptSensitiveValue(raw);
-  } catch {
-    return raw;
-  }
-}
 
 async function matchIntegration(provider: 'SLACK' | 'TEAMS', headers: any, rawBody: string | Buffer) {
   const integrations = await prisma.integration.findMany({
     where: { provider, isEnabled: true },
   });
   for (const integration of integrations) {
-    const secret = revealSecret(integration.webhookSecret);
+    const secret = revealSensitiveValue(integration.webhookSecret);
     try {
       IntegrationsService.verifyInboundWebhookAuth(provider, secret, headers, rawBody);
       return integration;
@@ -61,7 +52,7 @@ export class InteractiveActionsService {
       integration.orgId,
       payload?.user?.id,
       payload?.user?.email,
-      revealSecret(integration.apiKey)
+      revealSensitiveValue(integration.apiKey)
     );
     if (!userId) throw new Error('Unable to resolve Slack actor');
     return LeadBriefingService.handleInteractiveAction({
@@ -74,9 +65,8 @@ export class InteractiveActionsService {
 
   public static async handleTeams(headers: any, rawBody: string | Buffer, body: any) {
     const integration = await matchIntegration('TEAMS', headers, rawBody);
-    const userId =
-      body?.userId ||
-      (await resolveActor(integration.orgId, undefined, body?.email || body?.from?.email, null));
+    // ai_generated_code: the actor is resolved by email inside the organization, never from a user ID in the payload
+    const userId = await resolveActor(integration.orgId, undefined, body?.email || body?.from?.email, null);
     if (!userId) throw new Error('Unable to resolve Teams actor');
     return LeadBriefingService.handleInteractiveAction({
       userId,

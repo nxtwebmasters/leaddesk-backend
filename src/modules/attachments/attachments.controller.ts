@@ -2,7 +2,7 @@ import { Request, Response } from 'express';
 import { sendSuccess, sendError } from '../../common/response';
 import { AttachmentsService } from './attachments.service';
 import { AttachmentQuerySchema, UploadAttachmentBodySchema } from './attachments.types';
-import { TokenService } from '../auth/token.service';
+import { sendFile } from '../../common/utils/file-response';
 import { requireVerifiedOrgIdOrSend } from '../../common/utils/org-scope';
 
 export class AttachmentsController {
@@ -65,67 +65,25 @@ export class AttachmentsController {
     }
   }
 
-  public static async download(req: Request, res: Response) {
-    try {
-      let userId: string | null = req.user ? req.user.userId : null;
-
-      if (!userId && req.query['token']) {
-        const payload = TokenService.verifyAccessToken(String(req.query['token']));
-        if (payload) {
-          userId = payload.userId;
-        }
-      }
-
-      if (!userId) {
-        return res.status(401).send('Unauthorized');
-      }
-
-      const { stream, fileName, mimeType, sizeBytes } = await AttachmentsService.getAttachmentStream(
-        userId,
-        req.params.id,
-        req.orgId
-      );
-
-      res.setHeader('Content-Type', mimeType || 'application/octet-stream');
-      res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(fileName)}"`);
-      res.setHeader('Content-Length', sizeBytes.toString());
-
-      return stream.pipe(res);
-    } catch (error: any) {
-      console.error('Error streaming download:', error);
-      return res.status(404).send(error.message || 'File not found');
-    }
+  public static download(req: Request, res: Response) {
+    return AttachmentsController.stream(req, res, false);
   }
 
-  public static async view(req: Request, res: Response) {
+  public static view(req: Request, res: Response) {
+    return AttachmentsController.stream(req, res, true);
+  }
+
+  private static async stream(req: Request, res: Response, inline: boolean) {
+    const userId = AttachmentsService.verifyLink(req.params.id, String(req.query['link'] || ''));
+    if (!userId) {
+      return res.status(401).send('This link has expired. Open the file again from Nxt Work Suite.');
+    }
     try {
-      let userId: string | null = req.user ? req.user.userId : null;
-
-      if (!userId && req.query['token']) {
-        const payload = TokenService.verifyAccessToken(String(req.query['token']));
-        if (payload) {
-          userId = payload.userId;
-        }
-      }
-
-      if (!userId) {
-        return res.status(401).send('Unauthorized');
-      }
-
-      const { stream, fileName, mimeType, sizeBytes } = await AttachmentsService.getAttachmentStream(
-        userId,
-        req.params.id,
-        req.orgId
-      );
-
-      res.setHeader('Content-Type', mimeType || 'application/octet-stream');
-      res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(fileName)}"`);
-      res.setHeader('Content-Length', sizeBytes.toString());
-
-      return stream.pipe(res);
+      const file = await AttachmentsService.getAttachmentStream(userId, req.params.id);
+      return sendFile(res, file, inline);
     } catch (error: any) {
-      console.error('Error streaming preview:', error);
-      return res.status(404).send(error.message || 'File not found');
+      console.error('Error sending attachment:', error.message);
+      return res.status(404).send('File not found');
     }
   }
 

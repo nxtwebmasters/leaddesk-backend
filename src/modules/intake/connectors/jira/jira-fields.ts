@@ -178,6 +178,8 @@ export function buildFieldValue(
     case 'component':
     case 'version': {
       const values = list().map((v) => byIdOrName(desc, v));
+      // A single version picker takes one value, not a list
+      if (desc.kind === 'version' && !desc.multiple) return values[0];
       return values.length ? values : undefined;
     }
     case 'priority':

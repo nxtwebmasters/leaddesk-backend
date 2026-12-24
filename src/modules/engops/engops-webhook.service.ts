@@ -1,49 +1,48 @@
 // ai_generated_code: Ingest CI/CD deployment and incident-manager webhooks into DORA telemetry
 import { prisma } from '../../common/prisma';
 import { DoraService } from './dora.service';
+import { parseDeployment } from './deployment-events';
 
 export class EngOpsWebhookService {
+  // Returns { ignored: true } for events that are not a finished deployment
   public static async ingestDeployment(orgId: string, provider: string, payload: any) {
-    const parsed = this.parseDeployment(provider, payload);
-    let leadTimeMinutes = parsed.leadTimeMinutes;
-    let pullRequestWatchId: string | null = null;
+    const parsed = parseDeployment(provider, payload || {});
+    if (!parsed) return { ignored: true, reason: 'Not a finished deployment event' };
 
-    if (parsed.commitSha || parsed.prNumber) {
+    if (parsed.externalId) {
+      const repeated = await prisma.deployment.findFirst({
+        where: { orgId, metadata: { path: ['externalId'], equals: parsed.externalId } },
+      });
+      if (repeated) return repeated;
+    }
+
+    // Lead time is known only when the deployment names its pull request
+    let pullRequestWatchId: string | null = null;
+    let leadTimeMinutes: number | null = null;
+    if (parsed.repository && parsed.prNumber) {
       const pr = await prisma.pullRequestWatch.findFirst({
-        where: {
-          orgId,
-          ...(parsed.repository ? { repository: parsed.repository } : {}),
-          ...(parsed.prNumber ? { prNumber: parsed.prNumber } : {}),
-        },
-        orderBy: { updatedAt: 'desc' },
+        where: { orgId, repository: { equals: parsed.repository, mode: 'insensitive' }, prNumber: parsed.prNumber },
       });
       if (pr) {
         pullRequestWatchId = pr.id;
-        const start = pr.openedAt || pr.createdAt;
-        if (start) {
-          leadTimeMinutes = Math.max(0, Math.round((Date.now() - new Date(start).getTime()) / 60000));
-        }
+        leadTimeMinutes = Math.max(0, Math.round((Date.now() - pr.openedAt.getTime()) / 60000));
       }
     }
 
-    return DoraService.recordDeployment(orgId, {
+    const deployment = await DoraService.recordDeployment(orgId, {
       serviceName: parsed.serviceName,
       version: parsed.version,
-      environment: parsed.environment as 'PRODUCTION' | 'STAGING' | 'CANARY',
-      status: parsed.status as 'SUCCESS' | 'FAILED' | 'ROLLED_BACK',
+      environment: parsed.environment,
+      status: parsed.status,
       commitSha: parsed.commitSha,
       commitMessage: parsed.commitMessage,
       leadTimeMinutes,
-      deployedBy: parsed.deployedBy || provider,
+      deployedBy: parsed.deployedBy,
       workspaceId: null,
-    }).then(async (dep) => {
-      if (pullRequestWatchId) {
-        await prisma.deployment.update({
-          where: { id: dep.id },
-          data: { pullRequestWatchId },
-        }).catch(() => {});
-      }
-      return dep;
+    });
+    return prisma.deployment.update({
+      where: { id: deployment.id },
+      data: { pullRequestWatchId, metadata: parsed.externalId ? { externalId: parsed.externalId } : undefined },
     });
   }
 
@@ -51,9 +50,17 @@ export class EngOpsWebhookService {
     const parsed = this.parseIncident(provider, payload);
     if (parsed.externalId) {
       const existing = await prisma.incident.findFirst({
-        where: { orgId, title: parsed.title, serviceName: parsed.serviceName, status: { not: 'RESOLVED' } },
+        where: {
+          orgId,
+          title: parsed.title,
+          serviceName: parsed.serviceName,
+          OR: [{ status: { not: 'RESOLVED' } }, { startedAt: parsed.startedAt }],
+        },
+        orderBy: { startedAt: 'desc' },
       });
-      if (existing && parsed.status === 'RESOLVED') {
+      // Later events about the same incident update it instead of adding another one
+      if (existing && (existing.status === 'RESOLVED' || parsed.status !== 'RESOLVED')) return existing;
+      if (existing) {
         const resolvedAt = parsed.resolvedAt || new Date();
         const recoveryTimeMinutes = Math.max(
           0,
@@ -76,56 +83,6 @@ export class EngOpsWebhookService {
       resolvedAt: parsed.resolvedAt ? parsed.resolvedAt.toISOString() : null,
       isChangeFailure: parsed.isChangeFailure,
     });
-  }
-
-  private static parseDeployment(provider: string, payload: any) {
-    const p = String(provider || '').toUpperCase();
-    if (p === 'GITHUB') {
-      const dep = payload.deployment || payload.workflow_run || payload;
-      return {
-        serviceName: dep.environment || payload.repository?.name || 'github-actions',
-        version: dep.sha || payload.after || dep.head_sha || 'unknown',
-        environment: (String(dep.environment || 'PRODUCTION').toUpperCase().includes('PROD') ? 'PRODUCTION' : 'STAGING') as 'PRODUCTION' | 'STAGING',
-        status: (['failure', 'FAILED', 'error'].includes(String(payload.deployment_status?.state || dep.conclusion || payload.status))
-          ? 'FAILED'
-          : 'SUCCESS') as 'FAILED' | 'SUCCESS',
-        commitSha: dep.sha || payload.after || dep.head_sha || null,
-        commitMessage: payload.head_commit?.message || dep.display_title || null,
-        repository: payload.repository?.full_name || null,
-        prNumber: payload.pull_request?.number || null,
-        deployedBy: payload.sender?.login || 'GitHub',
-        leadTimeMinutes: null as number | null,
-      };
-    }
-    if (p === 'GITLAB') {
-      const attrs = payload.object_attributes || payload;
-      return {
-        serviceName: payload.project?.name || 'gitlab-ci',
-        version: attrs.sha || 'unknown',
-        environment: (String(attrs.environment || payload.environment || 'PRODUCTION').toUpperCase().includes('PROD')
-          ? 'PRODUCTION'
-          : 'STAGING') as 'PRODUCTION' | 'STAGING',
-        status: (attrs.status === 'failed' ? 'FAILED' : 'SUCCESS') as 'FAILED' | 'SUCCESS',
-        commitSha: attrs.sha || null,
-        commitMessage: attrs.name || null,
-        repository: payload.project?.path_with_namespace || null,
-        prNumber: null,
-        deployedBy: payload.user?.username || 'GitLab',
-        leadTimeMinutes: attrs.duration ? Math.round(Number(attrs.duration) / 60) : null,
-      };
-    }
-    return {
-      serviceName: payload.serviceName || payload.repository || 'bitbucket-pipelines',
-      version: payload.commitSha || payload.commit_status?.commit?.hash || 'unknown',
-      environment: 'PRODUCTION' as const,
-      status: (['FAILED', 'STOPPED'].includes(String(payload.state || payload.status).toUpperCase()) ? 'FAILED' : 'SUCCESS') as 'FAILED' | 'SUCCESS',
-      commitSha: payload.commitSha || payload.commit_status?.commit?.hash || null,
-      commitMessage: payload.commitMessage || null,
-      repository: payload.repository?.full_name || payload.repository || null,
-      prNumber: payload.pullrequest?.id || null,
-      deployedBy: 'Bitbucket',
-      leadTimeMinutes: null as number | null,
-    };
   }
 
   private static parseIncident(provider: string, payload: any) {

@@ -93,7 +93,8 @@ async function downloadAndStore(
     headers = {};
   }
 
-  const res = await connectorFetch(parsed.toString(), { headers, redirect: 'manual' }, 30_000);
+  // Jira Cloud and GitHub redirect to a file server; safeFetch checks each hop and drops the credentials
+  const res = await connectorFetch(parsed.toString(), { headers }, 30_000);
   if (!res.ok) throw new Error(`Failed to fetch attachment from source (HTTP ${res.status})`);
 
   const buf = Buffer.from(await res.arrayBuffer());

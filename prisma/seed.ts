@@ -10,9 +10,19 @@ dotenv.config();
 
 const prisma = new PrismaClient();
 
+const DEV_DEFAULT_PASSWORD = 'ChangeMeImmediately123!';
+
+// ai_generated_code: production must never create an account with the publicly known default password
+function resolveSeedPassword(variable: string): string {
+  const value = process.env[variable];
+  if (process.env.NODE_ENV === 'production' && (!value || value === DEV_DEFAULT_PASSWORD)) {
+    throw new Error(`${variable} must be set to a unique value before the first production start.`);
+  }
+  return value || DEV_DEFAULT_PASSWORD;
+}
+
 async function main() {
   const email = (process.env.INITIAL_OWNER_EMAIL || 'lead@example.com').toLowerCase().trim();
-  const password = process.env.INITIAL_OWNER_PASSWORD || 'ChangeMeImmediately123!';
   const displayName = process.env.INITIAL_OWNER_NAME || 'Team Lead';
   const timezone = process.env.INITIAL_OWNER_TIMEZONE || 'Asia/Karachi';
 
@@ -27,7 +37,7 @@ async function main() {
   } else {
     console.log(`✨ Creating initial owner account...`);
     const salt = await bcrypt.genSalt(10);
-    const passwordHash = await bcrypt.hash(password, salt);
+    const passwordHash = await bcrypt.hash(resolveSeedPassword('INITIAL_OWNER_PASSWORD'), salt);
 
     await prisma.user.create({
       data: {
@@ -35,13 +45,13 @@ async function main() {
         passwordHash,
         displayName,
         timezone,
+        emailVerifiedAt: new Date(),
       },
     });
     console.log(`✅ Seed completed successfully for owner: ${email}`);
   }
 
   const superAdminEmail = (process.env.INITIAL_SUPER_ADMIN_EMAIL || 'platform@example.com').toLowerCase().trim();
-  const superAdminPassword = process.env.INITIAL_SUPER_ADMIN_PASSWORD || 'ChangeMeImmediately123!';
   const superAdminName = process.env.INITIAL_SUPER_ADMIN_NAME || 'Platform Super Admin';
 
   if (superAdminEmail === email) {
@@ -58,7 +68,7 @@ async function main() {
       console.log(`ℹ️  Super admin ${superAdminEmail} already exists. Skipping seed creation.`);
     } else {
       const salt = await bcrypt.genSalt(10);
-      const passwordHash = await bcrypt.hash(superAdminPassword, salt);
+      const passwordHash = await bcrypt.hash(resolveSeedPassword('INITIAL_SUPER_ADMIN_PASSWORD'), salt);
       await prisma.user.create({
         data: {
           email: superAdminEmail,
@@ -66,6 +76,7 @@ async function main() {
           displayName: superAdminName,
           timezone,
           platformRole: 'SUPER_ADMIN',
+          emailVerifiedAt: new Date(),
         },
       });
       console.log(`✅ Seed completed successfully for super admin: ${superAdminEmail}`);

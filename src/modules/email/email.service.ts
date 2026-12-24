@@ -761,6 +761,36 @@ export class EmailService {
     });
   }
 
+  // ai_generated_code: email address confirmation for a new account
+  public static async sendEmailVerificationEmail(params: {
+    toEmail: string;
+    displayName: string;
+    token: string;
+    userId: string;
+    orgId?: string | null;
+  }): Promise<EmailSendResult> {
+    const verifyUrl = `${getAppBaseUrl()}/login?verify=${encodeURIComponent(params.token)}`;
+    return this.sendEmail({
+      to: params.toEmail,
+      subject: '[Nxt Work Suite] Confirm your email address',
+      textBody: `Hi ${params.displayName}, open this link within 24 hours and sign in to confirm your Nxt Work Suite account: ${verifyUrl}`,
+      htmlBody: renderBrandedEmail({
+        badge: 'Account Confirmation',
+        heading: 'Confirm Your Email Address',
+        bodyHtml: `
+          <p style="margin:0 0 12px;">Hi ${escapeHtml(params.displayName)}, an account was created for <strong>${escapeHtml(params.toEmail)}</strong>.</p>
+          <p style="margin:0;">Open the link and sign in with your password to confirm it. The link expires in <strong>24 hours</strong>.</p>
+        `,
+        ctaLabel: 'Confirm Email',
+        ctaUrl: verifyUrl,
+        footerNote: 'If you did not create this account, ignore this email. The account cannot be used until it is confirmed.',
+      }),
+      orgId: params.orgId || null,
+      userId: params.userId,
+      templateType: 'EMAIL_VERIFICATION',
+    });
+  }
+
   public static async sendSecurityAlertEmail(params: {
     toEmail: string;
     displayName: string;

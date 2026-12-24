@@ -1,5 +1,5 @@
 import { Request, Response } from 'express';
-import { OrganizationsService } from './organizations.service';
+import { OrganizationsService, OrgActor } from './organizations.service';
 import {
   CreateOrgSchema,
   UpdateOrgSchema,
@@ -16,6 +16,16 @@ import { EmailService } from '../email/email.service';
 import { TestOrgEmailSchema, UpdateOrgEmailConfigSchema } from '../email/email.types';
 import { sendSuccess, sendError } from '../../common/response';
 import { AuditService } from '../compliance/audit.service';
+
+function getActor(req: Request): OrgActor {
+  return { userId: req.user!.userId, role: req.orgRole!, permissions: req.effectivePermissions ?? new Set<string>() };
+}
+
+function sendOrgError(res: Response, error: any, fallback: string, status: number, code: string) {
+  if (error.statusCode === 403) return sendError(res, 'FORBIDDEN', error.message, 403);
+  if (error.statusCode === 404) return sendError(res, 'NOT_FOUND', error.message, 404);
+  return sendError(res, code, error.message || fallback, status);
+}
 
 export class OrganizationsController {
   static async createOrganization(req: Request, res: Response) {
@@ -48,7 +58,11 @@ export class OrganizationsController {
   static async getOrganizationDetails(req: Request, res: Response) {
     try {
       const orgId = req.params.id;
-      const org = await OrganizationsService.getOrganizationDetails(orgId);
+      // ai_generated_code: pending invitations are only listed for people who can manage them
+      const canManageInvites =
+        req.orgRole === 'OWNER' ||
+        Boolean(req.effectivePermissions?.has('rbac:manage') || req.effectivePermissions?.has('org:settings'));
+      const org = await OrganizationsService.getOrganizationDetails(orgId, canManageInvites);
       return sendSuccess(res, { organization: org });
     } catch (error: any) {
       console.error('getOrganizationDetails error:', error);
@@ -84,7 +98,7 @@ export class OrganizationsController {
       return sendSuccess(res, { workspace }, undefined, 201);
     } catch (error: any) {
       console.error('createWorkspace error:', error);
-      return sendError(res, 'INTERNAL_ERROR', error.message || 'Failed to create workspace', 500);
+      return sendOrgError(res, error, 'Failed to create workspace', 500, 'INTERNAL_ERROR');
     }
   }
 
@@ -100,7 +114,7 @@ export class OrganizationsController {
       return sendSuccess(res, { team }, undefined, 201);
     } catch (error: any) {
       console.error('createTeam error:', error);
-      return sendError(res, 'INTERNAL_ERROR', error.message || 'Failed to create team', 500);
+      return sendOrgError(res, error, 'Failed to create team', 500, 'INTERNAL_ERROR');
     }
   }
 
@@ -112,15 +126,14 @@ export class OrganizationsController {
       }
 
       const orgId = req.params.id;
-      const invitedById = (req as any).user.userId;
-      const invitation = await OrganizationsService.inviteMember(orgId, invitedById, parsed.data);
+      const invitation = await OrganizationsService.inviteMember(orgId, getActor(req), parsed.data);
       return sendSuccess(res, { invitation }, undefined, 201);
     } catch (error: any) {
       console.error('inviteMember error:', error);
       if (error.message.includes('already a member')) {
         return sendError(res, 'CONFLICT', error.message, 409);
       }
-      return sendError(res, 'INTERNAL_ERROR', error.message || 'Failed to send invitation', 500);
+      return sendOrgError(res, error, 'Failed to send invitation', 500, 'INTERNAL_ERROR');
     }
   }
 
@@ -148,13 +161,11 @@ export class OrganizationsController {
       }
 
       const { id: orgId, memberId } = req.params;
-      const actorRole = req.orgRole!;
-      const updated = await OrganizationsService.updateMember(orgId, memberId, actorRole, parsed.data);
+      const updated = await OrganizationsService.updateMember(orgId, memberId, getActor(req), parsed.data);
       return sendSuccess(res, { member: updated });
     } catch (error: any) {
       console.error('updateMember error:', error);
-      const status = error.message?.includes('Only an Organization Owner') ? 403 : 400;
-      return sendError(res, 'BAD_REQUEST', error.message || 'Failed to update member', status);
+      return sendOrgError(res, error, 'Failed to update member', 400, 'BAD_REQUEST');
     }
   }
 
@@ -183,13 +194,14 @@ export class OrganizationsController {
 
       const updated = await OrganizationsService.updateRolePolicy(
         req.params.id,
+        getActor(req),
         roleParsed.data,
         parsed.data
       );
       return sendSuccess(res, { rolePolicy: updated });
     } catch (error: any) {
       console.error('updateRolePolicy error:', error);
-      return sendError(res, 'BAD_REQUEST', error.message || 'Failed to update role policy', 400);
+      return sendOrgError(res, error, 'Failed to update role policy', 400, 'BAD_REQUEST');
     }
   }
 
@@ -200,22 +212,22 @@ export class OrganizationsController {
         return sendError(res, 'VALIDATION_ERROR', 'Invalid role specified', 400);
       }
 
-      const reset = await OrganizationsService.resetRolePolicy(req.params.id, roleParsed.data);
+      const reset = await OrganizationsService.resetRolePolicy(req.params.id, getActor(req), roleParsed.data);
       return sendSuccess(res, { rolePolicy: reset });
     } catch (error: any) {
       console.error('resetRolePolicy error:', error);
-      return sendError(res, 'BAD_REQUEST', error.message || 'Failed to reset role policy', 400);
+      return sendOrgError(res, error, 'Failed to reset role policy', 400, 'BAD_REQUEST');
     }
   }
 
   static async removeMember(req: Request, res: Response) {
     try {
       const { id: orgId, memberId } = req.params;
-      await OrganizationsService.removeMember(orgId, memberId);
+      await OrganizationsService.removeMember(orgId, getActor(req), memberId);
       return sendSuccess(res, { message: 'Member removed successfully' });
     } catch (error: any) {
       console.error('removeMember error:', error);
-      return sendError(res, 'BAD_REQUEST', error.message || 'Failed to remove member', 400);
+      return sendOrgError(res, error, 'Failed to remove member', 400, 'BAD_REQUEST');
     }
   }
 
@@ -270,7 +282,10 @@ export class OrganizationsController {
   // ai_generated_code: Verify published DNS TXT record and mark organization domain as verified
   static async verifyDomainDns(req: Request, res: Response) {
     try {
-      const result = await OrganizationsService.verifyDomainDns(req.params.id);
+      const result = await OrganizationsService.verifyDomainDns(
+        req.params.id,
+        typeof req.body?.domain === 'string' ? req.body.domain : undefined
+      );
       return sendSuccess(res, result);
     } catch (error: any) {
       return sendError(res, 'BAD_REQUEST', error.message || 'Domain verification failed', 400);
@@ -310,15 +325,10 @@ export class OrganizationsController {
 
   static async resendInvitation(req: Request, res: Response) {
     try {
-      const actorId = (req as any).user.userId;
-      const invitation = await OrganizationsService.resendInvitation(
-        req.params.id,
-        req.params.inviteId,
-        actorId
-      );
+      const invitation = await OrganizationsService.resendInvitation(req.params.id, req.params.inviteId, getActor(req));
       return sendSuccess(res, { invitation });
     } catch (error: any) {
-      return sendError(res, 'BAD_REQUEST', error.message || 'Failed to resend invitation', 400);
+      return sendOrgError(res, error, 'Failed to resend invitation', 400, 'BAD_REQUEST');
     }
   }
 

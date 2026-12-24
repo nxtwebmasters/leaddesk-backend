@@ -42,10 +42,13 @@ function withUpdatedSince(jql: string, since: Date | null): string {
   if (!since) return jql;
   const m = /\border\s+by\b/i.exec(jql);
   const where = (m ? jql.slice(0, m.index) : jql).trim();
-  const order = m ? jql.slice(m.index) : 'ORDER BY updated DESC';
-  const stamp = since.toISOString().slice(0, 16).replace('T', ' ');
-  return `${where ? `(${where}) AND ` : ''}updated >= "${stamp}" ${order}`;
+  // Jira reads dates in the time zone of the API user, so ask for "the last n minutes" instead
+  const minutes = Math.max(1, Math.ceil((Date.now() - since.getTime()) / 60_000));
+  // Oldest first, so a very large backlog continues at the right place on the next sync
+  return `${where ? `(${where}) AND ` : ''}updated >= "-${minutes}m" ORDER BY updated ASC`;
 }
+
+const MAX_PAGES = 10;
 
 const SEARCH_FIELDS = 'summary,description,status,priority,reporter,issuetype,labels,created,updated,attachment';
 
@@ -59,18 +62,26 @@ export const jiraSourceConnector: SourceConnector = {
     const query = `jql=${encodeURIComponent(jql)}&maxResults=50&fields=${SEARCH_FIELDS}`;
 
     // Cloud has the newer search/jql endpoint; Data Center only has the classic search
-    let res =
-      jira.flavor === 'CLOUD'
-        ? await jira.fetch(jira.api(`/search/jql?${query}`), { headers })
-        : await jira.fetch(jira.api(`/search?${query}`), { headers });
-    if (jira.flavor === 'CLOUD' && (res.status === 404 || res.status === 410)) {
-      res = await jira.fetch(jira.api(`/search?${query}`), { headers });
+    let path = jira.flavor === 'CLOUD' ? '/search/jql' : '/search';
+    const issues: any[] = [];
+    let next = '';
+    for (let page = 0; page < MAX_PAGES; page++) {
+      let res = await jira.fetch(jira.api(`${path}?${query}${next}`), { headers });
+      if (path === '/search/jql' && (res.status === 404 || res.status === 410)) {
+        path = '/search';
+        res = await jira.fetch(jira.api(`${path}?${query}${next}`), { headers });
+      }
+      if (!res.ok) throw await jiraError(res, 'issue search');
+      const json: any = await res.json();
+      const rows: any[] = Array.isArray(json.issues) ? json.issues : [];
+      issues.push(...rows);
+      // The first import takes the newest 50; later syncs need every change since the last one
+      if (!since || !rows.length) break;
+      if (json.nextPageToken) next = `&nextPageToken=${encodeURIComponent(json.nextPageToken)}`;
+      else if (Number(json.total) > issues.length) next = `&startAt=${issues.length}`;
+      else break;
     }
-    if (!res.ok) throw await jiraError(res, 'issue search');
-    const json: any = await res.json();
-    return (Array.isArray(json.issues) ? json.issues : [])
-      .map((i: any) => mapJiraIssueToItem(i, baseUrl))
-      .filter(Boolean) as NormalizedIntakeItem[];
+    return issues.map((i) => mapJiraIssueToItem(i, baseUrl)).filter(Boolean) as NormalizedIntakeItem[];
   },
 
   parseWebhook(ctx, payload) {

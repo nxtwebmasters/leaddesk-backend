@@ -1,5 +1,7 @@
 import { prisma } from '../../common/prisma';
 import { AuditService } from './audit.service';
+import { MeetingsService } from '../meetings/meetings.service';
+import { AttachmentsService } from '../attachments/attachments.service';
 import {
   UpsertRetentionPolicyInput,
   ToggleLegalHoldInput,
@@ -123,6 +125,7 @@ export class RetentionService {
           orgId,
           entityType: input.entityType,
           retentionDays: 365,
+          isActive: false, // releasing the hold must not start deletions nobody configured
           legalHold: input.legalHold,
         },
       });
@@ -209,10 +212,7 @@ export class RetentionService {
     if (entityType === 'AUDIT_LOGS') {
       const where = { orgId, createdAt: { lt: cutoffDate }, archivedAt: null as Date | null };
       if (dryRun) return prisma.auditLog.count({ where: isDelete ? { orgId, createdAt: { lt: cutoffDate } } : where });
-      if (isDelete) {
-        const deleted = await prisma.auditLog.deleteMany({ where: { orgId, createdAt: { lt: cutoffDate } } });
-        return deleted.count;
-      }
+      if (isDelete) return AuditService.purgeBefore(orgId, cutoffDate);
       const archived = await prisma.auditLog.updateMany({ where, data: { archivedAt: new Date() } });
       return archived.count;
     }
@@ -241,7 +241,7 @@ export class RetentionService {
       if (isDelete) {
         const where = { orgId, updatedAt: { lt: cutoffDate }, status: { in: ['COMPLETED', 'CANCELLED'] as Array<'COMPLETED' | 'CANCELLED'> } };
         if (dryRun) return prisma.task.count({ where });
-        const deleted = await prisma.task.deleteMany({ where });
+        const deleted = await AttachmentsService.withFileCleanup({ task: where }, () => prisma.task.deleteMany({ where }));
         return deleted.count;
       }
       const where = { orgId, updatedAt: { lt: cutoffDate }, archivedAt: null as Date | null, status: { in: ['COMPLETED', 'CANCELLED'] as Array<'COMPLETED' | 'CANCELLED'> } };
@@ -254,7 +254,9 @@ export class RetentionService {
       if (isDelete) {
         const where = { orgId, startedAt: { lt: cutoffDate }, status: { in: ['COMPLETED', 'CANCELLED'] as Array<'COMPLETED' | 'CANCELLED'> } };
         if (dryRun) return prisma.meeting.count({ where });
-        const deleted = await prisma.meeting.deleteMany({ where });
+        const expired = await prisma.meeting.findMany({ where, select: { id: true } });
+        await MeetingsService.removeMemory(expired.map((m) => m.id));
+        const deleted = await AttachmentsService.withFileCleanup({ meeting: where }, () => prisma.meeting.deleteMany({ where }));
         return deleted.count;
       }
       const where = {

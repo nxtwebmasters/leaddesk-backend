@@ -50,11 +50,33 @@ export function decryptSensitiveValue(payload: string): string {
   throw new Error('Malformed encrypted secret payload');
 }
 
-// ai_generated_code: Check whether an encrypted payload still uses legacy unversioned format and re-encrypt it
-export function reencryptIfLegacy(payload: string): { updated: boolean; value: string } {
-  if (payload.startsWith('v1:')) {
-    return { updated: false, value: payload };
+// ai_generated_code: Read a stored secret that may still be plaintext because it was saved before encryption was added
+export function revealSensitiveValue(raw?: string | null): string | null {
+  if (!raw) return null;
+  if (!raw.startsWith('v1:') && raw.split(':').length !== 3) return raw;
+  try {
+    return decryptSensitiveValue(raw);
+  } catch {
+    return raw;
   }
-  const plain = decryptSensitiveValue(payload);
-  return { updated: true, value: encryptSensitiveValue(plain) };
+}
+
+// ai_generated_code: Move a stored secret to the current key. Returns null when it already uses that key, and throws when no key fits.
+export function reencryptWithCurrentKey(payload: string, previousKeys: string[]): string | null {
+  const parts = payload.split(':');
+  const versioned = parts.length === 4 && parts[0] === 'v1';
+  if (!versioned && parts.length !== 3) throw new Error('Malformed encrypted secret payload');
+  const [ivB64, tagB64, dataB64] = versioned ? parts.slice(1) : parts;
+
+  const previous = previousKeys.map((key) => crypto.createHash('sha256').update(key).digest());
+  for (const key of [getPrimaryAesKey(), getLegacyAesKey(), ...previous]) {
+    let plain: string;
+    try {
+      plain = decryptWithKey(ivB64, tagB64, dataB64, key);
+    } catch {
+      continue;
+    }
+    return versioned && key.equals(getPrimaryAesKey()) ? null : encryptSensitiveValue(plain);
+  }
+  throw new Error('No available key can decrypt this secret');
 }

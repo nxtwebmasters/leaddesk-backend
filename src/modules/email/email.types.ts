@@ -125,6 +125,7 @@ export type EmailTemplateType =
   | 'INVITATION'
   | 'WELCOME'
   | 'PASSWORD_RESET'
+  | 'EMAIL_VERIFICATION'
   | 'SECURITY_ALERT'
   | 'NOTIFICATION'
   | 'TASK_ASSIGNED'

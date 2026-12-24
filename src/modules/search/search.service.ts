@@ -1,5 +1,6 @@
 import { prisma } from '../../common/prisma';
 import { orgFilter } from '../../common/utils/org-scope';
+import { visibleMemorySql, visibleMemoryWhere } from '../ai-decision/memory-visibility';
 import {
   SearchResultItem,
   SearchResponse,
@@ -35,21 +36,28 @@ export class SearchService {
     userId: string | null,
     orgId: string | undefined,
     query: string,
-    limit: number
+    limit: number,
+    memoryViewerId?: string
   ): Promise<Array<{ id: string; rank: number }>> {
     const tsQuery = query.replace(/[^\w\s-]/g, ' ').trim();
     if (!tsQuery) return [];
     try {
+      // ai_generated_code: organization tables have no "userId" column, so scope each table by the columns it has
+      const scope = memoryViewerId
+        ? `$2::uuid IS NOT NULL AND ${visibleMemorySql('$2')}`
+        : userId
+          ? `"userId" = $2::uuid`
+          : `$2::uuid IS NULL`;
       const rows = await prisma.$queryRawUnsafe<Array<{ id: string; rank: number }>>(
         `SELECT id, ts_rank(${documentSql}, plainto_tsquery('english', $1)) AS rank
          FROM "${table}"
-         WHERE ($2::uuid IS NULL OR "userId" = $2::uuid)
-           AND ($3::uuid IS NULL OR "orgId" = $3::uuid OR "orgId" IS NULL)
+         WHERE ${scope}
+           AND "orgId" = $3::uuid
            AND ${documentSql} @@ plainto_tsquery('english', $1)
          ORDER BY rank DESC
          LIMIT $4`,
         tsQuery,
-        userId,
+        memoryViewerId || userId,
         orgId || null,
         limit
       );
@@ -159,10 +167,15 @@ export class SearchService {
       prisma.decision.findMany({
         where: orgId
           ? {
-              meeting: { userId, orgId },
-              OR: [
-                { title: { contains: q, mode: 'insensitive' } },
-                { description: { contains: q, mode: 'insensitive' } },
+              orgId,
+              OR: [{ userId }, { meeting: { userId } }],
+              AND: [
+                {
+                  OR: [
+                    { title: { contains: q, mode: 'insensitive' } },
+                    { description: { contains: q, mode: 'insensitive' } },
+                  ],
+                },
               ],
             }
           : {
@@ -241,7 +254,7 @@ export class SearchService {
       orgId
         ? prisma.semanticMemory.findMany({
             where: {
-              orgId,
+              ...visibleMemoryWhere(orgId, userId),
               OR: [
                 { title: { contains: q, mode: 'insensitive' } },
                 { content: { contains: q, mode: 'insensitive' } },
@@ -273,9 +286,10 @@ export class SearchService {
       table: string,
       documentSql: string,
       scopedUserId: string | null,
-      fetchByIds: (ids: string[]) => Promise<T[]>
+      fetchByIds: (ids: string[]) => Promise<T[]>,
+      memoryViewerId?: string
     ): Promise<T[]> => {
-      const ranked = await this.ftsIds(table, documentSql, scopedUserId, orgId, q, perCategoryLimit);
+      const ranked = await this.ftsIds(table, documentSql, scopedUserId, orgId, q, perCategoryLimit, memoryViewerId);
       if (!ranked.length) return rows;
       const fetched = await fetchByIds(ranked.map((r) => r.id));
       const order = new Map(ranked.map((r, idx) => [r.id, idx]));
@@ -290,7 +304,7 @@ export class SearchService {
     const intakeSource = orgId ? await rankByFts(intakeRows, 'intake_items', `to_tsvector('english', coalesce("title", '') || ' ' || coalesce("description", '') || ' ' || coalesce("externalKey", ''))`, null, (ids) => prisma.intakeItem.findMany({ where: { id: { in: ids }, orgId } })) : intakeRows;
     const incidentSource = orgId ? await rankByFts(incidentRows, 'incidents', `to_tsvector('english', coalesce("title", '') || ' ' || coalesce("description", '') || ' ' || coalesce("serviceName", ''))`, null, (ids) => prisma.incident.findMany({ where: { id: { in: ids }, orgId } })) : incidentRows;
     const objectiveSource = orgId ? await rankByFts(objectiveRows, 'objectives', `to_tsvector('english', coalesce("title", '') || ' ' || coalesce("description", ''))`, null, (ids) => prisma.objective.findMany({ where: { id: { in: ids }, orgId } })) : objectiveRows;
-    const semanticSource = orgId ? await rankByFts(semanticRows, 'semantic_memories', `to_tsvector('english', coalesce("title", '') || ' ' || coalesce("content", ''))`, null, (ids) => prisma.semanticMemory.findMany({ where: { id: { in: ids }, orgId } })) : semanticRows;
+    const semanticSource = orgId ? await rankByFts(semanticRows, 'semantic_memories', `to_tsvector('english', coalesce("title", '') || ' ' || coalesce("content", ''))`, null, (ids) => prisma.semanticMemory.findMany({ where: { ...visibleMemoryWhere(orgId, userId), id: { in: ids } } }), userId) : semanticRows;
 
 
     const taskItems: SearchResultItem[] = taskSource.map((t: any) => ({
@@ -327,7 +341,7 @@ export class SearchService {
       snippet: this.extractSnippet(f.context || f.expectedOutcome, q),
       badge: f.status,
       badgeColor: f.status === 'WAITING' ? 'amber' : 'purple',
-      route: `/follow-ups`,
+      route: `/followups`,
       metadata: { status: f.status, contactName: f.contactName, nextFollowUpAt: f.nextFollowUpAt },
       updatedAt: f.updatedAt,
     }));

@@ -1,3 +1,4 @@
+import { safeFetch } from '../../common/security/ssrf';
 import { Integration } from '@prisma/client';
 import { decryptSensitiveValue } from '../../common/crypto';
 import { BitbucketClientService } from './bitbucket-client.service';
@@ -24,13 +25,7 @@ function revealSecretSafe(raw?: string | null): string | null {
 }
 
 async function vcsFetch(url: string, init: RequestInit = {}): Promise<globalThis.Response> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 25000);
-  try {
-    return await fetch(url, { ...init, signal: controller.signal });
-  } finally {
-    clearTimeout(timer);
-  }
+  return safeFetch(url, init, { timeoutMs: 25000 });
 }
 
 export class VcsProviderService {

@@ -1,35 +1,12 @@
 import { Prisma } from '@prisma/client';
+import { AttachmentsService } from '../attachments/attachments.service';
 import { prisma } from '../../common/prisma';
 import { CreateNoteInput, UpdateNoteInput, NoteFilters } from './notes.types';
 import { orgFilter } from '../../common/utils/org-scope';
+import { getOrCreateTagIds } from '../../common/tags';
+import { VectorMemoryService } from '../ai-decision/vector-memory.service';
 
 export class NotesService {
-  private static async getOrCreateTagIds(tagNames: string[]): Promise<string[]> {
-    const cleanedNames = Array.from(
-      new Set(
-        tagNames
-          .map((t) => t.trim().toLowerCase())
-          .filter((t) => t.length > 0)
-      )
-    );
-
-    if (cleanedNames.length === 0) {
-      return [];
-    }
-
-    const tagIds: string[] = [];
-    for (const name of cleanedNames) {
-      const tag = await prisma.tag.upsert({
-        where: { name },
-        create: { name },
-        update: {},
-      });
-      tagIds.push(tag.id);
-    }
-
-    return tagIds;
-  }
-
   public static async findNotes(userId: string, filters: NoteFilters, orgId?: string) {
     const where: Prisma.NoteWhereInput = {
       userId,
@@ -110,7 +87,7 @@ export class NotesService {
   }
 
   public static async createNote(userId: string, data: CreateNoteInput, orgId?: string) {
-    const tagIds = await this.getOrCreateTagIds(data.tags || []);
+    const tagIds = await getOrCreateTagIds(prisma, orgId, data.tags || []);
 
     const note = await prisma.note.create({
       data: {
@@ -148,15 +125,22 @@ export class NotesService {
       return null;
     }
 
+    const nextOrgId = targetOrgId !== undefined ? targetOrgId : existing.orgId;
     const result = await prisma.$transaction(async (tx) => {
-      if (data.tags !== undefined) {
+      // Tags follow the note when it moves to another organization
+      const tagNames =
+        data.tags ??
+        (nextOrgId !== existing.orgId
+          ? (await tx.noteTag.findMany({ where: { noteId }, include: { tag: true } })).map((nt) => nt.tag.name)
+          : undefined);
+      if (tagNames !== undefined) {
         // Delete current tags
         await tx.noteTag.deleteMany({
           where: { noteId },
         });
 
         // Resolve tag IDs
-        const tagIds = await this.getOrCreateTagIds(data.tags);
+        const tagIds = await getOrCreateTagIds(tx, nextOrgId, tagNames);
 
         // Reconnect tags
         for (const tagId of tagIds) {
@@ -172,7 +156,7 @@ export class NotesService {
       const updated = await tx.note.update({
         where: { id: noteId },
         data: {
-          orgId: targetOrgId !== undefined ? targetOrgId : existing.orgId,
+          orgId: nextOrgId,
           title: data.title ?? undefined,
           content: data.content ?? undefined,
           isPinned: data.isPinned !== undefined ? data.isPinned : undefined,
@@ -190,6 +174,10 @@ export class NotesService {
       return updated;
     });
 
+    if (result.orgId !== existing.orgId) {
+      await VectorMemoryService.removeEntities('NOTE', [noteId]);
+    }
+
     return {
       ...result,
       tags: result.tags.map((nt) => nt.tag.name),
@@ -205,9 +193,8 @@ export class NotesService {
       return false;
     }
 
-    await prisma.note.delete({
-      where: { id: noteId },
-    });
+    await VectorMemoryService.removeEntities('NOTE', [noteId]);
+    await AttachmentsService.withFileCleanup({ noteId }, () => prisma.note.delete({ where: { id: noteId } }));
 
     return true;
   }

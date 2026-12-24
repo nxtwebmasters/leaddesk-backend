@@ -1,6 +1,8 @@
 import { Request, Response } from 'express';
 import { z } from 'zod';
 import { AuthService } from './auth.service';
+import { EmailVerificationService } from './email-verification.service';
+import { ACCOUNT_LOCKED, ACCOUNT_LOCKED_MESSAGE } from './account-lockout.service';
 import { sendSuccess, sendError } from '../../common/response';
 import { env } from '../../config/env';
 import { prisma } from '../../common/prisma';
@@ -49,6 +51,7 @@ async function auditAuth(email: string, action: string, userId?: string | null) 
 const loginSchema = z.object({
   email: z.string().email('Please enter a valid email address'),
   password: z.string().min(1, 'Password is required'),
+  verificationToken: z.string().trim().max(200).optional(),
 });
 
 const registerSchema = z.object({
@@ -88,9 +91,9 @@ export class AuthController {
       return sendError(res, 'VALIDATION_ERROR', 'Invalid credentials supplied', 400, parseResult.error.errors);
     }
 
-    const { email, password } = parseResult.data;
+    const { email, password, verificationToken } = parseResult.data;
     try {
-      const result = await AuthService.login(email, password, req.cookies?.mfaTrustToken);
+      const result = await AuthService.login(email, password, req.cookies?.mfaTrustToken, verificationToken);
 
       if (!result) {
         await auditAuth(email, 'LOGIN_FAILED');
@@ -133,6 +136,20 @@ export class AuthController {
           403
         );
       }
+      if (err.message === ACCOUNT_LOCKED) {
+        await auditAuth(email, 'LOGIN_BLOCKED_LOCKED');
+        return sendError(res, ACCOUNT_LOCKED, ACCOUNT_LOCKED_MESSAGE, 429);
+      }
+      if (err.message === 'EMAIL_NOT_VERIFIED') {
+        return sendError(
+          res,
+          'EMAIL_NOT_VERIFIED',
+          verificationToken
+            ? 'This confirmation link is invalid or has expired. Request a new one to continue.'
+            : 'Confirm your email address first. Open the link we sent you, then sign in.',
+          403
+        );
+      }
       throw err;
     }
   }
@@ -152,6 +169,9 @@ export class AuthController {
     const { displayName, email, password, timezone, inviteToken } = parseResult.data;
     try {
       const result = await AuthService.register(displayName, email, password, timezone, inviteToken);
+      if ('verificationRequired' in result) {
+        return sendSuccess(res, result, undefined, 201);
+      }
       res.cookie('refreshToken', result.refreshToken, COOKIE_OPTIONS);
       return sendSuccess(
         res,
@@ -232,6 +252,17 @@ export class AuthController {
 
     res.clearCookie('refreshToken', { path: '/' });
     return sendSuccess(res, { message: 'Password updated successfully. Please log in with your new password.' });
+  }
+
+  public static async resendVerification(req: Request, res: Response) {
+    const parseResult = forgotPasswordSchema.safeParse(req.body);
+    if (!parseResult.success) {
+      return sendError(res, 'VALIDATION_ERROR', 'Please enter a valid email address', 400);
+    }
+    await EmailVerificationService.resend(parseResult.data.email);
+    return sendSuccess(res, {
+      message: 'If this account still needs confirmation, a new link has been sent.',
+    });
   }
 
   public static async forgotPassword(req: Request, res: Response) {

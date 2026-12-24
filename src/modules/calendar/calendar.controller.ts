@@ -161,6 +161,9 @@ export class CalendarController {
         return sendError(res, 'VALIDATION_ERROR', parsed.error.errors[0]?.message || 'Invalid ICS URL', 400);
       }
       const orgId = extractRequestOrgId(req);
+      if (!orgId) {
+        return sendError(res, 'FORBIDDEN', 'Active organization context is required.', 403);
+      }
       const result = await CalendarService.importExternalIcsFeed(req.user!.userId, parsed.data.icsUrl, orgId);
       return sendSuccess(res, result);
     } catch (error: any) {

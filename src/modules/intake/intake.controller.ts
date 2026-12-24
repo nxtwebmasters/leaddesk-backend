@@ -1,4 +1,5 @@
 import fs from 'fs';
+import { sendFile } from '../../common/utils/file-response';
 import { Request, Response } from 'express';
 import { IntakeAttachmentsService } from './intake-attachments.service';
 import { sendError, sendSuccess } from '../../common/response';
@@ -250,12 +251,11 @@ export class IntakeController {
     try {
       const index = Number(req.params.index);
       const file = await IntakeAttachmentsService.getOrFetchAttachment(orgOf(req), req.params.id, index);
-      const safeName = file.name.replace(/["\r\n]/g, '_');
-      res.setHeader('Content-Type', file.contentType);
-      res.setHeader('Content-Length', String(file.sizeBytes));
-      res.setHeader('Content-Disposition', `inline; filename="${safeName}"`);
-      res.setHeader('Cache-Control', 'private, max-age=3600');
-      fs.createReadStream(file.filePath).pipe(res);
+      sendFile(
+        res,
+        { stream: fs.createReadStream(file.filePath), fileName: file.name, mimeType: file.contentType, sizeBytes: file.sizeBytes },
+        true
+      );
     } catch (err: any) {
       return fail(res, err);
     }

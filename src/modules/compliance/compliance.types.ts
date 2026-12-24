@@ -3,6 +3,7 @@ import { z } from 'zod';
 export interface MerkleVerificationResult {
   isValid: boolean;
   checkedRecords: number;
+  purgedRecords?: number;
   breachedRecordId?: string;
   error?: string;
 }
@@ -26,24 +27,20 @@ export const listAuditLogsQuerySchema = z.object({
 
 export type ListAuditLogsQuery = z.infer<typeof listAuditLogsQuerySchema>;
 
+const retentionEntityType = z.enum(['AUDIT_LOGS', 'INTEGRATION_EVENTS', 'INBOX_ITEMS', 'TASKS', 'MEETINGS']);
+
 export const upsertRetentionPolicySchema = z.object({
-  entityType: z.enum([
-    'AUDIT_LOGS',
-    'INTEGRATION_EVENTS',
-    'INBOX_ITEMS',
-    'TASKS',
-    'MEETINGS',
-  ]),
+  entityType: retentionEntityType,
   retentionDays: z.number().int().min(7).max(3650), // 7 days to 10 years
   action: z.enum(['DELETE', 'ANONYMIZE', 'ARCHIVE']).default('DELETE'),
   isActive: z.boolean().default(true),
-  legalHold: z.boolean().default(false),
+  legalHold: z.boolean().optional(), // omitted: an existing hold is kept
 });
 
 export type UpsertRetentionPolicyInput = z.infer<typeof upsertRetentionPolicySchema>;
 
 export const toggleLegalHoldSchema = z.object({
-  entityType: z.string().trim().min(2),
+  entityType: retentionEntityType,
   legalHold: z.boolean(),
   reason: z.string().trim().optional(),
 });

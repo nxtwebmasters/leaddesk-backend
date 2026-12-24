@@ -5,6 +5,12 @@ import { TokenService } from './token.service';
 import { MfaService } from './mfa/mfa.service';
 import { EmailService } from '../email/email.service';
 import { PlatformSettingsService } from '../platform/platform-settings.service';
+import { OrgDomainsService } from '../organizations/org-domains.service';
+import { AccountLockoutService } from './account-lockout.service';
+import { EmailVerificationService } from './email-verification.service';
+import { env } from '../../config/env';
+
+const REFRESH_REUSE_GRACE_MS = 30_000;
 
 export class AuthService {
   private static async issueSessionTokens(user: {
@@ -16,6 +22,7 @@ export class AuthService {
     platformRole?: string;
     createdAt: Date;
   }) {
+    await AccountLockoutService.clear(user.id);
     const payload = { userId: user.id, email: user.email };
     const accessToken = TokenService.signAccessToken(payload);
     const { rawToken, tokenHash, expiresAt } = TokenService.generateRefreshToken();
@@ -46,7 +53,7 @@ export class AuthService {
     };
   }
 
-  public static async login(email: string, password: string, mfaTrustToken?: string) {
+  public static async login(email: string, password: string, mfaTrustToken?: string, verificationToken?: string) {
     const user = await prisma.user.findUnique({
       where: { email: email.toLowerCase().trim() },
     });
@@ -72,22 +79,22 @@ export class AuthService {
       }
 
       // ai_generated_code: Only enforce domain-wide SSO lockout for DNS-verified organization domains
-      const enforcingOrg = await prisma.organization.findFirst({
-        where: {
-          OR: [{ domain }, { allowedDomains: { has: domain } }],
-          ssoEnabled: true,
-          enforceSso: true,
-          domainVerifiedAt: { not: null },
-        },
-      });
-      if (enforcingOrg) {
+      const enforcingOrg = await OrgDomainsService.findSsoOrgForDomain(domain);
+      if (enforcingOrg?.enforceSso && user.platformRole === 'NONE') {
         throw new Error(`SSO_ENFORCED:${enforcingOrg.name}`);
       }
     }
 
+    AccountLockoutService.assertNotLocked(user);
     const isMatch = await bcrypt.compare(password, user.passwordHash);
     if (!isMatch) {
+      await AccountLockoutService.recordFailure(user.id);
       return null;
+    }
+
+    if (!user.emailVerifiedAt && env.REQUIRE_EMAIL_VERIFICATION) {
+      const confirmed = verificationToken && (await EmailVerificationService.confirm(user.id, verificationToken));
+      if (!confirmed) throw new Error('EMAIL_NOT_VERIFIED');
     }
 
     if (user.mfaEnabled) {
@@ -169,7 +176,7 @@ export class AuthService {
 
       if (inviteToken) {
         const invitation = await tx.orgInvitation.findUnique({
-          where: { token: inviteToken },
+          where: { tokenHash: TokenService.hashToken(inviteToken) },
         });
         if (
           invitation &&
@@ -203,7 +210,6 @@ export class AuthService {
             slug: orgSlug,
             // ai_generated_code: Do not auto-claim unverified email domains on self-registration
             domain: null,
-            domainVerificationToken: `nxtwork-verify=${crypto.randomBytes(16).toString('hex')}`,
           },
         });
 
@@ -240,6 +246,12 @@ export class AuthService {
       return { user: createdUser, primaryOrgId: orgId };
     });
 
+    // ai_generated_code: no session until the address is confirmed. Invited users too, because the inviter also has the link.
+    if (env.REQUIRE_EMAIL_VERIFICATION) {
+      const emailSent = await EmailVerificationService.send(user, primaryOrgId);
+      return { verificationRequired: true as const, email: user.email, emailSent };
+    }
+
     EmailService.sendWelcomeEmail({
       toEmail: user.email,
       displayName: user.displayName,
@@ -262,8 +274,23 @@ export class AuthService {
       return null;
     }
 
+    // ai_generated_code: two tabs or a retried request can present the same token moments apart. That is accepted for a
+    // short time after rotation, as long as the session was not signed out in between.
+    let reusedWithinGrace = false;
+    if (
+      tokenRecord.revokedAt &&
+      tokenRecord.replacedByTokenHash &&
+      Date.now() - tokenRecord.revokedAt.getTime() < REFRESH_REUSE_GRACE_MS
+    ) {
+      const successor = await prisma.refreshToken.findUnique({
+        where: { tokenHash: tokenRecord.replacedByTokenHash },
+        select: { revokedAt: true, replacedByTokenHash: true },
+      });
+      reusedWithinGrace = Boolean(successor && (!successor.revokedAt || successor.replacedByTokenHash));
+    }
+
     // ai_generated_code: Refresh token reuse detection — presenting an already-revoked token revokes the entire token family
-    if (tokenRecord.revokedAt) {
+    if (tokenRecord.revokedAt && !reusedWithinGrace) {
       if (tokenRecord.familyId) {
         await prisma.refreshToken.updateMany({
           where: { userId: tokenRecord.userId, familyId: tokenRecord.familyId, revokedAt: null },
@@ -301,8 +328,8 @@ export class AuthService {
     const familyId = tokenRecord.familyId || crypto.randomUUID();
 
     await prisma.$transaction([
-      prisma.refreshToken.update({
-        where: { id: tokenRecord.id },
+      prisma.refreshToken.updateMany({
+        where: { id: tokenRecord.id, revokedAt: null },
         data: { revokedAt: new Date(), replacedByTokenHash: newTokenHash },
       }),
       prisma.refreshToken.create({
@@ -433,7 +460,7 @@ export class AuthService {
     const tokenHash = TokenService.hashToken(rawToken);
     const record = await prisma.passwordResetToken.findUnique({
       where: { tokenHash },
-      include: { user: { select: { id: true, email: true, displayName: true } } },
+      include: { user: { select: { id: true, email: true, displayName: true, emailVerifiedAt: true } } },
     });
 
     if (!record || record.usedAt || record.expiresAt < new Date()) {
@@ -450,7 +477,13 @@ export class AuthService {
     await prisma.$transaction([
       prisma.user.update({
         where: { id: record.userId },
-        data: { passwordHash },
+        data: {
+          passwordHash,
+          // The reset link reached the mailbox, so it also proves the address
+          emailVerifiedAt: record.user.emailVerifiedAt ?? new Date(),
+          failedLoginCount: 0,
+          lockedUntil: null,
+        },
       }),
       prisma.passwordResetToken.update({
         where: { id: record.id },

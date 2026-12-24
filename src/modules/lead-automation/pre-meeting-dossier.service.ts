@@ -38,7 +38,7 @@ export class PreMeetingDossierService {
         take: 5,
       }),
       prisma.decision.findMany({
-        where: { meeting: { orgId } },
+        where: { orgId },
         orderBy: { decidedAt: 'desc' },
         take: 5,
       }),

@@ -12,6 +12,7 @@ import {
 import { coerceItemType, coercePriority, connectorFetch, toDateOrNull } from './connector.utils';
 
 const CLICKUP_API = 'https://api.clickup.com/api/v2';
+const MAX_PAGES = 20;
 
 function headers(ctx: ConnectorContext, json = false): Record<string, string> {
   if (!ctx.apiKey) throw new Error('ClickUp API token is not configured on this integration.');
@@ -61,13 +62,18 @@ export const clickupSourceConnector: SourceConnector = {
     const items: NormalizedIntakeItem[] = [];
     for (const id of ids) {
       const sinceQuery = since ? `&date_updated_gt=${since.getTime()}` : '';
-      const json = await clickupGet(
-        ctx,
-        `/list/${encodeURIComponent(id)}/task?include_closed=false&order_by=updated&reverse=true&page=0${sinceQuery}`
-      );
-      for (const t of json.tasks || []) {
-        const item = mapTask(t);
-        if (item) items.push(item);
+      // The first import takes one page; later syncs read every change since the last one
+      for (let page = 0; page < MAX_PAGES; page++) {
+        const json = await clickupGet(
+          ctx,
+          `/list/${encodeURIComponent(id)}/task?include_closed=false&order_by=updated&reverse=true&page=${page}${sinceQuery}`
+        );
+        const tasks: any[] = json.tasks || [];
+        for (const t of tasks) {
+          const item = mapTask(t);
+          if (item) items.push(item);
+        }
+        if (!since || json.last_page === true || tasks.length < 100) break;
       }
     }
     return items;

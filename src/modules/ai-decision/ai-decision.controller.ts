@@ -35,7 +35,15 @@ export class AiDecisionController {
         return sendError(res, 'VALIDATION_ERROR', parsed.error.errors[0]?.message || 'Invalid input', 400);
       }
 
-      const doc = await VectorMemoryService.indexDocument(orgId, parsed.data);
+      // ai_generated_code: meetings stay private, and private memory of another member cannot be replaced
+      const userId = req.user!.userId;
+      if (parsed.data.entityId && (await VectorMemoryService.isPrivateToOther(orgId, parsed.data, userId))) {
+        return sendError(res, 'FORBIDDEN', 'This record belongs to another member.', 403);
+      }
+      const doc = await VectorMemoryService.indexDocument(orgId, {
+        ...parsed.data,
+        ...(parsed.data.entityType === 'MEETING' ? { visibility: 'PERSONAL', ownerUserId: userId } : {}),
+      });
       return sendSuccess(res, doc, undefined, 201);
     } catch (err: any) {
       return sendError(res, 'BAD_REQUEST', err.message || 'Failed to index document', 400);
@@ -60,7 +68,8 @@ export class AiDecisionController {
         parsed.data.query,
         parsed.data.limit,
         parsed.data.minSimilarity,
-        parsed.data.entityType
+        parsed.data.entityType,
+        req.user?.userId
       );
       return sendSuccess(res, { results });
     } catch (err: any) {

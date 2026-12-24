@@ -219,7 +219,6 @@ export class PrReviewController {
           blockApprovalOnHigh: data.blockApprovalOnHigh ?? true,
           blockApprovalOnUnsatisfiedCriteria: data.blockApprovalOnUnsatisfiedCriteria ?? true,
           blockApprovalOnFailedTests: data.blockApprovalOnFailedTests ?? true,
-          enableSandboxTests: data.enableSandboxTests ?? false,
           customInstructions: data.customInstructions || null,
           ...(data.knowledgeBasePaths ? { knowledgeBasePaths: data.knowledgeBasePaths } : {}),
           agentModelOverrides: data.agentModelOverrides ?? undefined,
@@ -237,7 +236,6 @@ export class PrReviewController {
             ? { blockApprovalOnUnsatisfiedCriteria: data.blockApprovalOnUnsatisfiedCriteria }
             : {}),
           ...(data.blockApprovalOnFailedTests !== undefined ? { blockApprovalOnFailedTests: data.blockApprovalOnFailedTests } : {}),
-          ...(data.enableSandboxTests !== undefined ? { enableSandboxTests: data.enableSandboxTests } : {}),
           ...(data.customInstructions !== undefined ? { customInstructions: data.customInstructions } : {}),
           ...(data.knowledgeBasePaths !== undefined ? { knowledgeBasePaths: data.knowledgeBasePaths } : {}),
           ...(data.agentModelOverrides !== undefined ? { agentModelOverrides: data.agentModelOverrides ?? {} } : {}),

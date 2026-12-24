@@ -1,3 +1,4 @@
+import './common/async-errors';
 import express, { Application, Request, Response, NextFunction } from 'express';
 import crypto from 'crypto';
 import cors from 'cors';
@@ -32,12 +33,21 @@ import { jobsRouter } from './modules/jobs/jobs.router';
 import { leadAutomationRouter } from './modules/lead-automation/lead-automation.router';
 import { platformRouter } from './modules/platform/platform.router';
 import { authenticateJwt } from './common/middleware/auth.middleware';
+import { TokenService } from './modules/auth/token.service';
 import { requirePermission } from './common/middleware/tenant.middleware';
 import { MeetingsController } from './modules/meetings/meetings.controller';
 
+// ai_generated_code: limiters run before authentication, so signed-in users are identified from their verified token.
+// Without this, everyone behind one office address shares a single limit.
+function rateLimitClientKey(req: Request): string {
+  const header = req.headers.authorization;
+  const user = header?.startsWith('Bearer ') ? TokenService.verifyAccessToken(header.slice(7).trim()) : null;
+  return user ? `user:${user.userId}` : `ip:${req.ip || 'unknown'}`;
+}
+
 export function createApp(): Application {
   const app = express();
-  app.set('trust proxy', 1);
+  app.set('trust proxy', env.TRUST_PROXY_HOPS);
 
   // Security & Core Middleware
   app.use(helmet());
@@ -124,25 +134,40 @@ export function createApp(): Application {
   app.use('/scim/v2', scimRouter);
 
   // ai_generated_code: Multi-replica PostgreSQL-backed rate limiters protecting auth, AI, webhooks, and general API
-  const globalApiLimiter = createRateLimiter({ name: 'api-global', maxRequests: 300, windowMs: 60_000 });
+  const globalApiLimiter = createRateLimiter({
+    name: 'api-global',
+    maxRequests: 300,
+    windowMs: 60_000,
+    keyGenerator: rateLimitClientKey,
+  });
   const authLimiter = createRateLimiter({
     name: 'auth',
     maxRequests: 30,
     windowMs: 60_000,
     keyGenerator: (req) => req.ip || 'unknown',
   });
-  const aiLimiter = createRateLimiter({ name: 'ai', maxRequests: 40, windowMs: 60_000 });
+  const aiLimiter = createRateLimiter({
+    name: 'ai',
+    maxRequests: 40,
+    windowMs: 60_000,
+    keyGenerator: rateLimitClientKey,
+  });
   const webhookLimiter = createRateLimiter({
     name: 'webhooks',
     maxRequests: 120,
     windowMs: 60_000,
-    keyGenerator: (req) => `${req.params?.integrationId || req.ip || 'unknown'}`,
+    // The path contains the integration; providers such as GitHub send all customers' events from the same addresses
+    keyGenerator: (req) => `${req.ip || 'unknown'}:${req.path}`,
   });
 
   app.use('/api/v1', globalApiLimiter);
   app.use('/api/v1/auth/login', authLimiter);
   app.use('/api/v1/auth/register', authLimiter);
   app.use('/api/v1/auth/forgot-password', authLimiter);
+  app.use('/api/v1/auth/reset-password', authLimiter);
+  app.use('/api/v1/auth/resend-verification', authLimiter);
+  app.use('/api/v1/auth/change-password', authLimiter);
+  app.use('/api/v1/auth/sso/exchange', authLimiter);
   app.use('/api/v1/auth/mfa', authLimiter);
   app.use('/api/v1/integrations/webhooks', webhookLimiter);
   app.use('/api/v1/engops/webhooks', webhookLimiter);
@@ -181,7 +206,28 @@ export function createApp(): Application {
   });
 
   // Global Error Handler
-  app.use((err: Error, req: Request, res: Response, _next: NextFunction) => {
+  app.use((err: any, req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent) {
+      return next(err);
+    }
+    // ai_generated_code: requests the client got wrong are not server errors
+    if (err.message === 'Not allowed by CORS') {
+      return sendError(res, 'FORBIDDEN', 'Origin is not allowed.', 403);
+    }
+    if (err.code === 'P2023') {
+      return sendError(res, 'VALIDATION_ERROR', 'Invalid identifier.', 400);
+    }
+    if (err.code === 'P2025') {
+      return sendError(res, 'NOT_FOUND', 'Record not found.', 404);
+    }
+    if (typeof err.status === 'number' && err.status >= 400 && err.status < 500) {
+      return sendError(
+        res,
+        err.status === 413 ? 'PAYLOAD_TOO_LARGE' : 'BAD_REQUEST',
+        err.status === 413 ? 'The request is too large.' : 'The request could not be read.',
+        err.status
+      );
+    }
     console.error('Unhandled Server Error:', err);
     return sendError(
       res,

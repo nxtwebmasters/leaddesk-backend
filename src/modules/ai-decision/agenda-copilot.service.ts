@@ -146,7 +146,7 @@ export class AgendaCopilotService {
         talkingPoints.push({
           title: 'Sustaining Flow State & Deep Work Hours',
           category: 'WELLBEING_AND_DEVEX',
-          reason: `Member reported healthy morale (${latestPulse.score}/5) with ${latestPulse.focusTimeHours || 20}h uninterrupted flow time.`,
+          reason: `Member reported healthy morale (${latestPulse.score}/5)${latestPulse.focusTimeHours ? ` with ${latestPulse.focusTimeHours}h uninterrupted flow time` : ''}.`,
           sourceCitation: `DevEx Pulse: Sentiment ${latestPulse.score}/5`,
           suggestedAction: 'Reinforce positive team momentum and protect flow hours.',
         });

@@ -1,5 +1,6 @@
 import { prisma } from '../../common/prisma';
 import { VectorMemoryService } from '../ai-decision/vector-memory.service';
+import { visibleMemoryWhere } from '../ai-decision/memory-visibility';
 import {
   chunkMarkdownDocumentPure,
   redactSecretsPure,
@@ -34,7 +35,7 @@ export class SolutionKnowledgeService {
   public static async listDocs(orgId: string, repository?: string) {
     const rows = await prisma.semanticMemory.findMany({
       where: {
-        orgId,
+        ...visibleMemoryWhere(orgId),
         entityType: { in: ENGINEERING_KB_TYPES },
       },
       orderBy: [{ updatedAt: 'desc' }],
@@ -101,7 +102,7 @@ export class SolutionKnowledgeService {
 
     if (input.id) {
       const existing = await prisma.semanticMemory.findFirst({
-        where: { id: input.id, orgId },
+        where: { ...visibleMemoryWhere(orgId), id: input.id },
       });
       if (!existing) throw new Error('Knowledge base document not found');
 
@@ -127,7 +128,7 @@ export class SolutionKnowledgeService {
       const entityKey = `kb:${repo}:${safeTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 48)}:${idx}`;
       const existing = await prisma.semanticMemory.findFirst({
         where: {
-          orgId,
+          ...visibleMemoryWhere(orgId),
           entityType: input.entityType,
           title: sec.sectionTitle,
         },
@@ -166,7 +167,7 @@ export class SolutionKnowledgeService {
 
   public static async deleteDoc(orgId: string, docId: string) {
     const existing = await prisma.semanticMemory.findFirst({
-      where: { id: docId, orgId },
+      where: { ...visibleMemoryWhere(orgId), id: docId },
     });
     if (!existing) throw new Error('Knowledge base document not found');
     await prisma.semanticMemory.delete({ where: { id: existing.id } });
@@ -335,7 +336,7 @@ export class SolutionKnowledgeService {
 
     const memories = await prisma.semanticMemory.findMany({
       where: {
-        orgId,
+        ...visibleMemoryWhere(orgId),
         entityType: { in: ENGINEERING_KB_TYPES },
       },
       orderBy: { updatedAt: 'desc' },

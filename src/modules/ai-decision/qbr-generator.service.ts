@@ -1,4 +1,5 @@
 import { prisma } from '../../common/prisma';
+import { currentQuarter } from '../../common/timezone';
 import { GeminiService } from '../../common/ai/gemini.service';
 import { DoraService } from '../engops/dora.service';
 import { OkrService } from '../engops/okr.service';
@@ -14,7 +15,7 @@ export class QbrGeneratorService {
     userId: string,
     input: GenerateQbrInput
   ) {
-    const quarter = input.quarter || '2026-Q4';
+    const quarter = input.quarter || currentQuarter();
     const title = input.title || `Engineering Executive Retrospective & QBR (${quarter})`;
 
     // 1. Gather 90-day DORA Metrics
@@ -57,11 +58,13 @@ export class QbrGeneratorService {
       'Cascade upcoming quarter OKRs with designated team tech leads across all engineering squads',
     ];
 
+    const sentiment = devex.averageScore === null ? 'no data' : `${devex.averageScore}/5.0`;
+
     // Build Executive Markdown Summary
     let executiveSummary = `# ${title}\n\n`;
     executiveSummary += `## Executive Summary & Scorecard\n`;
     executiveSummary += `During **${quarter}**, engineering velocity and operational stability achieved an overall **DORA ${dora.overallTier} Performance Tier**. `;
-    executiveSummary += `The engineering organization delivered **${completedOkrs.length} of ${okrs.length}** planned strategic OKRs (${avgOkrProgress}% average completion rate) while sustaining an average developer sentiment score of **${devex.averageScore}/5.0**. Career journal captured **${evidenceCount}** evidence entries.\n\n`;
+    executiveSummary += `The engineering organization delivered **${completedOkrs.length} of ${okrs.length}** planned strategic OKRs (${avgOkrProgress}% average completion rate) while sustaining an average developer sentiment score of **${sentiment}**. Career journal captured **${evidenceCount}** evidence entries.\n\n`;
 
     executiveSummary += `### 1. DORA 4 Throughput & Reliability Pillars (90-Day Rolling Window)\n`;
     executiveSummary += `| DORA Metric | Performance | Google DORA Tier | Benchmark Target |\n`;
@@ -91,8 +94,8 @@ export class QbrGeneratorService {
     }
 
     executiveSummary += `\n### 4. Developer Experience & Team Health Radar\n`;
-    executiveSummary += `* **Overall Morale Score:** ${devex.averageScore}/5.0 based on ${devex.totalSubmissions} weekly pulses.\n`;
-    executiveSummary += `* **Uninterrupted Flow Time:** ${devex.averageFocusTimeHours} hours/week average.\n`;
+    executiveSummary += `* **Overall Morale Score:** ${sentiment} based on ${devex.totalSubmissions} weekly pulses.\n`;
+    executiveSummary += `* **Uninterrupted Flow Time:** ${devex.averageFocusTimeHours === null ? 'no data' : `${devex.averageFocusTimeHours} hours/week average`}.\n`;
     executiveSummary += `* **Burnout Risk Level:** \`${devex.burnoutRisk}\`.\n`;
     executiveSummary += `* **Top Friction Bottleneck Identified:** \`${devex.topFrictionArea}\`.\n\n`;
 
@@ -104,7 +107,7 @@ export class QbrGeneratorService {
     // Optional Gemini Executive Commentary enrichment (appends AI-synthesized insights when configured)
     try {
       const aiRes = await GeminiService.generateText(
-        `Based on the following ${quarter} engineering telemetry, write a concise 3-bullet "Gemini Executive Insights & Risk Watch" section in Markdown:\n- DORA Tier: ${dora.overallTier} (Deploy Freq: ${dora.deploymentFrequency.formattedValue}, Lead Time: ${dora.leadTimeForChanges.formattedValue}, CFR: ${dora.changeFailureRate.formattedValue}, MTTR: ${dora.timeToRestoreService.formattedValue})\n- OKRs: ${completedOkrs.length}/${okrs.length} completed (${avgOkrProgress}% avg)\n- Incidents: ${incidents.length} total (${criticalIncidents.length} SEV1/2)\n- DevEx: ${devex.averageScore}/5.0, Burnout Risk: ${devex.burnoutRisk}, Friction: ${devex.topFrictionArea}`,
+        `Based on the following ${quarter} engineering telemetry, write a concise 3-bullet "Gemini Executive Insights & Risk Watch" section in Markdown:\n- DORA Tier: ${dora.overallTier} (Deploy Freq: ${dora.deploymentFrequency.formattedValue}, Lead Time: ${dora.leadTimeForChanges.formattedValue}, CFR: ${dora.changeFailureRate.formattedValue}, MTTR: ${dora.timeToRestoreService.formattedValue})\n- OKRs: ${completedOkrs.length}/${okrs.length} completed (${avgOkrProgress}% avg)\n- Incidents: ${incidents.length} total (${criticalIncidents.length} SEV1/2)\n- DevEx: ${sentiment}, Burnout Risk: ${devex.burnoutRisk}, Friction: ${devex.topFrictionArea}`,
         { orgId, temperature: 0.3 }
       );
       if (aiRes?.text) {

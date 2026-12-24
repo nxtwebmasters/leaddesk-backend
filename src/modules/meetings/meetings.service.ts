@@ -1,9 +1,11 @@
 import { Prisma, TaskStatus, TaskType } from '@prisma/client';
+import { AttachmentsService } from '../attachments/attachments.service';
 import { prisma } from '../../common/prisma';
 import { EmailService } from '../email/email.service';
 import { AiDecompositionService } from '../inbox/ai-decomposition.service';
 import { VectorMemoryService } from '../ai-decision/vector-memory.service';
 import { orgFilter } from '../../common/utils/org-scope';
+import { escapeHtml } from '../../common/html';
 import {
   CreateMeetingInput,
   UpdateMeetingInput,
@@ -15,6 +17,15 @@ import {
   DecisionFilters,
   IngestMeetingInput,
 } from './meetings.types';
+
+const titleKey = (value: string) => value.toLowerCase().trim();
+
+// Dates come from the AI and are not always valid
+function toDate(value?: string | Date | null): Date | null {
+  if (!value) return null;
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? null : date;
+}
 
 export class MeetingsService {
   public static async findMeetings(userId: string, filters: MeetingFilters, orgId?: string) {
@@ -152,6 +163,11 @@ export class MeetingsService {
       },
     });
 
+    if (updated.orgId !== existing.orgId) {
+      await prisma.decision.updateMany({ where: { meetingId }, data: { orgId: updated.orgId } });
+      await this.removeMemory([meetingId]);
+    }
+
     if (updated.orgId && updated.notesMarkdown) {
       const { JobQueueService } = await import('../../common/queue/job-queue.service');
       await JobQueueService.enqueue({
@@ -163,7 +179,7 @@ export class MeetingsService {
           entityId: updated.id,
           title: updated.title,
           content: updated.notesMarkdown,
-          visibility: 'TEAM',
+          visibility: 'PERSONAL',
           ownerUserId: userId,
         },
         idempotencyKey: `vector_index:meeting:${updated.id}:${updated.updatedAt.getTime()}`,
@@ -182,20 +198,29 @@ export class MeetingsService {
       return false;
     }
 
-    await prisma.meeting.delete({
-      where: { id: meetingId },
-    });
+    await this.removeMemory([meetingId]);
+    await AttachmentsService.withFileCleanup({ meetingId }, () => prisma.meeting.delete({ where: { id: meetingId } }));
 
     return true;
+  }
+
+  // ai_generated_code: clear AI memory of meetings and their decisions before the records go away
+  public static async removeMemory(meetingIds: string[]): Promise<void> {
+    const decisions = await prisma.decision.findMany({
+      where: { meetingId: { in: meetingIds } },
+      select: { id: true },
+    });
+    await VectorMemoryService.removeEntities('DECISION', decisions.map((d) => d.id));
+    await VectorMemoryService.removeEntities('MEETING', meetingIds);
   }
 
   // ----------------------------------------------------
   // Meeting Actions Sub-Operations
   // ----------------------------------------------------
 
-  public static async addAction(userId: string, meetingId: string, data: CreateMeetingActionInput) {
+  public static async addAction(userId: string, meetingId: string, data: CreateMeetingActionInput, orgId?: string) {
     const meeting = await prisma.meeting.findFirst({
-      where: { id: meetingId, userId },
+      where: { id: meetingId, userId, ...orgFilter(orgId) },
     });
 
     if (!meeting) {
@@ -223,10 +248,11 @@ export class MeetingsService {
     userId: string,
     meetingId: string,
     actionId: string,
-    data: UpdateMeetingActionInput
+    data: UpdateMeetingActionInput,
+    orgId?: string
   ) {
     const meeting = await prisma.meeting.findFirst({
-      where: { id: meetingId, userId },
+      where: { id: meetingId, userId, ...orgFilter(orgId) },
     });
 
     if (!meeting) {
@@ -259,9 +285,9 @@ export class MeetingsService {
     return updated;
   }
 
-  public static async deleteAction(userId: string, meetingId: string, actionId: string) {
+  public static async deleteAction(userId: string, meetingId: string, actionId: string, orgId?: string) {
     const meeting = await prisma.meeting.findFirst({
-      where: { id: meetingId, userId },
+      where: { id: meetingId, userId, ...orgFilter(orgId) },
     });
 
     if (!meeting) {
@@ -283,9 +309,9 @@ export class MeetingsService {
     return true;
   }
 
-  public static async convertActionToTask(userId: string, meetingId: string, actionId: string) {
+  public static async convertActionToTask(userId: string, meetingId: string, actionId: string, orgId?: string) {
     const meeting = await prisma.meeting.findFirst({
-      where: { id: meetingId, userId },
+      where: { id: meetingId, userId, ...orgFilter(orgId) },
     });
 
     if (!meeting) {
@@ -311,6 +337,15 @@ export class MeetingsService {
     }
 
     const result = await prisma.$transaction(async (tx) => {
+      // Lock the action so two requests cannot both create a task for it
+      const [locked] = await tx.$queryRaw<Array<{ taskId: string | null }>>`
+        SELECT "taskId" FROM "meeting_actions" WHERE "id" = ${actionId}::uuid FOR UPDATE
+      `;
+      const linkedTask = locked?.taskId ? await tx.task.findUnique({ where: { id: locked.taskId } }) : null;
+      if (linkedTask) {
+        return { action: { ...action, taskId: linkedTask.id }, task: linkedTask, alreadyConverted: true };
+      }
+
       const isDelegated = !!action.ownerName && action.ownerName.trim().length > 0;
 
       const createdTask = await tx.task.create({
@@ -348,9 +383,9 @@ export class MeetingsService {
     return result;
   }
 
-  public static async convertAllActions(userId: string, meetingId: string) {
+  public static async convertAllActions(userId: string, meetingId: string, orgId?: string) {
     const meeting = await prisma.meeting.findFirst({
-      where: { id: meetingId, userId },
+      where: { id: meetingId, userId, ...orgFilter(orgId) },
       include: { actions: true },
     });
 
@@ -362,13 +397,13 @@ export class MeetingsService {
     const createdTasks: any[] = [];
 
     for (const action of pendingActions) {
-      const converted = await this.convertActionToTask(userId, meetingId, action.id);
+      const converted = await this.convertActionToTask(userId, meetingId, action.id, orgId);
       if (converted && !converted.alreadyConverted) {
         createdTasks.push(converted.task);
       }
     }
 
-    const updatedMeeting = await this.getMeetingById(userId, meetingId);
+    const updatedMeeting = await this.getMeetingById(userId, meetingId, orgId);
     return {
       convertedCount: createdTasks.length,
       tasks: createdTasks,
@@ -380,10 +415,11 @@ export class MeetingsService {
     userId: string,
     meetingId: string,
     recipients: string[],
-    customNote?: string
+    customNote?: string,
+    orgId?: string
   ) {
     const meeting = await prisma.meeting.findFirst({
-      where: { id: meetingId, userId },
+      where: { id: meetingId, userId, ...orgFilter(orgId) },
       include: {
         actions: { orderBy: { createdAt: 'asc' } },
         decisions: { orderBy: { decidedAt: 'asc' } },
@@ -396,16 +432,8 @@ export class MeetingsService {
 
     const user = await prisma.user.findUnique({
       where: { id: userId },
-      select: {
-        displayName: true,
-        orgMemberships: {
-          where: { isActive: true },
-          take: 1,
-          select: { orgId: true },
-        },
-      },
+      select: { displayName: true, timezone: true },
     });
-    const orgId = user?.orgMemberships[0]?.orgId;
     const organizer = user?.displayName || 'Meeting Organizer';
 
     const actionsHtml =
@@ -413,8 +441,8 @@ export class MeetingsService {
         ? `<ul>${meeting.actions
             .map(
               (a) =>
-                `<li>${a.isCompleted ? '<s>' : ''}${a.title}${a.isCompleted ? '</s>' : ''}${
-                  a.ownerName ? ` <em>(${a.ownerName})</em>` : ''
+                `<li>${a.isCompleted ? '<s>' : ''}${escapeHtml(a.title)}${a.isCompleted ? '</s>' : ''}${
+                  a.ownerName ? ` <em>(${escapeHtml(a.ownerName)})</em>` : ''
                 }</li>`
             )
             .join('')}</ul>`
@@ -423,25 +451,27 @@ export class MeetingsService {
     const decisionsHtml =
       meeting.decisions.length > 0
         ? `<ul>${meeting.decisions
-            .map((d) => `<li><strong>${d.title}</strong>${d.description ? `: ${d.description}` : ''}</li>`)
+            .map((d) => `<li><strong>${escapeHtml(d.title)}</strong>${d.description ? `: ${escapeHtml(d.description)}` : ''}</li>`)
             .join('')}</ul>`
         : '<p style="color:#64748b;">No formal decisions logged.</p>';
 
     const htmlBody = `
       <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 640px; margin: 0 auto; color: #0f172a;">
-        <h2 style="margin-bottom: 4px;">Meeting Recap: ${meeting.title}</h2>
-        <p style="font-size: 13px; color: #64748b; margin-top: 0;">Organized by ${organizer} • ${new Date(
-          meeting.startedAt
-        ).toLocaleString()}</p>
-        ${customNote ? `<p style="background:#eef2ff;padding:10px 14px;border-radius:6px;font-size:14px;">${customNote}</p>` : ''}
-        ${meeting.description ? `<p style="font-size:14px;color:#334155;">${meeting.description}</p>` : ''}
+        <h2 style="margin-bottom: 4px;">Meeting Recap: ${escapeHtml(meeting.title)}</h2>
+        <p style="font-size: 13px; color: #64748b; margin-top: 0;">Organized by ${escapeHtml(organizer)} • ${meeting.startedAt.toLocaleString('en-US', {
+          dateStyle: 'medium',
+          timeStyle: 'short',
+          timeZone: user?.timezone || 'UTC',
+        })}</p>
+        ${customNote ? `<p style="background:#eef2ff;padding:10px 14px;border-radius:6px;font-size:14px;">${escapeHtml(customNote)}</p>` : ''}
+        ${meeting.description ? `<p style="font-size:14px;color:#334155;">${escapeHtml(meeting.description)}</p>` : ''}
         <h3 style="font-size:15px;margin-top:18px;">Decisions</h3>
         ${decisionsHtml}
         <h3 style="font-size:15px;margin-top:18px;">Action Items</h3>
         ${actionsHtml}
         ${
           meeting.notesMarkdown
-            ? `<h3 style="font-size:15px;margin-top:18px;">Notes</h3><pre style="white-space:pre-wrap;font-family:inherit;background:#f8fafc;padding:12px;border-radius:6px;font-size:13px;">${meeting.notesMarkdown}</pre>`
+            ? `<h3 style="font-size:15px;margin-top:18px;">Notes</h3><pre style="white-space:pre-wrap;font-family:inherit;background:#f8fafc;padding:12px;border-radius:6px;font-size:13px;">${escapeHtml(meeting.notesMarkdown)}</pre>`
             : ''
         }
       </div>
@@ -484,9 +514,9 @@ export class MeetingsService {
   // Meeting Decisions Sub-Operations
   // ----------------------------------------------------
 
-  public static async addDecision(userId: string, meetingId: string, data: CreateDecisionInput) {
+  public static async addDecision(userId: string, meetingId: string, data: CreateDecisionInput, orgId?: string) {
     const meeting = await prisma.meeting.findFirst({
-      where: { id: meetingId, userId },
+      where: { id: meetingId, userId, ...orgFilter(orgId) },
     });
 
     if (!meeting) {
@@ -495,6 +525,8 @@ export class MeetingsService {
 
     const decision = await prisma.decision.create({
       data: {
+        userId,
+        orgId: meeting.orgId,
         meetingId,
         title: data.title,
         description: data.description,
@@ -526,10 +558,11 @@ export class MeetingsService {
     userId: string,
     meetingId: string,
     decisionId: string,
-    data: UpdateDecisionInput
+    data: UpdateDecisionInput,
+    orgId?: string
   ) {
     const meeting = await prisma.meeting.findFirst({
-      where: { id: meetingId, userId },
+      where: { id: meetingId, userId, ...orgFilter(orgId) },
     });
 
     if (!meeting) {
@@ -573,9 +606,9 @@ export class MeetingsService {
     return updated;
   }
 
-  public static async deleteDecision(userId: string, meetingId: string, decisionId: string) {
+  public static async deleteDecision(userId: string, meetingId: string, decisionId: string, orgId?: string) {
     const meeting = await prisma.meeting.findFirst({
-      where: { id: meetingId, userId },
+      where: { id: meetingId, userId, ...orgFilter(orgId) },
     });
 
     if (!meeting) {
@@ -590,6 +623,7 @@ export class MeetingsService {
       return false;
     }
 
+    await VectorMemoryService.removeEntities('DECISION', [decisionId]);
     await prisma.decision.delete({
       where: { id: decisionId },
     });
@@ -602,8 +636,10 @@ export class MeetingsService {
   // ----------------------------------------------------
 
   public static async findDecisions(userId: string, filters: DecisionFilters, orgId?: string) {
-    const scoped = orgFilter(orgId);
-    const where: Prisma.DecisionWhereInput = { meeting: { userId, orgId: scoped.orgId } };
+    const where: Prisma.DecisionWhereInput = {
+      ...orgFilter(orgId),
+      OR: [{ userId }, { meeting: { userId } }],
+    };
 
     if (filters.search) {
       where.AND = [
@@ -661,166 +697,168 @@ export class MeetingsService {
    * optionally decompose transcript with AI into actions/decisions/follow-ups,
    * and index into Vector Memory.
    */
-  public static async ingestTranscript(
-    userId: string,
-    orgId: string | undefined,
-    input: IngestMeetingInput
-  ) {
+  public static async ingestTranscript(userId: string, orgId: string, input: IngestMeetingInput) {
     const startedAt = input.startedAt || new Date();
     const status = input.isLive ? 'SCHEDULED' : 'COMPLETED';
+    const sourceSystem = input.sourceSystem || 'BROWSER_EXT';
 
-    let existing = null;
-    if (input.externalMeetingId) {
-      existing = await prisma.meeting.findFirst({
-        where: { userId, externalMeetingId: input.externalMeetingId },
-        include: { actions: true, decisions: true },
-      });
-    } else if (input.meetingUrl) {
-      const dayStart = new Date(startedAt);
-      dayStart.setHours(0, 0, 0, 0);
-      const dayEnd = new Date(startedAt);
-      dayEnd.setHours(23, 59, 59, 999);
-      existing = await prisma.meeting.findFirst({
-        where: {
-          userId,
-          meetingUrl: input.meetingUrl,
-          startedAt: { gte: dayStart, lte: dayEnd },
-        },
-        include: { actions: true, decisions: true },
-      });
-    }
-
-    let meeting;
-    if (existing) {
-      meeting = await prisma.meeting.update({
-        where: { id: existing.id },
-        data: {
-          title: input.title || existing.title,
-          status,
-          endedAt: input.endedAt ?? (input.isLive ? null : new Date()),
-          notesMarkdown: input.transcript,
-          participants: input.participants ?? (existing.participants as any) ?? undefined,
-          sourceSystem: input.sourceSystem || existing.sourceSystem,
-          externalMeetingId: input.externalMeetingId || existing.externalMeetingId,
-        },
-      });
-    } else {
-      meeting = await prisma.meeting.create({
-        data: {
-          userId,
-          orgId: orgId ?? null,
-          title: input.title,
-          description: `Captured automatically via ${input.sourceSystem || 'BROWSER_EXT'}`,
-          status,
-          startedAt,
-          endedAt: input.endedAt ?? (input.isLive ? null : new Date()),
-          meetingUrl: input.meetingUrl || null,
-          participants: input.participants ?? undefined,
-          notesMarkdown: input.transcript,
-          sourceSystem: input.sourceSystem || 'BROWSER_EXT',
-          externalMeetingId: input.externalMeetingId || null,
-        },
-      });
-    }
-
-    let actionsCount = 0;
-    let decisionsCount = 0;
-    let followUpsCount = 0;
-    let aiProvider = 'NONE';
-
+    // The AI call can take a while, so it runs before the transaction
+    let extracted: Awaited<ReturnType<typeof AiDecompositionService.decompose>> | null = null;
     if (input.autoDecompose && input.transcript.trim().length > 15) {
       const user = await prisma.user.findUnique({
         where: { id: userId },
         select: { timezone: true },
       });
-      const decomp = await AiDecompositionService.decompose(
+      extracted = await AiDecompositionService.decompose(
         input.transcript,
         user?.timezone || 'Asia/Karachi',
         orgId
       );
-      aiProvider = decomp.provider || 'LOCAL_HEURISTIC';
-
-      if (decomp.summary && !meeting.description?.includes(decomp.summary)) {
-        await prisma.meeting.update({
-          where: { id: meeting.id },
-          data: { description: decomp.summary.slice(0, 1900) },
-        });
-      }
-
-      const existingActionTitles = new Set(
-        (existing?.actions || []).map((a) => a.title.toLowerCase().trim())
-      );
-      for (const t of decomp.tasks || []) {
-        const cleanTitle = (t.title || '').trim();
-        if (!cleanTitle || existingActionTitles.has(cleanTitle.toLowerCase())) continue;
-        await prisma.meetingAction.create({
-          data: {
-            meetingId: meeting.id,
-            title: cleanTitle.slice(0, 250),
-            ownerName: t.assigneeName || null,
-            dueAt: t.dueAt ? new Date(t.dueAt) : null,
-          },
-        });
-        existingActionTitles.add(cleanTitle.toLowerCase());
-        actionsCount++;
-      }
-
-      const existingDecisionTitles = new Set(
-        (existing?.decisions || []).map((d) => d.title.toLowerCase().trim())
-      );
-      for (const d of decomp.decisions || []) {
-        const cleanTitle = (d.title || '').trim();
-        if (!cleanTitle || existingDecisionTitles.has(cleanTitle.toLowerCase())) continue;
-        await prisma.decision.create({
-          data: {
-            userId,
-            meetingId: meeting.id,
-            title: cleanTitle.slice(0, 250),
-            description: d.description || null,
-            decidedAt: d.decidedAt ? new Date(d.decidedAt) : new Date(),
-          },
-        });
-        existingDecisionTitles.add(cleanTitle.toLowerCase());
-        decisionsCount++;
-      }
-
-      for (const f of decomp.followUps || []) {
-        const contactName = (f.contactName || '').trim();
-        const subject = (f.subject || '').trim();
-        if (!contactName || !subject) continue;
-        await prisma.followUp.create({
-          data: {
-            userId,
-            contactName: contactName.slice(0, 120),
-            subject: subject.slice(0, 240),
-            context: f.context || `Captured from meeting: ${meeting.title}`,
-            expectedOutcome: f.expectedOutcome || null,
-            nextFollowUpAt: f.nextFollowUpAt ? new Date(f.nextFollowUpAt) : new Date(Date.now() + 86400000),
-          },
-        });
-        followUpsCount++;
-      }
     }
 
-    if (orgId) {
-      await VectorMemoryService.indexDocument(orgId, {
-        entityType: 'MEETING',
-        entityId: meeting.id,
-        title: meeting.title,
-        content: input.transcript,
-        metadata: { sourceSystem: input.sourceSystem, startedAt },
-      }).catch(() => {});
-    }
+    // ai_generated_code: the extension retries captures, so everything is saved together and matched to the same meeting
+    const saved = await prisma.$transaction(
+      async (tx) => {
+        const captureKey = `meeting-ingest:${orgId}:${userId}:${input.externalMeetingId || input.meetingUrl || input.title}`;
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${captureKey}, 0))`;
 
-    const fullMeeting = await this.getMeetingById(userId, meeting.id);
+        const matchWhere = this.captureMatch(input, startedAt);
+        const existing = matchWhere
+          ? await tx.meeting.findFirst({
+              where: { userId, ...orgFilter(orgId), ...matchWhere },
+              include: { actions: true, decisions: true, followUps: true },
+            })
+          : null;
+
+        const summary = extracted?.summary?.slice(0, 1900);
+        const endedAt = input.endedAt ?? (input.isLive ? null : new Date());
+        const meeting = existing
+          ? await tx.meeting.update({
+              where: { id: existing.id },
+              data: {
+                title: input.title || existing.title,
+                description: summary || undefined,
+                status,
+                endedAt,
+                notesMarkdown: input.transcript,
+                participants: input.participants ?? undefined,
+                sourceSystem: input.sourceSystem || existing.sourceSystem,
+                externalMeetingId: input.externalMeetingId || existing.externalMeetingId,
+              },
+            })
+          : await tx.meeting.create({
+              data: {
+                userId,
+                orgId,
+                title: input.title,
+                description: summary || `Captured automatically via ${sourceSystem}`,
+                status,
+                startedAt,
+                endedAt,
+                meetingUrl: input.meetingUrl || null,
+                participants: input.participants ?? undefined,
+                notesMarkdown: input.transcript,
+                sourceSystem,
+                externalMeetingId: input.externalMeetingId || null,
+              },
+            });
+
+        const actionTitles = new Set((existing?.actions || []).map((a) => titleKey(a.title)));
+        const actionIds: string[] = [];
+        for (const t of extracted?.tasks || []) {
+          const title = (t.title || '').trim().slice(0, 250);
+          if (!title || actionTitles.has(titleKey(title))) continue;
+          actionTitles.add(titleKey(title));
+          const action = await tx.meetingAction.create({
+            data: {
+              meetingId: meeting.id,
+              title,
+              ownerName: t.assigneeName || null,
+              dueAt: toDate(t.dueAt),
+            },
+          });
+          actionIds.push(action.id);
+        }
+
+        const decisionTitles = new Set((existing?.decisions || []).map((d) => titleKey(d.title)));
+        let decisionsCount = 0;
+        for (const d of extracted?.decisions || []) {
+          const title = (d.title || '').trim().slice(0, 250);
+          if (!title || decisionTitles.has(titleKey(title))) continue;
+          decisionTitles.add(titleKey(title));
+          await tx.decision.create({
+            data: {
+              userId,
+              orgId,
+              meetingId: meeting.id,
+              title,
+              description: d.description || null,
+              decidedAt: toDate(d.decidedAt) ?? new Date(),
+            },
+          });
+          decisionsCount++;
+        }
+
+        const followUpKeys = new Set(
+          (existing?.followUps || []).map((f) => `${titleKey(f.contactName)}|${titleKey(f.subject)}`)
+        );
+        let followUpsCount = 0;
+        for (const f of extracted?.followUps || []) {
+          const contactName = (f.contactName || '').trim().slice(0, 120);
+          const subject = (f.subject || '').trim().slice(0, 240);
+          const key = `${titleKey(contactName)}|${titleKey(subject)}`;
+          if (!contactName || !subject || followUpKeys.has(key)) continue;
+          followUpKeys.add(key);
+          await tx.followUp.create({
+            data: {
+              userId,
+              orgId,
+              meetingId: meeting.id,
+              contactName,
+              subject,
+              context: f.context || `Captured from meeting: ${meeting.title}`,
+              expectedOutcome: f.expectedOutcome || null,
+              nextFollowUpAt: toDate(f.nextFollowUpAt) ?? new Date(Date.now() + 86400000),
+            },
+          });
+          followUpsCount++;
+        }
+
+        return { meeting, actionsCount: actionIds.length, decisionsCount, followUpsCount };
+      },
+      { timeout: 20_000 }
+    );
+
+    await VectorMemoryService.indexDocument(orgId, {
+      entityType: 'MEETING',
+      entityId: saved.meeting.id,
+      title: saved.meeting.title,
+      content: input.transcript,
+      metadata: { sourceSystem: input.sourceSystem, startedAt },
+      visibility: 'PERSONAL',
+      ownerUserId: userId,
+    }).catch((err) => console.error('Failed to index captured meeting:', err));
+
+    const fullMeeting = await this.getMeetingById(userId, saved.meeting.id, orgId);
     return {
       meeting: fullMeeting,
       extracted: {
-        actionsCount,
-        decisionsCount,
-        followUpsCount,
-        provider: aiProvider,
+        actionsCount: saved.actionsCount,
+        decisionsCount: saved.decisionsCount,
+        followUpsCount: saved.followUpsCount,
+        provider: extracted ? extracted.provider || 'LOCAL_HEURISTIC' : 'NONE',
       },
+    };
+  }
+
+  // Same external id, or the same meeting link within 12 hours. A fixed distance works in every time zone.
+  private static captureMatch(input: IngestMeetingInput, startedAt: Date): Prisma.MeetingWhereInput | null {
+    if (input.externalMeetingId) return { externalMeetingId: input.externalMeetingId };
+    if (!input.meetingUrl) return null;
+    const halfDay = 12 * 60 * 60 * 1000;
+    return {
+      meetingUrl: input.meetingUrl,
+      startedAt: { gte: new Date(startedAt.getTime() - halfDay), lte: new Date(startedAt.getTime() + halfDay) },
     };
   }
 }

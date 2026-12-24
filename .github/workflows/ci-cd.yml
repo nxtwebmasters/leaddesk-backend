@@ -4,6 +4,8 @@ on:
   push:
     branches:
       - main
+    tags:
+      - '[0-9]+.[0-9]+.[0-9]+'
   pull_request:
     branches:
       - main
@@ -17,15 +19,31 @@ jobs:
   build-and-verify:
     name: Build & Typecheck
     runs-on: ubuntu-latest
+    env:
+      TEST_DATABASE_URL: postgresql://test:test@127.0.0.1:5432/nxt_test?schema=public
+    services:
+      postgres:
+        image: pgvector/pgvector:pg15
+        env:
+          POSTGRES_USER: test
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: nxt_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U test -d nxt_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
 
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Set up Node.js 20
+      - name: Set up Node.js 22
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
           cache: npm
 
       - name: Install dependencies
@@ -39,6 +57,12 @@ jobs:
 
       - name: Run backend unit tests
         run: npm test
+
+      - name: Apply migrations to the test database
+        run: DATABASE_URL="$TEST_DATABASE_URL" npx prisma migrate deploy
+
+      - name: Run two-tenant API tests
+        run: npm run test:api
 
       - name: Build Prisma runtime scripts
         run: |
@@ -82,7 +106,12 @@ jobs:
           SHORT_SHA=$(echo "${{ github.sha }}" | cut -c1-7)
           echo "image=${{ env.REGISTRY }}/${REPO_LOWER}" >> "$GITHUB_OUTPUT"
           echo "sha_tag=${{ env.REGISTRY }}/${REPO_LOWER}:sha-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
-          echo "latest_tag=${{ env.REGISTRY }}/${REPO_LOWER}:latest" >> "$GITHUB_OUTPUT"
+          # A release tag publishes that version; main publishes "latest"
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            echo "named_tag=${{ env.REGISTRY }}/${REPO_LOWER}:${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.ref }}" = "refs/heads/main" ]; then
+            echo "named_tag=${{ env.REGISTRY }}/${REPO_LOWER}:latest" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Build and push Docker image
         uses: docker/build-push-action@v6
@@ -90,7 +119,7 @@ jobs:
           context: .
           push: true
           tags: |
-            ${{ steps.meta.outputs.latest_tag }}
+            ${{ steps.meta.outputs.named_tag }}
             ${{ steps.meta.outputs.sha_tag }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
@@ -112,6 +141,10 @@ jobs:
           script: |
             set -e
             cd "${DEPLOY_PATH:-/opt/leaddesk/leaddesk-skeleton-project}"
+            # Saved in .env, so a later manual start keeps running the same image
+            sed -i '/^BACKEND_IMAGE_TAG=/d' .env
+            printf '\nBACKEND_IMAGE_TAG=sha-%s\n' "$(echo '${{ github.sha }}' | cut -c1-7)" >> .env
             docker compose -f docker-compose.prod.yml pull backend
+            bash scripts/backup.sh
             docker compose -f docker-compose.prod.yml up -d --no-deps backend
             docker image prune -f

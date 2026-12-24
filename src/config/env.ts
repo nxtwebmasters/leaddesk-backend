@@ -9,6 +9,16 @@ for (const [key, value] of Object.entries(rawEnv)) {
   if (value === '') delete rawEnv[key];
 }
 
+// ai_generated_code: z.coerce.boolean() reads the text "false" as true, so boolean settings are parsed by value
+const envBoolean = (defaultValue: boolean) =>
+  z
+    .string()
+    .trim()
+    .toLowerCase()
+    .pipe(z.enum(['true', 'false', '1', '0', 'yes', 'no', 'on', 'off']))
+    .transform((value) => ['true', '1', 'yes', 'on'].includes(value))
+    .default(defaultValue ? 'true' : 'false');
+
 const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'production', 'test']).default('development'),
   PORT: z.coerce.number().default(4000),
@@ -35,15 +45,17 @@ const envSchema = z.object({
   CORS_ORIGIN: z.string().default('http://localhost:4200'),
   // ai_generated_code: Comma-separated browser extension IDs permitted for CORS in production
   ALLOWED_EXTENSION_IDS: z.string().optional(),
-  ALLOW_PRIVATE_URLS: z.coerce.boolean().default(false),
+  ALLOW_PRIVATE_URLS: envBoolean(false),
+  // Number of reverse proxies in front of the API. The bundled Nginx is 1; add 1 for a load balancer or CDN before it.
+  TRUST_PROXY_HOPS: z.coerce.number().int().min(0).max(10).default(1),
   APP_URL: z.string().default('http://localhost:4200'),
   // ai_generated_code: Dedicated master encryption key decoupled from JWT_ACCESS_SECRET
   ENCRYPTION_MASTER_KEY: z.string().optional(),
   VAPID_PUBLIC_KEY: z.string().default('BJOGCNTZjCBaU70HIeXw47o5Y0aXDEYgm-vizoICOrUvIYf6g0uJEo_mEBHzbrNQeDE92fu1Ka5b8Gc7vq6cw84'),
   VAPID_PRIVATE_KEY: z.string().default('93QNPZcybAmqHolE4Q-L3S-MqkihvtlHdscP4CjBF0g'),
   VAPID_SUBJECT: z.string().default('mailto:lead@example.com'),
-  PR_REVIEW_ENABLE_SANDBOX_TESTS: z.coerce.boolean().default(false),
-  PR_REVIEW_SANDBOX_TIMEOUT_MS: z.coerce.number().default(45000),
+  // New accounts must confirm their email address. Turn off only when no SMTP server is available.
+  REQUIRE_EMAIL_VERIFICATION: envBoolean(true),
   PR_REVIEW_MAX_DIFF_BYTES: z.coerce.number().default(180000),
 });
 

@@ -141,7 +141,7 @@ export class MeetingsController {
         return sendError(res, 'VALIDATION_ERROR', 'Invalid action payload', 400, parsed.error.format());
       }
 
-      const action = await MeetingsService.addAction(userId, id, parsed.data);
+      const action = await MeetingsService.addAction(userId, id, parsed.data, req.orgId);
       if (!action) {
         return sendError(res, 'NOT_FOUND', 'Meeting not found', 404);
       }
@@ -163,7 +163,7 @@ export class MeetingsController {
         return sendError(res, 'VALIDATION_ERROR', 'Invalid action update payload', 400, parsed.error.format());
       }
 
-      const updated = await MeetingsService.updateAction(userId, id, actionId, parsed.data);
+      const updated = await MeetingsService.updateAction(userId, id, actionId, parsed.data, req.orgId);
       if (!updated) {
         return sendError(res, 'NOT_FOUND', 'Action or meeting not found', 404);
       }
@@ -180,7 +180,7 @@ export class MeetingsController {
       const userId = req.user!.userId;
       const { id, actionId } = req.params;
 
-      const deleted = await MeetingsService.deleteAction(userId, id, actionId);
+      const deleted = await MeetingsService.deleteAction(userId, id, actionId, req.orgId);
       if (!deleted) {
         return sendError(res, 'NOT_FOUND', 'Action or meeting not found', 404);
       }
@@ -197,7 +197,7 @@ export class MeetingsController {
       const userId = req.user!.userId;
       const { id, actionId } = req.params;
 
-      const result = await MeetingsService.convertActionToTask(userId, id, actionId);
+      const result = await MeetingsService.convertActionToTask(userId, id, actionId, req.orgId);
       if (!result) {
         return sendError(res, 'NOT_FOUND', 'Meeting or action item not found', 404);
       }
@@ -214,7 +214,7 @@ export class MeetingsController {
       const userId = req.user!.userId;
       const { id } = req.params;
 
-      const result = await MeetingsService.convertAllActions(userId, id);
+      const result = await MeetingsService.convertAllActions(userId, id, req.orgId);
       if (!result) {
         return sendError(res, 'NOT_FOUND', 'Meeting not found', 404);
       }
@@ -239,7 +239,8 @@ export class MeetingsController {
         userId,
         id,
         parsed.data.recipients,
-        parsed.data.customNote
+        parsed.data.customNote,
+        req.orgId
       );
       if (!result.found) {
         return sendError(res, 'NOT_FOUND', 'Meeting not found', 404);
@@ -270,7 +271,7 @@ export class MeetingsController {
         return sendError(res, 'VALIDATION_ERROR', 'Invalid decision payload', 400, parsed.error.format());
       }
 
-      const decision = await MeetingsService.addDecision(userId, id, parsed.data);
+      const decision = await MeetingsService.addDecision(userId, id, parsed.data, req.orgId);
       if (!decision) {
         return sendError(res, 'NOT_FOUND', 'Meeting not found', 404);
       }
@@ -292,7 +293,7 @@ export class MeetingsController {
         return sendError(res, 'VALIDATION_ERROR', 'Invalid decision update payload', 400, parsed.error.format());
       }
 
-      const updated = await MeetingsService.updateDecision(userId, id, decisionId, parsed.data);
+      const updated = await MeetingsService.updateDecision(userId, id, decisionId, parsed.data, req.orgId);
       if (!updated) {
         return sendError(res, 'NOT_FOUND', 'Decision or meeting not found', 404);
       }
@@ -309,7 +310,7 @@ export class MeetingsController {
       const userId = req.user!.userId;
       const { id, decisionId } = req.params;
 
-      const deleted = await MeetingsService.deleteDecision(userId, id, decisionId);
+      const deleted = await MeetingsService.deleteDecision(userId, id, decisionId, req.orgId);
       if (!deleted) {
         return sendError(res, 'NOT_FOUND', 'Decision or meeting not found', 404);
       }
@@ -345,7 +346,8 @@ export class MeetingsController {
     try {
       const userId = req.user!.userId;
       // ai_generated_code: Use verified req.orgId from tenantContext instead of raw header
-      const orgId = req.orgId;
+      const orgId = requireVerifiedOrgIdOrSend(req, res);
+      if (!orgId) return;
 
       const parsed = IngestMeetingInputSchema.safeParse(req.body);
       if (!parsed.success) {

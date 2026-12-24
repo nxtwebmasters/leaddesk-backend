@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { currentQuarter } from '../../common/timezone';
 
 export type DoraTier = 'ELITE' | 'HIGH' | 'MEDIUM' | 'LOW' | 'NO_DATA';
 
@@ -26,11 +27,11 @@ export interface DoraScorecard {
 }
 
 export interface DevExRadarMetrics {
-  averageScore: number;
+  averageScore: number | null;
   totalSubmissions: number;
-  burnoutRisk: 'LOW' | 'MODERATE' | 'HIGH';
-  averageFocusTimeHours: number;
-  averageOnCallBurden: number;
+  burnoutRisk: 'LOW' | 'MODERATE' | 'HIGH' | 'NO_DATA';
+  averageFocusTimeHours: number | null;
+  averageOnCallBurden: number | null;
   frictionBreakdown: Record<string, number>;
   topFrictionArea: string;
 }
@@ -80,7 +81,7 @@ export const createObjectiveSchema = z.object({
   title: z.string().trim().min(3),
   description: z.string().trim().optional().nullable(),
   level: z.enum(['ORGANIZATION', 'WORKSPACE', 'TEAM']).default('WORKSPACE'),
-  quarter: z.string().trim().default('2026-Q4'),
+  quarter: z.string().trim().default(() => currentQuarter()),
   startDate: z.string().datetime(),
   endDate: z.string().datetime(),
   workspaceId: z.string().uuid().optional().nullable(),
@@ -90,8 +91,8 @@ export type CreateObjectiveInput = z.infer<typeof createObjectiveSchema>;
 
 export const createKeyResultSchema = z.object({
   title: z.string().trim().min(3),
-  targetValue: z.number().min(0.01),
-  currentValue: z.number().default(0),
+  targetValue: z.number(),
+  currentValue: z.number().optional(),
   initialValue: z.number().default(0),
   unit: z.string().trim().default('%'),
   ownerName: z.string().trim().optional().nullable(),

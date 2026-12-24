@@ -41,8 +41,8 @@ export class TasksController {
       return sendError(res, 'VALIDATION_ERROR', 'Invalid query parameters.', 400, parseResult.error.errors);
     }
 
-    const tasks = await TasksService.list(userId, parseResult.data, orgId);
-    return sendSuccess(res, { tasks });
+    const { tasks, total } = await TasksService.list(userId, parseResult.data, orgId);
+    return sendSuccess(res, { tasks, total });
   }
 
   public static async getById(req: Request, res: Response) {
@@ -142,6 +142,14 @@ export class TasksController {
     }
 
     return sendSuccess(res, { message: 'Task deleted successfully.' });
+  }
+
+  public static async restore(req: Request, res: Response) {
+    const task = await TasksService.restore(req.user!.userId, req.params.id, extractRequestOrgId(req));
+    if (!task) {
+      return sendError(res, 'NOT_FOUND', 'This task can no longer be restored.', 404);
+    }
+    return sendSuccess(res, { task });
   }
 
   // Subtasks
